@@ -316,7 +316,7 @@ Plan plan_nvfp4(const Call& c) {
     constexpr int kLine = 128, kMaxSlices = 64;
     const bool pair = c.epi == Epilogue::SwiGLU;
     Plan p;
-    p.k = pair ? &detail::nvfp4_swiglu_wide(2) : &detail::nvfp4_wide(2);
+    p.k = pair ? &detail::nvfp4_swiglu_wide(2, 0, c.K) : &detail::nvfp4_wide(2);
     int lines = 0;
     for (int i = 0; i < (pair ? 1 : c.n); ++i) lines += (int) ((c.m[i].rows + kLine - 1) / kLine);
     p.nchunks = (int) (c.K / p.k->ch);
@@ -436,7 +436,7 @@ detail::WMap code_map(const Matrix& m, int64_t K, int rs) {
 // the kernel that runs an NVFP4 call on T rows, by its 8-column tiles
 const Kernel& wide_kernel(const Call& c, int T) {
     const int nt = T > 48 ? 8 : T > 32 ? 6 : (T + 7) / 8;
-    return c.epi == Epilogue::SwiGLU ? detail::nvfp4_swiglu_wide(nt) : detail::nvfp4_wide(nt);
+    return c.epi == Epilogue::SwiGLU ? detail::nvfp4_swiglu_wide(nt, c.m[0].rows, c.K) : detail::nvfp4_wide(nt);
 }
 
 // the workspace's rows: the call's, without the `whole` first ones of a single matrix or of each of a pair

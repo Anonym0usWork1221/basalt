@@ -219,7 +219,8 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
         lay_tree(s.seg_nodes_ > 0 ? s.ds_->tree_h : nullptr, sg.rows, sg.pos0, sg.row0, at + sg.row0);
     }
-    key.push_back((uint64_t) stage(v.w.tokens.data(), v.w.rows, 0, trees_ ? at : v.w.positions.data()) | (uint64_t) (trees_ != nullptr) << 62);
+    stage(v.w.tokens.data(), v.w.rows, 0, trees_ ? at : v.w.positions.data());
+    key.push_back((uint64_t) (trees_ != nullptr) << 62);
     if (trees_) {
         cudaMemcpyAsync(x_->tree, tree_h_, Shared::tree_bytes(v.w.rows), cudaMemcpyHostToDevice, stream_);
     } else if (ds_ && !no_context(v)) {   // the drafter context's positions (batch_commit, in the graph)
@@ -244,8 +245,8 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     }
     const bool tree = trees_ != nullptr;
     if (m_.tensor()) ok = tensor_window(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog, 0, err, tree);
-    else if (m_.cut().split()) ok = split_window(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog, 0, err, tree);
-    else body(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog, tree);
+    else if (m_.cut().split()) ok = split_window(v.w.rows, v.w.rows, sh_->blog, 0, err, tree);
+    else body(v.w.rows, v.w.rows, sh_->blog, tree);
     if (ok && ds_ && !no_context(v) && !tree) {   // every segment's rows into its session's rings (a tree's: settle_trees)
         int row0[bk::kWindowSegsMax + 1] = {};
         for (int i = 0; i < v.n; ++i) row0[i + 1] = v.w.segs[(size_t) i].row0 + v.w.segs[(size_t) i].rows;

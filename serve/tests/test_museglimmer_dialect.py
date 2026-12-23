@@ -328,9 +328,9 @@ class Parse(unittest.TestCase):
                 self.assertEqual(events, [("content", "Hi."), ("call", "get_weather", {"city": "Paris"})], (head, chunk))
         for head in (" to=", " to= ", " to=\u00a0\n", " to= constrain=json", " to=  constrain=json"):
             self.assertEqual(merged(parse(head + MESSAGE + "plan" + EOT, None, WEATHER)), [("content", "plan")], head)
-        # in the middle of a text a blank after the name makes it text there too
+        # in the middle of a text a blank after the name makes it text there too (the framing token itself is never shown)
         text = "plan to=get_weather " + MESSAGE + "plan"
-        self.assertEqual(merged(parse(" to=user" + MESSAGE + text + EOT, None, WEATHER)), [("content", text)])
+        self.assertEqual(merged(parse(" to=user" + MESSAGE + text + EOT, None, WEATHER)), [("content", text.replace(MESSAGE, ""))])
 
     def test_quoted_bare_header_stays_in_reasoning(self):
         quoted = "Literal to=user" + MESSAGE + " secret"
