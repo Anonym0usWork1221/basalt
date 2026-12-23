@@ -402,7 +402,9 @@ public:
 /// window of R rows: t(R) = a + b R + c U(R), U(R) = E (1 - (1 - k / E)^R) the experts R rows of different sequences
 /// route to (E experts, k a row). Past a few slots U saturates, so a draft row costs little more than its dense share
 /// and the round keeps drafting. a, b, c are fitted (non-negative, relative error) over the windows measured, older ones
-/// fading; the drafter's pass is a measured constant a round. Until the fit holds, rounds take full windows, every fourth
+/// fading; the drafter's pass is a measured constant a round. A dense model (no experts) that says how its products hold the
+/// rows (ModelSession::window_rows_full) has R rounded up to a full width, and R^2 for U(R): its rows grow dearer as the tensor
+/// cores take over from the memory as what a window waits for. Until the fit holds, rounds take full windows, every fourth
 /// one a random share so the fit sees several widths at each concurrency.
 /// Adapted from NInfer (Apache-2.0), src/models/common/speculative/cost_model.cpp and controller.cpp.
 class DraftCost {
@@ -411,6 +413,8 @@ public:
         e_ = (n_expert > 0 && k > 0) ? n_expert : 0;
         k_ = (n_expert > 0 && k > 0) ? std::min(k, n_expert) : 0;
     }
+    /// A dense model's widths: the rows that take the time of `rows`.
+    void set_widths(std::function<int(int)> full) { full_ = std::move(full); }
     double uniq(int rows) const {
         if (rows <= 0 || e_ <= 0 || k_ <= 0) return 0.0;
         if (k_ >= e_) return (double) e_;
@@ -420,7 +424,7 @@ public:
     void observe(int rows, double ms) {
         if (rows < 1 || !(ms >= 1e-3) || !std::isfinite(ms)) return;
         // relative rows (features / ms against 1): every window weighs the same whatever its cost
-        const double f[3] = {1.0 / ms, (double) rows / ms, uniq(rows) / ms};
+        const double f[3] = {1.0 / ms, (double) width(rows) / ms, third(rows) / ms};
         if (!std::isfinite(f[0] * f[0]) || !std::isfinite(f[1] * f[1]) || !std::isfinite(f[2] * f[2])) return;
         for (int i = 0; i < 3; ++i) {
             for (int j = 0; j < 3; ++j) m_[i][j] = kKeep * m_[i][j] + f[i] * f[j];
@@ -437,7 +441,7 @@ public:
         ++nd_;
     }
     bool ready() const { return ok_; }
-    double predict(int rows) const { return std::max(1e-3, p_[0] + p_[1] * rows + p_[2] * uniq(rows)); }
+    double predict(int rows) const { return std::max(1e-3, p_[0] + p_[1] * width(rows) + p_[2] * third(rows)); }
     /// Every slot's rows (one at least, `most` at most) from each slot's chances that its drafts 1.. are all accepted
     /// (joint[i][j], falling in j): the drafts taken in order of their chance while the expected tokens a ms grow.
     /// When `trim_rows` is given (window_rows_class), only executable widths that will not be silently trimmed are scored.
@@ -489,12 +493,14 @@ public:
     }
     std::string describe() const {
         char b[160];
-        std::snprintf(b, sizeof b, "t(R) = %.3f + %.4f R + %.4f U(R) ms, drafter %.3f ms (%s, %lld windows)", p_[0], p_[1], p_[2],
-                      draft_ms_, ok_ ? "fitted" : "calibrating", (long long) n_);
+        std::snprintf(b, sizeof b, "t(R) = %.3f + %.4f R + %.4f %s ms, drafter %.3f ms (%s, %lld windows)", p_[0], p_[1], p_[2],
+                      e_ == 0 && full_ ? "R^2" : "U(R)", draft_ms_, ok_ ? "fitted" : "calibrating", (long long) n_);
         return b;
     }
 private:
     static constexpr double kKeep = 0.995;   // an old window's weight fades by this a window
+    int width(int rows) const { return e_ == 0 && full_ ? std::max(rows, full_(rows)) : rows; }
+    double third(int rows) const { return e_ == 0 && full_ ? (double) width(rows) * width(rows) : uniq(rows); }
     uint32_t rng() { return seed_ = seed_ * 1664525u + 1013904223u; }
     // Non-negative least squares by coordinate descent on the columns scaled to unit RMS, a small ridge on the scaled
     // coefficients (NInfer's SpeculativeCostModel::fit)
@@ -522,12 +528,13 @@ private:
         }
         double p[3];
         for (int i = 0; i < 3; ++i) p[i] = norm[i] > 0.0 ? x[i] / norm[i] : 0.0;
-        if (!(p[0] + p[1] + p[2] * uniq(1) > 0.0)) return;
+        if (!(p[0] + p[1] * width(1) + p[2] * third(1) > 0.0)) return;
         for (int i = 0; i < 3; ++i) p_[i] = p[i];
         ok_ = true;
     }
     static constexpr int64_t kMinWindows = 24;
     int e_ = 0, k_ = 0;
+    std::function<int(int)> full_;
     double m_[3][3] = {}, v_[3] = {}, p_[3] = {}, w_ = 0.0;
     double draft_ms_ = 0.0;
     int64_t n_ = 0, nd_ = 0, rounds_ = 0;

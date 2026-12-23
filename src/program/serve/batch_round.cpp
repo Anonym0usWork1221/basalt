@@ -586,6 +586,10 @@ bool Runtime::batch_round() {
     if (dcost_on) {
         const std::pair<int, int> ex = slot_session(act[0]).routed_experts();
         dcost.set_experts(ex.first, ex.second);
+        if (ex.first == 0) {
+            const basalt::model::ModelSession& s = slot_session(act[0]);
+            if (s.window_rows_full(1) > 1) dcost.set_widths([&s](int r) { return s.window_rows_full(r); });
+        }
     }
     // DraftCost prices each draft row against a single-window t(R) = a + b R + c U(R) model (pruning down to 1 row/slot
     // whenever drafts do not pay), so it supersedes both the coarse SpecPolicy on/off switch and GroupPolicy splitting.

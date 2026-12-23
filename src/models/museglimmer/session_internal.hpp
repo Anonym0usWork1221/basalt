@@ -126,6 +126,8 @@ public:
         if (slots < 2 || slots >= kOneRowSlots || max_window() < kRows) return 0;
         return slots == 2 ? 11 : slots == 3 ? 9 : slots <= 5 ? 7 : 5;
     }
+    /// The window products' widths (window_gemm.cu).
+    int window_rows_full(int rows) const override { return rows <= 32 ? (rows + 7) / 8 * 8 : rows <= 48 ? 48 : std::max(rows, 64); }
 
 protected:
     // the hooks of the shared driver (model/batch_driver.hpp)

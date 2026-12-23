@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <functional>
+#include <numeric>
 #include <limits>
 #include <vector>
 
@@ -646,6 +647,28 @@ int run_batch_plan_test() {
         }
         check(dense.ready() && std::isfinite(dense.predict(8)) && std::fabs(dense.predict(8) - 7.4) < 0.5,
               "DraftCost: dense (0, 0) model calibrates cleanly");
+        // A dense model whose products hold rows by the eight: a width's rows cost the same, wide ones more a row, and the drafts
+        // go up to the width that brings the most tokens a ms
+        basalt::program::serve::DraftCost wide;
+        wide.set_experts(0, 0);
+        wide.set_widths([](int r) { return (r + 7) / 8 * 8; });
+        const auto step_ms = [](int r) { const int w = (r + 7) / 8 * 8; return 17.0 + 0.23 * w + 0.007 * w * w; };
+        for (int i = 0; i < 64; ++i) wide.observe(4 + i % 44, step_ms(4 + i % 44));
+        wide.observe_draft(5.0);
+        check(wide.ready() && wide.predict(17) == wide.predict(24) && wide.predict(25) > wide.predict(24), "DraftCost: rows of one width cost the same");
+        for (const int r : {8, 16, 24, 32, 48}) check(std::fabs(wide.predict(r) - step_ms(r)) / step_ms(r) < 0.05, "DraftCost: a dense model's widths within 5%");
+        const std::vector<double> tree = {0.75, 0.55, 0.42, 0.33, 0.26, 0.21, 0.17, 0.14, 0.12, 0.10, 0.08, 0.07, 0.06, 0.05, 0.04};
+        const Rows four = wide.shares({tree, tree, tree, tree}, 16, 64);
+        check(std::accumulate(four.begin(), four.end(), 0) % 8 == 0, "DraftCost: drafts fill the width they pay for");
+        double best = 0.0, own = 0.0;
+        for (int total = 4; total <= 64; ++total) {
+            double tok = 4.0;
+            for (int m = 0; m < total - 4; ++m) tok += tree[(size_t) (m / 4)];
+            const double v = tok / (step_ms(total) + 5.0);
+            best = std::max(best, v);
+            if (total == std::accumulate(four.begin(), four.end(), 0)) own = v;
+        }
+        check(own > 0.97 * best, "DraftCost: the width chosen is close to the best one");
         // Defensive guards: inverted or invalid expert counts, sub-microsecond observations, and non-finite/non-positive joint entries
         basalt::program::serve::DraftCost guard;
         guard.set_experts(16, 512);

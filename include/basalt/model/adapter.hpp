@@ -240,6 +240,9 @@ public:
     /// row each when `rows` holds them): the planner trims draft rows down to it, so a round never captures. `rows` itself:
     /// every row count is captured ahead, or captures on first use.
     virtual int window_rows_class(int rows) const { return rows; }
+    /// The most rows that take the time of `rows`: a dense model's products hold a window's rows in columns, and a row costs
+    /// nothing in a column that runs anyway (DraftCost). `rows` itself: every row has its price.
+    virtual int window_rows_full(int rows) const { return rows; }
     /// False: the draft policies price a window's rows by a fixed model, not by the wall-clock time rounds took, so the window
     /// widths a request runs (and with them everything counted in windows) do not vary with timing. True: measured.
     virtual bool timed_windows() const { return true; }
