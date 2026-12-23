@@ -186,9 +186,12 @@ multiples of 256 for the prompt products; other shapes are refused. Decode windo
 both cards at a time, and exchange partial sums as packed int8 rows through mapped page-locked memory; an exchange starts while
 the product that makes its values still runs. Prompts run two chunks at once over the sharded W4A4 projections, one computing
 while the other's rows cross: the attention's heads as NVFP4 rows, for which each card holds the whole output projection
-(0.37 GiB more a card), and the MLP's partial sums in four parts. The embedding, the head of the model's own rows, the final norm
-and the drafter's attention stay on the main card; the image encoder runs there. A draft block's MLPs run half on each card, and
-so does its head: each card scores its part of the vocabulary and the main card merges their best.
+(0.37 GiB more a card), and the MLP's partial sums in four parts. The embedding, the prompts' final norm and the drafter's
+attention stay on the main card; the image encoder runs there. A draft block's MLPs run half on each card, and
+so does its head: each card scores its part of the vocabulary and the main card merges their best. A decode window's head is
+shared too when its draw keeps few words (greedy, or top_k up to 64): the parts are cut where each keeps the whole product's
+slices, and the main card draws from its own words and the other's first ones, bit for bit as from whole rows. A bias, penalties, a mask
+or a draw over every word take whole rows on the main card; a redraw fetches its row from the other card.
 The main card is the first of `--gpu`: with links of different speed, measure both orders.
 Its output is not bitwise against one card ([precision](../precision/museglimmer.md#tensor-parallel)).
 

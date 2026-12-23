@@ -508,13 +508,14 @@ int64_t early_rows(const Call& c) {
 int64_t cut_rows(const Call& c, int64_t from) {
     if (c.fmt != Format::Nvfp4 || c.n != 1 || c.epi != Epilogue::Store) return 0;
     const Plan p = plan_for(c);
-    const int64_t round = (int64_t) resident(*p.k) * 128, at = (from + round - 1) / round * round;   // whole rounds of tiles
-    if (at <= 0 || at > p.whole || at >= c.m[0].rows) return 0;
+    const int64_t rows = c.m[0].rows, round = (int64_t) resident(*p.k) * 128, at = (from + round - 1) / round * round;
+    if (at <= 0 || at >= rows) return 0;
     Call a = c, b = c;
-    a.m[0].rows = at, b.m[0].rows = c.m[0].rows - at;
+    a.m[0].rows = at, b.m[0].rows = rows - at;
     const Plan pa = plan_for(a), pb = plan_for(b);
-    const bool same = pa.whole == at && pb.whole == p.whole - at && (pb.whole == b.m[0].rows || pb.ks == p.ks);
-    return same ? at : 0;
+    const auto uncut = [](const Plan& q, int64_t n) { return q.ks == 1 || q.whole >= n; };   // the first n rows go over the whole K
+    const bool rest = uncut(p, rows) ? uncut(pb, rows - at) : pb.ks == p.ks && pb.whole == p.whole - at;
+    return uncut(p, at) && uncut(pa, at) && rest ? at : 0;
 }
 
 void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stream) {

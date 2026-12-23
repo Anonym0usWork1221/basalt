@@ -188,6 +188,8 @@ bool TensorShared::init_head(const MuseGlimmerModel& m, int rows, std::string& e
     if (!ok) {
         cudaGetLastError();
         err = "out of memory for the head on two cards";
+    } else if (window.n1 > 0) {
+        basalt::log::info("basalt museglimmer", "gpu-mode tensor: CUDA%d scores a window's words from %lld on", devs[1], (long long) window.first1);
     }
     return ok;
 }

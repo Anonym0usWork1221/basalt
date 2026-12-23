@@ -10,6 +10,7 @@
 #include "models/museglimmer/pack.hpp"
 
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/window_gemm.hpp"
 #include "basalt/program/options.hpp"
 
 #include <cuda_runtime.h>
@@ -177,6 +178,15 @@ void check_shared_head(model::ModelAdapter& adapter, model::LoadRequest req) {
     need(adapter.start(req, started), "start for the head");
     model::ModelSession* ss[2] = {started.sessions[0].get(), started.sessions[1].get()};
     const int vocab = (int) started.model->desc().n_vocab;
+    {   // without a cut that keeps the bits one card scores every window, and the checks below would say nothing
+        models::museglimmer::Pack pk;
+        std::string perr;
+        kernels::wgemm::Call head;
+        check(models::museglimmer::open_pack(req.paths[0], pk, perr), "the pack opens");
+        head.fmt = kernels::wgemm::Format::Nvfp4, head.K = pk.geo.n_embd, head.m[0].rows = pk.geo.vocab_rows();
+        const int64_t half = head.m[0].rows / 2, cut = kernels::wgemm::cut_rows(head, half);
+        check(cut >= half && cut < vocab, "the head has a cut past its middle that keeps every bit: word " + std::to_string(cut));
+    }
     const int32_t prompt[5] = {954, 7963, 323, 11698, 373};
     std::vector<float> row(vocab), whole(vocab), last(vocab);
     std::vector<uint32_t> mask((size_t) (vocab + 31) / 32);
