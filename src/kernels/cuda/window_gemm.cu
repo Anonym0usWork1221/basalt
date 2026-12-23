@@ -505,6 +505,18 @@ int64_t early_rows(const Call& c) {
     return p.whole < c.m[0].rows ? p.whole : 0;
 }
 
+int64_t cut_rows(const Call& c, int64_t from) {
+    if (c.fmt != Format::Nvfp4 || c.n != 1 || c.epi != Epilogue::Store) return 0;
+    const Plan p = plan_for(c);
+    const int64_t round = (int64_t) resident(*p.k) * 128, at = (from + round - 1) / round * round;   // whole rounds of tiles
+    if (at <= 0 || at > p.whole || at >= c.m[0].rows) return 0;
+    Call a = c, b = c;
+    a.m[0].rows = at, b.m[0].rows = c.m[0].rows - at;
+    const Plan pa = plan_for(a), pb = plan_for(b);
+    const bool same = pa.whole == at && pb.whole == p.whole - at && (pb.whole == b.m[0].rows || pb.ks == p.ks);
+    return same ? at : 0;
+}
+
 void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stream) {
     if (T <= 0) return;
     const int groups = (T + kRows - 1) / kRows;

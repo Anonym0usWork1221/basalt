@@ -67,6 +67,14 @@ uint64_t draft_head_bytes1(const Geometry& g, int rows) {
            core::cuda_malloc_bytes(R * chunks * (uint64_t) kernels::logprob_part_floats(g.draft.top_k) * 4);
 }
 
+uint64_t window_head_bytes1(const Geometry& g, int sessions, int rows) {
+    const int64_t r0 = draft_head_rows0(g);
+    if (r0 == 0) return 0;
+    const uint64_t row = (uint64_t) (g.n_vocab - r0) * 4;   // (at most: the cut lies at r0 or after it)
+    return core::cuda_malloc_bytes((uint64_t) g.n_embd * 4) + (sessions > 1 ? core::cuda_malloc_bytes((uint64_t) kBatchRows * row) : 0) +
+           (uint64_t) std::max(sessions, 1) * core::cuda_malloc_bytes((uint64_t) session_logit_rows(sessions, rows) * row);
+}
+
 bool tensor_fits(const Geometry& g, std::string& err) {
     namespace nvfp4p = basalt::kernels::nvfp4p;
     if (g.n_head % 2 != 0 || g.n_kv % 2 != 0 || g.n_ff % 2 != 0) {
@@ -312,7 +320,7 @@ model::Result MuseGlimmerModel::tensor_fit(int64_t want, uint64_t vision_extra, 
         const uint64_t own = lane_bytes(g, has_drafter()) +
                              (c == 0 ? shared_bytes(g, 0, kv_, n_sess, has_drafter(), pack_.has_stq, pack_.mx8, rows) + kSessionOwn
                                      : later_card_bytes(g, n_sess, has_drafter(), pack_.has_stq, pack_.mx8, wr) + kCardSlack +
-                                           (has_drafter() ? draft_head_bytes1(g, wr) : 0));
+                                           (has_drafter() ? draft_head_bytes1(g, wr) + window_head_bytes1(g, n_sess, rows) : 0));
         const uint64_t need = own + spare + shape.plan.conv(want);
         if (need > free_b) {
             const std::string& label = flags_.gpus.cards[(size_t) c].label;
@@ -408,7 +416,7 @@ void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t w
         c.reserve = i == 0 ? reserve + vision_room(pack, ask.req.vision, drafter) : kSplitMargin;
         c.workspace = lane_bytes(g, drafter) + (i == 0 ? shared_bytes(g, 0, kv, n_sess, drafter, pack.has_stq, pack.mx8, rows)
                                                       : later_card_bytes(g, n_sess, drafter, pack.has_stq, pack.mx8, wr) +
-                                                            (drafter ? draft_head_bytes1(g, wr) : 0));
+                                                            (drafter ? draft_head_bytes1(g, wr) + window_head_bytes1(g, n_sess, rows) : 0));
         core::KvFloorShape shape = kv_floor_shape(pack, kv, want, n_sess, drafter, pool_rows, gran, 0, g.n_layers, i == 0, g.n_kv / 2);
         shape.label = "CUDA" + std::to_string(c.device);
         const uint64_t conv = shape.plan.conv(want);

@@ -100,6 +100,10 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
 /// whole K in whole rounds of the card's blocks, before those cut into slices.
 int64_t early_rows(const Call& c);
 
+/// Where an NVFP4 matrix can be cut so that the rows before the cut and those from it on, each a product of its own, keep the bits
+/// of the whole one: the first such row at or after `from`, 0 when there is none.
+int64_t cut_rows(const Call& c, int64_t from);
+
 /// The smallest multiple of K a call in format f can take (its kernels' narrowest chunk).
 int k_chunk(Format f);
 

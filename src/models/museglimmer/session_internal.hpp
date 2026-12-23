@@ -278,10 +278,23 @@ private:
     /// The window's sync, and whether its rows count.
     bool settled();
     KvSegs kv_segs_rank(int l, int rank) const;
-    // a card's part of a window: its rows in, layer after layer, and the main card's head
+    // a card's part of a window: its rows in, layer after layer, and the head: the main card's alone, or each card's words
+    // (`norm1`: the other card's last layer norms its rows for them)
     void tensor_begin(int rank, int rows);
-    void tensor_layer(int l, int rank, int rows, int64_t full_keys, bool tree);
+    void tensor_layer(int l, int rank, int rows, int64_t full_keys, bool tree, bool norm1);
     void tensor_head(int rows, int head, float* logits);
+    void tensor_head_part(int rank, int rows, int head, float* logits);
+    /// How many of the other card's words a window's draw needs of each row, 0: whole rows, which the main card scores alone.
+    int words_needed(const model::DecodeRequest& r) const;
+    /// Notes a window of `head` rows that hold `words` of the other card's words each.
+    void window_words(int words, int head) {
+        words_ = words;
+        whole_for_ = std::max(whole_for_ - 1, 0);
+        for (int t = 0; words > 0 && t < head; ++t) row1_[t] = t, whole_[t] = false;
+    }
+    /// Rows row0 .. row0 + n of the last window with every word's logit on the main card.
+    bool whole_rows(int row0, int n);
+    float* window_logits1(int head) const;
     void tensor_draft_head(const void* packed, int rows, float* logits, cudaStream_t s);
     uint64_t batch_kernels(int64_t full_keys) const;
     bool tensor_window(int rows, int head, int64_t full_keys, float* logits, uint64_t shape, std::string& err, bool tree = false);
@@ -312,6 +325,14 @@ private:
     const model::BatchView* view_ = nullptr;
     float* logits_ = nullptr;
     float* head_logits_ = nullptr;
+    // [tensor] the other card's words of the same rows. words_: the last window's rows on the main card hold that many of
+    // them (0: all), but for the rows whole_rows has completed; row1_: a row's place on the other card
+    float *logits1_ = nullptr, *head_logits1_ = nullptr;
+    int words_ = 0;
+    int32_t row1_[kBatchRows] = {};
+    bool whole_[kBatchRows] = {};
+    static constexpr int kWholeWindows = 8;
+    int whole_for_ = 0;                      // the next windows' rows come whole: a call read every row of the last one
     uint64_t head_gen_ = 0;
     float* lp_ = nullptr;
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;

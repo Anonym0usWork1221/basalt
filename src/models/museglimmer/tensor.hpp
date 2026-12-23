@@ -4,6 +4,7 @@
 // cards concurrently over sharded W4A4 projections and flash attention.
 #pragma once
 
+#include "basalt/kernels/sampler.hpp"
 #include "basalt/model/batch_window.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/model/multi_gpu.hpp"
@@ -62,6 +63,9 @@ bool draft_mlp_shared(const Geometry& g);
 /// Card 1's device bytes for its share of the drafts' head beside its rows: a pass's logits and their chunks' results.
 uint64_t draft_head_bytes1(const Geometry& g, int rows);
 
+/// Card 1's device bytes for its share of the windows' heads: the final norm, a batch's logits and each session's.
+uint64_t window_head_bytes1(const Geometry& g, int sessions, int rows);
+
 /// The drafts' head on both cards (Session::tensor_draft_head): the block's rows go to card 1, each card runs its rows of the
 /// head and takes their chunks' best (kernels::row_logprob_parts), and card 0 merges them.
 struct DraftHead {
@@ -73,6 +77,20 @@ struct DraftHead {
     float* parts_h = nullptr;                            ///< page-locked [R][card 1's chunks]
     float *logits1 = nullptr, *parts1 = nullptr;         ///< card 1's
     float* parts = nullptr;                              ///< card 0's [R][every chunk]
+};
+
+/// A window's head on both cards (Session::tensor_window), cut where each card's product keeps the whole one's bits: card 1 scores
+/// the later words, from the rows it holds for the drafts, and lists the first ones of each of its rows, as many as the draw
+/// keeps; card 0 draws from those and its own (kernels::first_words). Card 1 keeps its logits, and a call that needs a row's every
+/// word fetches them (Session::whole_rows).
+struct WindowHead {
+    float* norm1 = nullptr;                              ///< card 1's copy of the final norm's weights
+    float* blog1 = nullptr;                              ///< card 1's part of a batch's logits (Shared::blog)
+    kernels::RowWord* words_h = nullptr;                 ///< page-locked [kBatchRows][kSamplerNarrowMax]
+    float* row_h = nullptr;                              ///< page-locked: one row's part from card 1
+    cudaEvent_t listed = nullptr, placed = nullptr;      ///< card 1: the words are in page-locked memory; card 0: they have been read
+    int words = 0;                                       ///< the last batch window's words a row (0: whole rows)
+    int64_t first1 = 0, n1 = 0;                          ///< card 1's first word and their number (0: one card scores them all)
 };
 
 /// What a tensor-parallel model's sessions share across the two cards: rank 1's stream and scratch, and the exchange buffers of
@@ -90,6 +108,7 @@ struct TensorShared {
     uint32_t* ready[kTensorCards] = {};      ///< a decode product's marks of its finished tiles (wgemm::Call::ready), in gen_dev's room
     uint32_t ready_seq[kTensorCards] = {};
     DraftHead head;                          ///< with a drafter
+    WindowHead window;                       ///< with a drafter
     double link_clocks = 0.0;                ///< clocks a byte takes over the slower card's link with both ways in use (peer access: 0)
     TpLink decode_link[kTensorCards];
     bool p2p = false;                        ///< the cards write each other's memory

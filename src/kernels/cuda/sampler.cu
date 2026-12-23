@@ -57,6 +57,7 @@
 #include "sampler_sort.cuh"
 #include "sampler_wide.cuh"
 #include "sampler_compact.cuh"
+#include "sampler_parts.cuh"
 
 namespace basalt::kernels {
 
@@ -311,6 +312,36 @@ void sample_rows_sorted(const float* logits, int n_rows, int n_vocab, const int*
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "sample_rows_sorted launch: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+void first_words(const float* logits, int n_rows, int n, int id0, int k, RowWord* out, void* stream) {
+    if (n_rows <= 0) return;
+    const int n_blocks = (n + kSplitBlockSpan - 1) / kSplitBlockSpan;
+    unsigned* done = nullptr;
+    int2* scratch = n > 0 && k >= 1 && k <= kSelMax && n_blocks <= kSplitMaxBlocks && n_rows <= kSplitMaxRows
+                        ? split_scratch(stream, (size_t) (n_rows > 16 ? n_rows : 16) * n_blocks * kSelMax, &done)
+                        : nullptr;
+    if (scratch == nullptr) {
+        basalt::log::error("basalt", "first_words: no scratch for %d rows of %d words", n_rows, n);
+        std::exit(1);
+    }
+    const cudaStream_t cs = (cudaStream_t) stream;
+    sampler_split_part_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_rows), kSplitWarps * 32, 0, cs>>>(
+        logits, n, nullptr, 0, SamplerParams{}, k, n_blocks, scratch);
+    sampler_first_kernel<<<(unsigned) n_rows, 32, 0, cs>>>(scratch, n_blocks, n, k, id0, out);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
+        basalt::log::error("basalt", "first_words launch: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+void place_words(const RowWord* words, int n_rows, int k, int id0, int n_vocab, float* logits, void* stream) {
+    if (n_rows <= 0) return;
+    sampler_place_kernel<<<(unsigned) n_rows, 1024, 0, (cudaStream_t) stream>>>(words, k, id0, n_vocab, logits);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
+        basalt::log::error("basalt", "place_words launch: %s", cudaGetErrorString(e));
         std::exit(1);
     }
 }

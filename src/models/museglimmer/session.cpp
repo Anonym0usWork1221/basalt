@@ -142,6 +142,10 @@ Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
     split_sync();
     tensor_sync();
+    if (logits1_) {
+        const core::OnDevice on(sh_->tensor->devs[1]);
+        cudaFree(logits1_);
+    }
     graphs_.clear();
     split_graphs_.clear();
     for (void* p : bufs_) cudaFree(p);

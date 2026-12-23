@@ -167,6 +167,104 @@ void check_multi_slot_lookup(model::ModelAdapter& adapter, model::LoadRequest re
     check(resume_exact, "lone wide lookup after decode_batch and kv_trim matches regular blocks bit for bit");
 }
 
+// Tensor mode: for a draw that keeps few words both cards score a window's rows, and the main card gets the other one's best words
+// alone. Session 0 goes on by its drafts that way; session 1 reads the kept path as a window whose logits are asked for, which
+// has whole rows. The picks, a redraw without the window's pick and every logit asked for afterwards are the same bits, for
+// greedy and sampled draws, in tree windows, plain ones and a batch.
+void check_shared_head(model::ModelAdapter& adapter, model::LoadRequest req) {
+    req.sessions = 2;
+    model::Started started;
+    need(adapter.start(req, started), "start for the head");
+    model::ModelSession* ss[2] = {started.sessions[0].get(), started.sessions[1].get()};
+    const int vocab = (int) started.model->desc().n_vocab;
+    const int32_t prompt[5] = {954, 7963, 323, 11698, 373};
+    std::vector<float> row(vocab), whole(vocab), last(vocab);
+    std::vector<uint32_t> mask((size_t) (vocab + 31) / 32);
+    for (int k = 0; k < 2; ++k) need(ss[k]->prepare(), "prepare for the head");
+    for (const int top_k : {0, 20, 64}) {
+        kernels::SamplerParams sp;
+        sp.greedy = top_k == 0;
+        sp.top_k = top_k, sp.top_p = 0.95f, sp.temperature = top_k == 0 ? 0.f : 1.f, sp.seed = 11;
+        bool picks = true, logits = true, redraws = true;
+        int trees = 0, moved = 0;
+        int64_t pos = 5;
+        int32_t anchor = -1;
+        for (int k = 0; k < 2; ++k) {
+            ss[k]->kv_trim(0);
+            need(ss[k]->kv_back(512), "kv_back for the head");
+            model::DecodeRequest r;
+            r.tokens = prompt, r.n_tokens = 5, r.next_token = &anchor, r.sampling = &sp;
+            need(ss[k]->decode_window(r), "the head's prompt");
+        }
+        const auto same = [&](int rows, const int32_t* a, const int32_t* b) {
+            picks &= std::memcmp(a, b, (size_t) rows * 4) == 0;
+            for (int t = 0; t < rows; ++t) {
+                int32_t again[2] = {-1, -2};
+                std::fill(mask.begin(), mask.end(), ~0u);
+                mask[(size_t) a[t] >> 5] &= ~(1u << (a[t] & 31));
+                for (int k = 0; k < 2 && t % 3 == 0; ++k) need(ss[k]->resample_row(t, mask.data(), nullptr, again[k]), "redraw");
+                redraws &= t % 3 != 0 || (again[0] == again[1] && again[0] != a[t]);
+                need(ss[0]->copy_logits(t, row.data()), "copy a shared row");
+                need(ss[1]->copy_logits(t, whole.data()), "copy a whole row");
+                logits &= std::memcmp(row.data(), whole.data(), row.size() * 4) == 0;
+            }
+        };
+        for (int step = 0; step < 24; ++step) {
+            int32_t win[2][16] = {{anchor}}, out[2][16] = {};
+            float conf[16] = {};
+            int n = 0, kept = -1;
+            if (step % 4 != 3) {   // every fourth window has no drafts
+                need(ss[0]->draft_begin(anchor, pos, 15), "draft_begin for the head");
+                need(ss[0]->draft_end(win[0] + 1, conf, 15, n, {}), "draft_end for the head");
+            }
+            sp.counter = (uint64_t) pos;
+            model::DecodeRequest r;
+            r.tokens = win[0], r.n_tokens = n + 1, r.pos = pos, r.row_tokens = out[0], r.sampling = &sp, r.tree_accepted = &kept;
+            need(ss[0]->decode_window(r), "a window of the head");
+            if (kept < 0)
+                for (kept = 0; kept < n && win[0][kept + 1] == out[0][kept];) ++kept;
+            else ++trees, moved += kept > 0 && !std::equal(out[0], out[0] + kept, win[0] + 1);
+            win[1][0] = anchor;
+            std::copy(out[0], out[0] + kept, win[1] + 1);
+            r = {};
+            r.tokens = win[1], r.n_tokens = kept + 1, r.pos = pos, r.row_tokens = out[1], r.sampling = &sp, r.logits = last.data();
+            need(ss[1]->decode_window(r), "a whole window of the head");
+            same(kept + 1, out[0], out[1]);
+            pos += kept + 1;
+            anchor = out[0][kept];
+        }
+        const std::string who = top_k == 0 ? "greedy" : "top_k " + std::to_string(top_k);
+        check(picks, "the shared head picks what whole rows pick, " + who + " (" + std::to_string(pos - 5) + " words, " +
+                         std::to_string(trees) + " trees, " + std::to_string(moved) + " with a moved path)");
+        check(redraws, "a redraw without the pick is the whole rows', " + who);
+        check(logits, "every logit asked for is the whole rows', " + who);
+        // both sessions' next window in one batch, against each one's own with whole rows
+        int32_t tokens[16], together[2][16] = {}, alone[16] = {};
+        for (int i = 0; i < 16; ++i) tokens[i] = 1 + (i * 3967) % vocab;
+        tokens[0] = anchor, sp.counter = (uint64_t) pos;
+        kernels::SamplerParams greedy;
+        greedy.greedy = true, greedy.temperature = 0.f;
+        model::DecodeRequest both[2] = {};
+        for (int k = 0; k < 2; ++k) both[k].tokens = tokens, both[k].n_tokens = 16, both[k].pos = pos, both[k].row_tokens = together[k];
+        both[0].sampling = &sp, both[1].sampling = &greedy;
+        need(ss[0]->round_begin(2), "round_begin for the head");
+        need(ss[0]->decode_batch(ss, both, 2), "a batch of the head");
+        bool batch = true;
+        std::vector<float> rows((size_t) vocab * 2);
+        for (int k = 0; k < 2; ++k) need(ss[k]->copy_logits(9, rows.data() + (size_t) k * vocab), "copy a batch row");
+        need(ss[0]->round_begin(1), "round_begin after the batch");
+        for (int k = 0; k < 2; ++k) {
+            model::DecodeRequest r = both[k];
+            r.row_tokens = alone, r.logits = last.data();
+            need(ss[k]->decode_window(r), "a whole window after the batch");
+            need(ss[k]->copy_logits(9, whole.data()), "copy its row");
+            batch &= std::memcmp(alone, together[k], sizeof alone) == 0 &&
+                     std::memcmp(whole.data(), rows.data() + (size_t) k * vocab, whole.size() * 4) == 0;
+        }
+        check(batch, "a batch's shared head is each window's whole one, " + who + " beside greedy");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -226,6 +324,7 @@ int main(int argc, char** argv) {
         check_multi_slot_lookup(*a, req);
     }
     if (tensor) {
+        check_shared_head(*a, req);
         std::printf("%s\n", g_failures ? "FAILED" : "all ok");
         return g_failures ? 1 : 0;
     }

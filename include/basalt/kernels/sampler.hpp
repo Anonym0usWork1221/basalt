@@ -123,6 +123,18 @@ inline bool sampler_rows_share(const SamplerParams& a, const SamplerParams& b) {
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                    const SamplerParams& p, int* out, void* stream);
 
+/// Rows whose logits lie on two cards, drawn on one of them. On the other card first_words lists each row's first `k` words
+/// (1 .. kSamplerNarrowMax) in the order the sampler takes them, from its part of the rows (`logits` [n_rows][n], the words from `id0`
+/// on), into `out` [n_rows][k], device or mapped page-locked memory; id -1 past the last. On the drawing card place_words makes
+/// every word from `id0` on of `logits` [n_rows][n_vocab] -inf but for the listed ones. A draw that keeps at most `k` words
+/// (greedy: 1) and has no bias, mask or penalties then picks what it picks from the whole rows, bit for bit.
+struct RowWord {
+    int32_t id;
+    float logit;
+};
+void first_words(const float* logits, int n_rows, int n, int id0, int k, RowWord* out, void* stream);
+void place_words(const RowWord* words, int n_rows, int k, int id0, int n_vocab, float* logits, void* stream);
+
 // sample_tokens, and on the sampled path also qprob[t] (t < n_query) = the probability of token query[t] under row
 // t's final distribution (the chain's survivors after temperature; 0 outside them).  The picks are sample_tokens'
 // own.  On the greedy path qprob is not written.  `query` and `qprob` are device (or mapped) pointers.
