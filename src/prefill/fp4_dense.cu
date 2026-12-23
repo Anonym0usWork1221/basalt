@@ -21,6 +21,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -539,9 +540,7 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
     }
 }
 
-// A supplied row maximum makes all 16-value groups independent. The other paths
-// compute row reductions in one warp.
-constexpr int kAmaxThreads = 128;
+constexpr int kRowThreads = 128;   // a row's threads: its 16-value groups are independent once its scale is known
 
 // Token scale g = amax / (6 * 448); per 16 values
 // a UE4M3 scale of block amax / (6 g); codes round to nearest even on x / (scale * g), value 2b in byte b's low nibble.
@@ -550,12 +549,14 @@ constexpr int kAmaxThreads = 128;
 // AMAX: each row's largest |value| is given (rowmax), so the row is read once.  In: float or __nv_bfloat16 rows.
 // fixed_g: one calibrated scale for every token (a checkpoint's static input_scale) in place of amax / (6 * 448); a
 // value past 6 * 448 * g saturates.
+// Without AMAX a row is gone over two or three times: it comes into shared memory once and is read there, a row a block. Its norm's
+// sum keeps one warp's order (every warp computes it).
 template <bool NORM, bool AMAX = false, class In = float, class Xn = float>
 __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
                                 float* __restrict__ gs, int cols, int64_t ld, int64_t rows, const float* __restrict__ nw = nullptr,
                                 float eps = 0.0f, Xn* __restrict__ xn = nullptr, const float* __restrict__ rowmax = nullptr,
                                 const float* __restrict__ fixed_g = nullptr) {
-    constexpr int threads = AMAX ? kAmaxThreads : 32;
+    constexpr int threads = kRowThreads;
     const int lane = threadIdx.x % threads;
     const int64_t r = (int64_t) blockIdx.x * (blockDim.x / threads) + threadIdx.x / threads;
     const int nb = cols / 16, ktiles = cols / 256;
@@ -566,10 +567,20 @@ __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ 
         return;
     }
     const In* xr = x + r * ld;
+    extern __shared__ __align__(16) unsigned char held[];
+    if constexpr (!AMAX) {
+        constexpr int per = 16 / sizeof(In);
+        In* const row = reinterpret_cast<In*>(held);
+        for (int i = lane * per; i < cols; i += threads * per) cp16z(row + i, xr + i, 16);
+        asm volatile("cp.async.commit_group;" ::: "memory");
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+        xr = row;
+    }
     float inv_rms = 1.0f;
     if (NORM) {
         float ss = 0.0f;
-        for (int b = lane; b < nb; b += 32) {
+        for (int b = lane & 31; b < nb; b += 32) {
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 float4 v;
@@ -609,7 +620,7 @@ __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ 
     if (AMAX) {
         amax = rowmax[r];
     } else if (!fixed_g || (NORM && xn)) {
-        for (int b = lane; b < nb; b += 32) {
+        for (int b = lane; b < nb; b += threads) {
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const float4 v = val4(16 * b + 4 * i);
@@ -628,6 +639,11 @@ __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ 
         }
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        float* const warp_max = reinterpret_cast<float*>(held + (size_t) cols * sizeof(In));   // after the row
+        if ((lane & 31) == 0) warp_max[lane >> 5] = amax;
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < threads / 32; ++k) amax = fmaxf(amax, warp_max[k]);
     }
     const float g = fixed_g ? *fixed_g : amax * (1.0f / (6.0f * 448.0f));
     if (lane == 0) gs[r] = g;
@@ -703,6 +719,23 @@ TmaDesc map_2d(const void* base, uint64_t cols, uint64_t rows, uint64_t stride, 
 
 int64_t padded(int64_t tokens) { return (tokens + kBT - 1) / kBT * kBT; }
 
+// quantize_kernel over `rows` rows, a block each; its shared memory holds the row and the warps' maxima.
+template <bool NORM, class In = float, class Xn = float>
+void launch_quantize(const In* x, void* act, float* gs, int64_t cols, int64_t ld, int64_t rows, const float* nw, float eps, Xn* xn,
+                     const float* fixed_g, void* stream) {
+    const size_t smem = (size_t) cols * sizeof(In) + kRowThreads / 32 * sizeof(float);
+    if (smem > 99 * 1024) {
+        basalt::log::error("basalt", "fp4 dense: quantize: a row of %lld values", (long long) cols);
+        std::exit(1);
+    }
+    const auto fn = quantize_kernel<NORM, false, In, Xn>;
+    ck(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem), "smem");
+    uint8_t* codes = (uint8_t*) act;
+    uint8_t* scales = codes + (size_t) rows * (size_t) (cols / 2);
+    fn<<<(unsigned) padded(rows), kRowThreads, smem, (cudaStream_t) stream>>>(x, codes, scales, gs, (int) cols, ld, rows, nw, eps, xn,
+                                                                             nullptr, fixed_g);
+}
+
 template <bool SWIGLU, bool ADD, bool BF = false, bool F32 = false> void launch(Params p, const void* w0, const void* w1, int64_t rows, int64_t K,
                                              const void* act, int64_t tokens, cudaStream_t s) {
     constexpr int loaded_rows = kBR / (SWIGLU ? 2 : 1);
@@ -763,10 +796,7 @@ void quantize(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act,
         basalt::log::error("basalt", "fp4 dense: quantize %lld columns, ld %lld", (long long) cols, (long long) ld);
         std::exit(1);
     }
-    uint8_t* codes = (uint8_t*) act;
-    uint8_t* scales = codes + (size_t) rows * (size_t) (cols / 2);
-    const unsigned grid = (unsigned) ((padded(rows) + 7) / 8);
-    quantize_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(x, codes, scales, gs, (int) cols, ld, rows);
+    launch_quantize<false>(x, act, gs, cols, ld, rows, nullptr, 0.0f, (float*) nullptr, nullptr, stream);
     ck(cudaGetLastError(), "quantize");
 }
 
@@ -777,11 +807,7 @@ void quantize_static(const float* x, int64_t rows, int64_t cols, int64_t ld, con
         basalt::log::error("basalt", "fp4 dense: quantize_static %lld columns, ld %lld", (long long) cols, (long long) ld);
         std::exit(1);
     }
-    uint8_t* codes = (uint8_t*) act;
-    uint8_t* scales = codes + (size_t) rows * (size_t) (cols / 2);
-    const unsigned grid = (unsigned) ((padded(rows) + 7) / 8);
-    quantize_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(x, codes, scales, gs, (int) cols, ld, rows, nullptr, 0.0f,
-                                                                    (float*) nullptr, nullptr, input_scale);
+    launch_quantize<false>(x, act, gs, cols, ld, rows, nullptr, 0.0f, (float*) nullptr, input_scale, stream);
     ck(cudaGetLastError(), "quantize_static");
 }
 
@@ -792,11 +818,7 @@ void rms_norm_quantize_static(const float* x, const float* w, float eps, int64_t
         basalt::log::error("basalt", "fp4 dense: rms_norm_quantize_static %lld columns", (long long) cols);
         std::exit(1);
     }
-    uint8_t* codes = (uint8_t*) act;
-    uint8_t* scales = codes + (size_t) rows * (size_t) (cols / 2);
-    const unsigned grid = (unsigned) ((padded(rows) + 7) / 8);
-    quantize_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(x, codes, scales, gs, (int) cols, cols, rows, w, eps,
-                                                                   (float*) nullptr, nullptr, input_scale);
+    launch_quantize<true>(x, act, gs, cols, cols, rows, w, eps, (float*) nullptr, input_scale, stream);
     ck(cudaGetLastError(), "rms_norm_quantize_static");
 }
 
@@ -809,7 +831,7 @@ void quantize_amax(const uint16_t* x, const float* rowmax, int64_t rows, int64_t
     }
     uint8_t* codes = (uint8_t*) act;
     uint8_t* scales = codes + (size_t) rows * (size_t) (cols / 2);
-    constexpr int per_block = 256 / kAmaxThreads;
+    constexpr int per_block = 256 / kRowThreads;
     const unsigned grid = (unsigned) ((padded(rows) + per_block - 1) / per_block);
     quantize_kernel<false, true, __nv_bfloat16><<<grid, 256, 0, (cudaStream_t) stream>>>(reinterpret_cast<const __nv_bfloat16*>(x), codes, scales, gs, (int) cols, ld, rows, nullptr, 0.0f,
                                                                           static_cast<float*>(nullptr), rowmax);
@@ -823,10 +845,7 @@ void rms_norm_quantize(const float* x, const float* w, float eps, int64_t rows, 
         basalt::log::error("basalt", "fp4 dense: rms_norm_quantize %lld columns", (long long) cols);
         std::exit(1);
     }
-    uint8_t* codes = (uint8_t*) act;
-    uint8_t* scales = codes + (size_t) rows * (size_t) (cols / 2);
-    const unsigned grid = (unsigned) ((padded(rows) + 7) / 8);
-    quantize_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(x, codes, scales, gs, (int) cols, cols, rows, w, eps, xn);
+    launch_quantize<true>(x, act, gs, cols, cols, rows, w, eps, xn, nullptr, stream);
     ck(cudaGetLastError(), "rms_norm_quantize");
 }
 
@@ -872,12 +891,8 @@ void rms_norm_quantize(const uint16_t* x, const float* w, float eps, int64_t row
         basalt::log::error("basalt", "fp4 dense: rms_norm_quantize %lld columns", (long long) cols);
         std::exit(1);
     }
-    uint8_t* codes = (uint8_t*) act;
-    uint8_t* scales = codes + (size_t) rows * (size_t) (cols / 2);
-    const unsigned grid = (unsigned) ((padded(rows) + 7) / 8);
-    quantize_kernel<true, false, __nv_bfloat16, __nv_bfloat16><<<grid, 256, 0, (cudaStream_t) stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(x), codes, scales, gs, (int) cols, cols, rows, w, eps,
-        reinterpret_cast<__nv_bfloat16*>(xn));
+    launch_quantize<true>(reinterpret_cast<const __nv_bfloat16*>(x), act, gs, cols, cols, rows, w, eps,
+                          reinterpret_cast<__nv_bfloat16*>(xn), nullptr, stream);
     ck(cudaGetLastError(), "rms_norm_quantize");
 }
 
