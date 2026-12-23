@@ -58,6 +58,13 @@ struct KvFloorCheck {
 };
 bool check_kv_floors(const std::vector<KvFloorCheck>& cards, std::string& err);
 
+/// The host's side of cells_move: rows [at, at + n) end to end at `p`, to be filled (towards the card) or taken (from it).
+using CellsHost = std::function<void(uint8_t* p, int64_t at, int64_t n)>;
+
+/// `rows` rows of `row` bytes, row r at dev + r * cs on the current device, through page-locked memory a piece at a time
+/// (cells_copy.cu). Synchronous; the device has no other work on these cells.
+bool cells_move(uint8_t* dev, size_t row, int64_t cs, int64_t rows, bool to_host, const CellsHost& host);
+
 /// Bytes [at, at + n) of a cache's cells laid end to end (`row` bytes a cell) between host memory and the card, where cell c
 /// lives at dev + c * cs (cs 0: end to end there too). Synchronous.
 bool cells_copy(uint8_t* host, uint8_t* dev, size_t at, size_t n, size_t row, int64_t cs, bool to_host);

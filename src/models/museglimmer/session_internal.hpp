@@ -292,6 +292,8 @@ private:
     // [tensor] tensor_forward.cpp: two-card tensor parallelism
     bool tensor_init(std::string& err);
     bool tensor_sync() const;
+    /// [tensor] Every global layer's cells of `positions` positions into the image (kSave) or from it, both cards at once.
+    template <bool kSave, class Image> bool tensor_cells(Image& kv, int64_t positions);
     /// False once a card gave up waiting for the other one: read after a window's sync, whose rows are wrong then.
     bool cards_met() const;
     /// The window's sync, and whether its rows count.

@@ -2,6 +2,10 @@
 // global layers' cells, the KV pool's growth and trim.
 #include "models/museglimmer/session_internal.hpp"
 
+#include <algorithm>
+#include <cstring>
+#include <thread>
+
 namespace basalt::models::museglimmer {
 
 namespace {
@@ -17,33 +21,56 @@ CellParts cell_parts(KvType t, int hd) {
             t == KvType::I8 ? (size_t) (hd / kKvGroup) * 2 : t == KvType::N4 ? (size_t) hd / kKvGroup4 : 0};
 }
 
-void pack_cell(uint8_t* full, size_t row, const uint8_t* h0, const uint8_t* h1, int n_kv, const CellParts& part) {
-    const int nh = n_kv / 2;
-    const size_t codes = (size_t) n_kv * part.code;
-    for (int h = 0; h < n_kv; ++h) {
-        const bool second = h >= nh;
-        const uint8_t* src = (second ? h1 : h0) + (size_t) (second ? h - nh : h) * part.code;
-        std::memcpy(full + (size_t) h * part.code, src, part.code);
-        if (part.scale != 0) {
-            const uint8_t* sc = (second ? h1 : h0) + (size_t) nh * part.code + (size_t) (second ? h - nh : h) * part.scale;
-            std::memcpy(full + codes + (size_t) h * part.scale, sc, part.scale);
+/// What a card holds of a cell cut over two: `n` bytes at `half` of its own cell, at `full` of the whole one.
+struct HalfPart {
+    size_t half = 0, full = 0, n = 0;
+};
+
+/// Rows [at, at + n) of a layer's whole cells (`row` bytes each) in the host image `buf`, their `part`s to or from `p`, `used` bytes
+/// a row there. The image's segments end anywhere in a cell.
+template <bool kOut, class Buffer>
+bool move_halves(Buffer& buf, size_t row, const HalfPart (&part)[2], uint8_t* p, size_t used, int64_t at, int64_t n) {
+    return buf.visit((size_t) at * row, (size_t) n * row, [&](auto* seg, size_t bytes, size_t from) {
+        const size_t end = from + bytes;
+        for (size_t c = from / row; c * row < end; ++c) {
+            const size_t cell = c * row;
+            uint8_t* const h = p + (c - (size_t) at) * used;
+            for (const HalfPart& s : part) {
+                const size_t a = std::max(cell + s.full, from), b = std::min(cell + s.full + s.n, end);
+                if (a >= b) continue;
+                uint8_t* const mine = h + s.half + (a - cell - s.full);
+                if constexpr (kOut) std::memcpy(seg + (a - from), mine, b - a);
+                else std::memcpy(mine, seg + (a - from), b - a);
+            }
         }
-    }
-    std::memset(full + codes + (size_t) n_kv * part.scale, 0, row - codes - (size_t) n_kv * part.scale);
+        return true;
+    });
 }
 
-void unpack_cell(uint8_t* h0, uint8_t* h1, const uint8_t* full, int n_kv, const CellParts& part) {
-    const int nh = n_kv / 2;
-    const size_t codes = (size_t) n_kv * part.code;
-    for (int h = 0; h < n_kv; ++h) {
-        const bool second = h >= nh;
-        uint8_t* dst = (second ? h1 : h0) + (size_t) (second ? h - nh : h) * part.code;
-        std::memcpy(dst, full + (size_t) h * part.code, part.code);
-        if (part.scale != 0) {
-            uint8_t* sc = (second ? h1 : h0) + (size_t) nh * part.code + (size_t) (second ? h - nh : h) * part.scale;
-            std::memcpy(sc, full + codes + (size_t) h * part.scale, part.scale);
+/// Zeros in rows [at, at + n) of the whole cells from byte `used` of each on.
+bool zero_tails(core::ConversationBuffer& buf, size_t row, size_t used, int64_t at, int64_t n) {
+    for (int64_t c = at; c < at + n; ++c)
+        if (!buf.visit((size_t) c * row + used, row - used, [](uint8_t* p, size_t k, size_t) { std::memset(p, 0, k); return true; })) return false;
+    return true;
+}
+bool zero_tails(const core::ConversationBuffer&, size_t, size_t, int64_t, int64_t) { return true; }
+
+/// Runs fn(card) for both cards at once, each on its device; false when one says so or throws.
+template <class Fn>
+bool on_both_cards(const int (&device)[2], const Fn& fn) {
+    bool ok[2] = {};
+    const auto run = [&](int card) {
+        try {
+            const core::OnDevice on(device[card]);
+            ok[card] = fn(card);
+        } catch (const std::exception&) {
+            ok[card] = false;
         }
-    }
+    };
+    std::thread other(run, 1);
+    run(0);
+    other.join();
+    return ok[0] && ok[1];
 }
 
 }  // namespace
@@ -163,49 +190,43 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
         };
         k.k.resize_for_overwrite(run);
         k.v.resize_for_overwrite(run);
-        if (m_.tensor()) {
-            const KvType t = layer_kv(m_.kv_type(), false);
-            const size_t half = (size_t) kv_cell_bytes(t, g_.n_kv / 2, g_.hd);
-            if (g_.n_kv % 2 != 0) return {model::Status::NotImplemented, "museglimmer: tensor cell parking needs an even KV head count"};
-            const CellParts part = cell_parts(t, g_.hd);
-            std::vector<uint8_t> h0((size_t) positions * half), h1((size_t) positions * half);
-            auto copy_pair = [&](const void* d0, int64_t cs0, const void* d1, int64_t cs1, core::ConversationBuffer& to) {
-                {
-                    const core::OnDevice on0(m_.device_of(0));
-                    if (!core::cells_copy(h0.data(), (uint8_t*) d0, 0, h0.size(), half, cs0, true)) return false;
-                }
-                {
-                    const core::OnDevice on1(m_.device_of(1));
-                    if (!core::cells_copy(h1.data(), (uint8_t*) d1, 0, h1.size(), half, cs1, true)) return false;
-                }
-                std::vector<uint8_t> full(row);
-                size_t built = (size_t) -1;
-                return to.visit(0, to.size(), [&](uint8_t* p_buf, size_t n, size_t at) {
-                    for (size_t off = 0; off < n; ) {
-                        const size_t pos_i = (at + off) / row;
-                        const size_t in_r = (at + off) % row;
-                        const size_t take = std::min(n - off, row - in_r);
-                        if (built != pos_i) {
-                            pack_cell(full.data(), row, h0.data() + pos_i * half, h1.data() + pos_i * half, g_.n_kv, part);
-                            built = pos_i;
-                        }
-                        std::memcpy(p_buf + off, full.data() + in_r, take);
-                        off += take;
-                    }
-                    return true;
-                });
-            };
-            if (!copy_pair(caches_[(size_t) l].k, caches_[(size_t) l].cs, tensor_caches_[(size_t) l].k, tensor_caches_[(size_t) l].cs, k.k) ||
-                !copy_pair(caches_[(size_t) l].v, caches_[(size_t) l].cs, tensor_caches_[(size_t) l].v, tensor_caches_[(size_t) l].cs, k.v))
-                return {model::Status::Error, "museglimmer: reading a cache back failed"};
-        } else {
+        if (!m_.tensor()) {
             const core::OnDevice on(m_.device_of(m_.card_of(l)));   // [split] the cells' card: its pool maps them for it alone
             if (!down(caches_[(size_t) l].k, k.k) || !down(caches_[(size_t) l].v, k.v))
                 return {model::Status::Error, "museglimmer: reading a cache back failed"};
         }
         kv.push_back(std::move(k));
     }
+    if (m_.tensor() && !tensor_cells<true>(kv, positions)) return {model::Status::Error, "museglimmer: reading a cache back failed"};
     return {};
+}
+
+// [tensor] Every global layer's cells between the image and the cards, each card's half of the heads on a thread of its own: a cell
+// holds every head's codes, then every head's scales, then zeros up to its size.
+template <bool kSave, class Image>
+bool Session::tensor_cells(Image& kv, int64_t positions) {
+    if (g_.n_kv % 2 != 0) return false;
+    const CellParts part = cell_parts(layer_kv(m_.kv_type(), false), g_.hd);
+    const size_t codes = (size_t) g_.n_kv / 2 * part.code, scales = (size_t) g_.n_kv / 2 * part.scale, row = cell_bytes(), used = codes + scales;
+    return on_both_cards({m_.device_of(0), m_.device_of(1)}, [&](int card) {
+        const HalfPart mine[2] = {{0, (size_t) card * codes, codes}, {codes, 2 * codes + (size_t) card * scales, scales}};
+        size_t i = 0;
+        for (int l = 0; l < g_.n_layers; ++l) {
+            if (g_.swa[(size_t) l]) continue;
+            const SegKv& c = (card == 0 ? caches_ : tensor_caches_)[(size_t) l];
+            const auto move = [&](void* dev, auto& image) {
+                bool ok = true;
+                const auto host = [&](uint8_t* p, int64_t at, int64_t n) {
+                    ok = move_halves<kSave>(image, row, mine, p, used, at, n) && ok;
+                    if (kSave && card == 0 && row > 2 * used) ok = zero_tails(image, row, 2 * used, at, n) && ok;
+                };
+                return core::cells_move(static_cast<uint8_t*>(dev), used, c.cs, positions, kSave, host) && ok;
+            };
+            if (!move(c.k, kv[i].k) || !move(c.v, kv[i].v)) return false;
+            ++i;
+        }
+        return true;
+    });
 }
 
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
@@ -229,47 +250,14 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
                 return core::cells_copy(const_cast<uint8_t*>(p), (uint8_t*) dev, at, n, row, cs, false);
             });
         };
-        if (m_.tensor()) {
-            const KvType t = layer_kv(m_.kv_type(), false);
-            const size_t half = (size_t) kv_cell_bytes(t, g_.n_kv / 2, g_.hd);
-            if (g_.n_kv % 2 != 0) return {model::Status::NotImplemented, "museglimmer: tensor cell restore needs an even KV head count"};
-            const CellParts part = cell_parts(t, g_.hd);
-            std::vector<uint8_t> h0((size_t) positions * half), h1((size_t) positions * half);
-            auto put_pair = [&](void* d0, int64_t cs0, void* d1, int64_t cs1, const core::ConversationBuffer& from) {
-                std::vector<uint8_t> full(row);
-                const bool ok = from.visit(0, run, [&](const uint8_t* p_buf, size_t n, size_t at) {
-                    for (size_t off = 0; off < n; ) {
-                        const size_t pos_i = (at + off) / row;
-                        const size_t in_r = (at + off) % row;
-                        const size_t take = std::min(n - off, row - in_r);
-                        std::memcpy(full.data() + in_r, p_buf + off, take);
-                        off += take;
-                        if (in_r + take == row)
-                            unpack_cell(h0.data() + pos_i * half, h1.data() + pos_i * half, full.data(), g_.n_kv, part);
-                    }
-                    return true;
-                });
-                if (!ok) return false;
-                {
-                    const core::OnDevice on0(m_.device_of(0));
-                    if (!core::cells_copy(h0.data(), (uint8_t*) d0, 0, h0.size(), half, cs0, false)) return false;
-                }
-                {
-                    const core::OnDevice on1(m_.device_of(1));
-                    if (!core::cells_copy(h1.data(), (uint8_t*) d1, 0, h1.size(), half, cs1, false)) return false;
-                }
-                return true;
-            };
-            if (!put_pair(caches_[(size_t) l].k, caches_[(size_t) l].cs, tensor_caches_[(size_t) l].k, tensor_caches_[(size_t) l].cs, kv[i].k) ||
-                !put_pair(caches_[(size_t) l].v, caches_[(size_t) l].cs, tensor_caches_[(size_t) l].v, tensor_caches_[(size_t) l].cs, kv[i].v))
-                return {model::Status::Error, "museglimmer: writing a cache back failed"};
-        } else {
+        if (!m_.tensor()) {
             const core::OnDevice on(m_.device_of(m_.card_of(l)));
             if (!up(caches_[(size_t) l].k, kv[i].k) || !up(caches_[(size_t) l].v, kv[i].v))
                 return {model::Status::Error, "museglimmer: writing a cache back failed"};
         }
         ++i;
     }
+    if (m_.tensor() && !tensor_cells<false>(kv, positions)) return {model::Status::Error, "museglimmer: writing a cache back failed"};
     return {};
 }
 

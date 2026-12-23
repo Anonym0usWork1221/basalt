@@ -1,6 +1,5 @@
 // src/core/pooled_kv.cpp - a session's per-position caches backed from a model's KV pool (pooled_kv.hpp).
 #include "basalt/core/pooled_kv.hpp"
-#include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
@@ -8,26 +7,6 @@
 #include <algorithm>
 
 namespace basalt::core {
-
-bool cells_copy(uint8_t* host, uint8_t* dev, size_t at, size_t n, size_t row, int64_t cs, bool to_host) {
-    const auto one = [&](uint8_t* h, uint8_t* d, size_t k) {
-        return device_copy(to_host ? h : d, to_host ? d : h, k, to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice) == cudaSuccess;
-    };
-    if (cs == 0) return one(host, dev + at, n);
-    const auto addr = [&](size_t x) { return dev + (x / row) * (size_t) cs + x % row; };
-    if (at % row != 0) {   // the rest of a cell
-        const size_t k = std::min(n, row - at % row);
-        if (!one(host, addr(at), k)) return false;
-        host += k, at += k, n -= k;
-    }
-    if (const size_t rows = n / row; rows > 0) {
-        const cudaError_t e = to_host ? cudaMemcpy2D(host, row, addr(at), (size_t) cs, row, rows, cudaMemcpyDeviceToHost)
-                                      : cudaMemcpy2D(addr(at), (size_t) cs, host, row, row, rows, cudaMemcpyHostToDevice);
-        if (e != cudaSuccess) return false;
-        host += rows * row, at += rows * row, n -= rows * row;
-    }
-    return n == 0 || one(host, addr(at), n);
-}
 
 bool SharedKvPool::open_reservoir(std::string& err) {
     const uint64_t gran = vmm::supported() ? vmm::granularity() : 0;
