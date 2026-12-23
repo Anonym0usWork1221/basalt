@@ -184,7 +184,8 @@ on both cards, and gives each card its half of every layer's KV cache. Every sha
 boundaries: `n_embd`, the local query width (`(n_head / 2) * hd`) and the local feed-forward width (`n_ff / 2`) must be
 multiples of 256 for the prompt products; other shapes are refused. Decode windows launch their kernels directly, a layer on
 both cards at a time, and exchange partial sums as packed int8 rows through mapped page-locked memory; an exchange starts while
-the product that makes its values still runs. Prompts run two chunks at once over the sharded W4A4 projections, one computing
+the product that makes its values still runs, and its rows take turns on a card's link, at the pace the link was timed at when the
+model loaded. Prompts run two chunks at once over the sharded W4A4 projections, one computing
 while the other's rows cross: the attention's heads as NVFP4 rows, for which each card holds the whole output projection
 (0.37 GiB more a card), and the MLP's partial sums in four parts. The embedding, the prompts' final norm and the drafter's
 attention stay on the main card; the image encoder runs there. A draft block's MLPs run half on each card, and

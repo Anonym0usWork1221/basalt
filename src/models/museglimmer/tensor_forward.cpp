@@ -194,8 +194,8 @@ bool TensorShared::init_head(const MuseGlimmerModel& m, int rows, std::string& e
     return ok;
 }
 
-// The slower link's speed, for the pace of the rows that cross beside a running product (TpEarly): both cards copy out and in at
-// once, as an exchange does. A few ms.
+// Each card's link, for the pace of the rows that cross beside a running product (TpEarly): the card copies out and in at once, as
+// an exchange does. A few ms.
 bool TensorShared::time_links(std::string& err) {
     constexpr size_t kBytes = 8u << 20;
     bool ok = true;
@@ -215,7 +215,7 @@ bool TensorShared::time_links(std::string& err) {
         }
         int khz = 0;
         ok = ok && cudaDeviceGetAttribute(&khz, cudaDevAttrClockRate, devs[r]) == cudaSuccess;
-        if (ok) link_clocks = std::max(link_clocks, best * khz * 1e3 / (double) kBytes);
+        if (ok) link_clocks[r] = best * khz * 1e3 / (double) kBytes;
         for (cudaStream_t s : st)
             if (s) cudaStreamDestroy(s);
         if (host) cudaFreeHost(host);
@@ -411,6 +411,7 @@ void Session::tensor_layer(int l, int rank, int rows, int64_t full_keys, bool tr
     const int64_t QG = 2 * qd + 2 * kd;
     const int32_t* pos = x.io + x.R;
     constexpr int64_t kWarmKeys = 8192;
+    constexpr double kTurn = 0.8;   // of the time two copies take for a row's bytes: kernels' accesses pass a link a little faster
 
     // a sublayer's last product, whose partial sums start to cross while it runs
     const auto last = [&](const Mat& m, float* y, const void* act) {
@@ -420,8 +421,10 @@ void Session::tensor_layer(int l, int rank, int rows, int64_t full_keys, bool tr
         c.m[0] = {m.w, m.rows, m.scale, y, E};
         c.ready = ts.ready[rank], c.ready_seq = ++ts.ready_seq[rank];
         wg::gemm(c, act, rows, x.ws, st);
-        const int values = (int) (wg::early_rows(c) / 256 * 256);
-        return TpEarly{c.ready, c.ready_seq, values, (int) (ts.link_clocks * (double) bk::tp_row_bytes(values))};
+        const int values = (int) (wg::early_rows(c) / 512 * 512);
+        // a row's turn on the link: the early ones cross beside the product, no faster than the slower card takes them
+        const auto turn = [](double clocks, int n) { return (int) (kTurn * clocks * (double) bk::tp_row_bytes(n)); };
+        return TpEarly{c.ready, c.ready_seq, values, turn(std::max(ts.link_clocks[0], ts.link_clocks[1]), values), turn(ts.link_clocks[rank], E - values)};
     };
 
     const LayerWeights& w = m_.layer(l, rank);

@@ -254,13 +254,14 @@ struct TpLink {
 };
 
 /// A partial whose product may still run (wgemm::Call::ready, values 128 t .. of every row being its rows): the exchange starts
-/// beside it. The first `values` of a row, a multiple of 256, come well before the rest (wgemm::early_rows) and cross on their
-/// own meanwhile; both cards pass the same number.
+/// beside it. The first `values` of a row, a multiple of 512, come well before the rest (wgemm::early_rows) and cross on their
+/// own meanwhile; both cards pass the same number. The rows' parts take turns on the link, every early one before the others.
 struct TpEarly {
     const uint32_t* ready = nullptr;
     uint32_t seq = 0;
     int values = 0;
-    int pace = 0;   ///< clocks from one row's early values to the next one's: what the slower card's link takes for a row
+    int pace = 0;        ///< clocks from one row's early values to the next one's: what the slower card's link takes for them
+    int pace_late = 0;   ///< clocks from one row's other values to the next one's, on this card's link
 };
 
 /// Rank 0's rows to rank 1: x (null: none) and the bf16 rows of the next product.

@@ -27,7 +27,7 @@ namespace bk = basalt::kernels;
 namespace {
 
 constexpr int kWidth = 6656;
-constexpr int kTileRows = 64;            // allreduce links: prompt chunks wrap across row slots
+constexpr int kTileRows = 64;            // allreduce links: a slot for each row of a window
 constexpr int kBroadcastTileRows = 512;  // broadcast links: decode windows keep rows <= tile_rows
 constexpr int kNodes = 104;
 constexpr int kMaxRows = 512;
@@ -323,8 +323,8 @@ void beside_product(TestLinks& tl, cudaStream_t* st, std::mt19937& rng) {
                     mg::TpEarly e;
                     if (t > 0) {
                         c.ready = ready[r], c.ready_seq = ++seq;
-                        early = (int) (wg::early_rows(c) / 256 * 256);
-                        e = {c.ready, c.ready_seq, early, t % 3 * 1500};
+                        early = (int) (wg::early_rows(c) / 512 * 512);
+                        e = {c.ready, c.ready_seq, early, t % 3 * 1500, t % 2 * 700};
                     }
                     wg::gemm(c, act[r], rows, ws[r], st[r]);
                     mg::tp_allreduce_add_norm_pack(x[r], y[r], nw[r], 1e-6f, next[r], 1e-6f, out[r], rows, kWidth, tl.link[r], st[r], e);
@@ -466,7 +466,7 @@ int main(int argc, char** argv) {
     std::printf("  broadcast has no fused FP32 baseline: its bitwise check is against the input (CPU copy)\n");
     std::printf("  bounds: vs ref abs<=5e-2 rel<=1.5 (a near-zero output moves by ~1e-2 with the 1e-2 floor); vs cpu, fp32 output\n");
     std::printf("          abs<=1e-4 rel<=1e-2, bf16 out abs<=3e-2 rel<=2e-2\n");
-    std::printf("  same = every row shared with the previous width is bitwise equal (1->16->64->512);\n");
+    std::printf("  same = every row shared with the previous width is bitwise equal (1->16->64, broadcast ->512);\n");
     std::printf("  place = the full rows=64 output with rows 0 and 63 swapped matches the main output permuted\n");
 
     // 1. Broadcast parity: rank 0's x (FP32) and act (BF16) reach rank 1 exactly.
@@ -526,6 +526,7 @@ int main(int argc, char** argv) {
         std::vector<float> prev_x;
         std::vector<uint16_t> prev_act;
         for (int rows : kRows) {
+            if (rows > kTileRows) continue;   // (a sum's rows have a slot each)
             const size_t n = (size_t) rows * kWidth;
             host_to_device(d_x[0], h_x, rows, 0, st[0], "up x0");
             host_to_device(d_x[1], h_x, rows, 1, st[1], "up x1");
@@ -609,6 +610,7 @@ int main(int argc, char** argv) {
             std::vector<float> prev_xn;
             std::vector<uint16_t> prev_act;
             for (int rows : kRows) {
+                if (rows > kTileRows) continue;
                 const size_t n = (size_t) rows * kWidth;
                 host_to_device(d_x[0], h_x, rows, 0, st[0], "up x0");
                 host_to_device(d_x[1], h_x, rows, 1, st[1], "up x1");
@@ -910,6 +912,7 @@ int main(int argc, char** argv) {
         {
             mg::TpLink links[2] = {tl.link[0], tl.link[1]};
             for (int rows : kBenchRows) {
+                if (rows > kTileRows) continue;
                 const double bytes = 4.0 * rows * kWidth * kPackedBytes;
                 const auto launch_pack = [&](int r, cudaStream_t s) {
                     mg::tp_allreduce_add_norm_pack(d_x[r], d_p[r], d_w[r], 1e-8f, d_wn[r], 1e-5f, d_act[r], rows, kWidth,

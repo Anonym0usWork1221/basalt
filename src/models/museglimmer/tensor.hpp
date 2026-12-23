@@ -109,7 +109,7 @@ struct TensorShared {
     uint32_t ready_seq[kTensorCards] = {};
     DraftHead head;                          ///< with a drafter
     WindowHead window;                       ///< with a drafter
-    double link_clocks = 0.0;                ///< clocks a byte takes over the slower card's link with both ways in use (peer access: 0)
+    double link_clocks[kTensorCards] = {};   ///< clocks a byte takes over the card's link with both ways in use (peer access: 0)
     TpLink decode_link[kTensorCards];
     bool p2p = false;                        ///< the cards write each other's memory
     std::set<uint64_t> loaded;               ///< the sets of kernels the windows so far have put on the cards (tensor_window)
