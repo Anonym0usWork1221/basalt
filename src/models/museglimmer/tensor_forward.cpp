@@ -20,6 +20,8 @@
 namespace basalt::models::museglimmer {
 namespace {
 
+constexpr int kHalvedRows = 512;   // a prompt chunk of these rows on goes as two halves when no other chunk is beside it
+
 constexpr size_t align128(size_t n) { return (n + 127) & ~(size_t) 127; }
 
 /// One card's inbox: the flags it waits on, then the partial sums and the embedded rows the other card sends it.
@@ -54,7 +56,7 @@ TensorShared::~TensorShared() {
         const core::OnDevice on(devs[r]);
         ahead[r].reset();
         for (PromptLane& a : lanes) {
-            for (cudaEvent_t e : {a.packed[r], r == 0 ? a.committed : nullptr})
+            for (cudaEvent_t e : {a.packed[r], a.mlp[r], r == 0 ? a.committed : nullptr})
                 if (e) cudaEventDestroy(e);
             for (cudaEvent_t e : a.read[r]) cudaEventDestroy(e);
             for (cudaEvent_t e : a.sent[p2p ? r : 1 - r])
@@ -130,6 +132,7 @@ bool TensorShared::init_lanes(const MuseGlimmerModel& m, std::string& err) {
             }
             a.read[r].assign((size_t) m.geo().n_layers, nullptr);
             for (cudaEvent_t& e : a.read[r]) event(e);
+            event(a.mlp[r]);
             if (r == 0) event(a.committed);
         }
         lanes[1].path[r] = ahead[r].get();
@@ -687,36 +690,49 @@ bool Session::tensor_window(int rows, int head, int64_t full_keys, float* logits
     return check(err);
 }
 
-// One chunk on lane `k`, queued: both cards run every sublayer on their half. The attention's output crosses as the NVFP4 rows
-// its last product reads, a sixth of a partial sum's bytes, and both cards run that product over all the heads; the MLP's
-// partial sums cross packed. The chunk before it on the other lane has written and read a layer's cells before this one writes
-// them (PromptLane::read), so two chunks can be in flight.
-void Session::tensor_prompt(const int32_t* tokens, const float* pic, int n, int64_t pos0, int k, bool drafted, bool kv_only) {
+// What a piece on lane `k` starts with, queued: its rows on both cards and the first layer's input.
+void Session::tensor_enter(int k, const PromptPiece& piece) {
     TensorShared& ts = *sh_->tensor;
     if (*ts.err_host != 0) throw std::runtime_error("tensor-parallel peer synchronization timed out");
     PromptLane& a = ts.lanes[k];
-    const PromptLane& before = ts.lanes[1 - k];
+    PromptPiece& p = a.piece = piece;
+    p.layer = 0;
+    p.drafted = p.drafted && ds_ && p.tokens;
     if (k == 0) a.path[0] = &sh_->prompt, a.stream[0] = stream_;
-    const int E = g_.n_embd;
-    const int32_t* pos[kTensorCards] = {};
     {
         const core::OnDevice on(ts.devs[0]);
-        pos[0] = tokens ? a.path[0]->tensor_embed(tokens, n, pos0, a.stream[0]) : a.path[0]->tensor_picture(pic, n, pos0, a.stream[0]);
+        p.pos[0] = p.tokens ? a.path[0]->tensor_embed(p.tokens, p.rows, p.pos0, a.stream[0])
+                            : a.path[0]->tensor_picture(p.picture, p.rows, p.pos0, a.stream[0]);
         cudaEventRecord(a.packed[0], a.stream[0]);
-        a.path[0]->tensor_attn_input(0, 0, n, a.stream[0]);
+        a.path[0]->tensor_attn_input(0, 0, p.rows, a.stream[0]);
     }
     {
         const core::OnDevice on(ts.devs[1]);
-        pos[1] = a.path[1]->positions(n, pos0, a.stream[1]);
+        p.pos[1] = a.path[1]->positions(p.rows, p.pos0, a.stream[1]);
         cudaEventRecord(a.packed[1], a.stream[1]);
     }
-    ts.send(a, 0, 0, a.path[1]->x_rows(), a.path[0]->x_rows(), 0, (size_t) n * E * 4);
+    ts.send(a, 0, 0, a.path[1]->x_rows(), a.path[0]->x_rows(), 0, (size_t) p.rows * g_.n_embd * 4);
     {
         const core::OnDevice on(ts.devs[1]);
         cudaStreamWaitEvent(a.stream[1], a.sent[0][0], 0);
-        a.path[1]->tensor_attn_input(0, 1, n, a.stream[1]);
+        a.path[1]->tensor_attn_input(0, 1, p.rows, a.stream[1]);
     }
     ts.wait_left(a, 0, 0);   // the main card's rows change from the first sum on
+}
+
+// The next layer of lane `k`'s piece, queued: both cards run every sublayer on their half. The attention's output crosses as the
+// NVFP4 rows its last product reads, a sixth of a partial sum's bytes, and both cards run that product over all the heads; the
+// MLP's partial sums cross packed, a part while the next one computes. The piece before it on the other lane has written and read
+// a layer's cells before this one writes them (PromptLane::read). The other lane's last MLP is through before this one's starts:
+// the lanes' callers queue them a layer at a time in turn, so one lane's rows cross, and its next attention runs, while the other
+// one's MLP has the card. (Both MLPs at once would leave the cards waiting for eight parts on the link and nothing else to do.)
+void Session::tensor_piece_layer(int k) {
+    TensorShared& ts = *sh_->tensor;
+    PromptLane& a = ts.lanes[k];
+    const PromptLane& other = ts.lanes[1 - k];
+    PromptPiece& p = a.piece;
+    const int n = p.rows, l = p.layer++;
+    const bool last = l + 1 == g_.n_layers, ends = last && p.kv_only && !(p.drafted && tap_after(l));   // the layer's rows have no reader
     const auto each = [&](auto&& f) {
         for (int r = 0; r < kTensorCards; ++r) {
             const core::OnDevice on(ts.devs[r]);
@@ -729,84 +745,137 @@ void Session::tensor_prompt(const int32_t* tokens, const float* pic, int n, int6
         for (int r = 0; r < kTensorCards; ++r)
             ts.send(a, r, part, a.path[1 - r]->inbox(attn) + at, a.path[r]->outbox(attn) + at, at, bytes);
     };
-    constexpr int kTile = 256;   // tokens of a product's tile
-    const int part = (n + PromptLane::kParts * kTile - 1) / (PromptLane::kParts * kTile) * kTile;
-    const size_t row = bk::tp_row_bytes(E);
-    drafted = drafted && ds_ && tokens;
-    for (int l = 0; l < g_.n_layers; ++l) {
-        const bool ends = kv_only && l + 1 == g_.n_layers && !(drafted && tap_after(l));   // the layer's rows have no reader
-        for (int r = 0; r < kTensorCards; ++r) {
-            const core::OnDevice on(ts.devs[r]);
-            a.path[r]->tensor_attn(l, r, n, pos0, pos[r], (r == 0 ? caches_ : tensor_caches_)[(size_t) l], before.read[r][(size_t) l],
-                                   a.read[r][(size_t) l], ends, a.stream[r]);
-        }
-        if (ends) break;
+    each([&](int r, PromptPath& path, cudaStream_t st) {
+        path.tensor_attn(l, r, n, p.pos0, p.pos[r], (r == 0 ? caches_ : tensor_caches_)[(size_t) l], other.read[r][(size_t) l],
+                         a.read[r][(size_t) l], ends, st);
+    });
+    if (!ends) {
         cross(true, 0, 0, a.path[0]->outbox_bytes(true, n));
         ts.arrive(a, 0);
-        each([&](int r, PromptPath& p, cudaStream_t st) { p.tensor_attn_sum(l, r, n, st); });
-        for (int r0 = 0, i = 0; r0 < n; r0 += part, ++i) {   // a part crosses while the next one computes
+        each([&](int r, PromptPath& path, cudaStream_t st) {
+            path.tensor_attn_sum(l, r, n, st);
+            cudaStreamWaitEvent(st, other.mlp[r], 0);
+        });
+        constexpr int kTile = 256;   // tokens of a product's tile
+        const int part = (n + PromptLane::kParts * kTile - 1) / (PromptLane::kParts * kTile) * kTile;
+        const size_t row = bk::tp_row_bytes(g_.n_embd);
+        for (int r0 = 0, i = 0; r0 < n; r0 += part, ++i) {
             const int m = std::min(part, n - r0);
-            each([&](int r, PromptPath& p, cudaStream_t st) { p.tensor_mlp(l, r, r0, m, st); });
+            each([&](int r, PromptPath& path, cudaStream_t st) { path.tensor_mlp(l, r, r0, m, st); });
             cross(false, i, (size_t) r0 * row, (size_t) m * row);
         }
+        each([&](int r, PromptPath&, cudaStream_t st) { cudaEventRecord(a.mlp[r], st); });
         for (int r0 = 0, i = 0; r0 < n; r0 += part, ++i) {
             ts.arrive(a, i);
-            each([&](int r, PromptPath& p, cudaStream_t st) { p.tensor_mlp_sum(l, r, r0, std::min(part, n - r0), st); });
+            each([&](int r, PromptPath& path, cudaStream_t st) { path.tensor_mlp_sum(l, r, r0, std::min(part, n - r0), st); });
         }
-        if (l + 1 < g_.n_layers) each([&](int r, PromptPath& p, cudaStream_t st) { p.tensor_attn_input(l + 1, r, n, st); });
+        if (!last) each([&](int r, PromptPath& path, cudaStream_t st) { path.tensor_attn_input(l + 1, r, n, st); });
         const core::OnDevice on(ts.devs[0]);
-        for (int j = 0; drafted && j < kTaps; ++j)
+        for (int j = 0; p.drafted && j < kTaps; ++j)
             if (kTapLayers[j] == l) a.path[0]->drafter_tap(j, a.path[0]->x_rows(), n, a.stream[0]);
     }
-    if (!drafted) return;
-    const core::OnDevice on(ts.devs[0]);
-    cudaStreamWaitEvent(a.stream[0], before.committed, 0);
-    a.path[0]->draft_commit(*ds_, n, pos0, a.stream[0]);
-    cudaEventRecord(a.committed, a.stream[0]);
+    if (!last) return;
+    if (p.drafted) {
+        const core::OnDevice on(ts.devs[0]);
+        cudaStreamWaitEvent(a.stream[0], other.committed, 0);
+        a.path[0]->draft_commit(*ds_, n, p.pos0, a.stream[0]);
+        cudaEventRecord(a.committed, a.stream[0]);
+    }
+    p.rows = 0;
 }
 
-// The prompt-path pieces of a read from row t0 on, two in flight unless decode windows run beside or between them. Returns the
-// rows read: fewer after a stop, which starts no further chunk.
-int Session::tensor_read(const model::PrefillRequest& r, int t0) {
+// Reads the pieces, two in flight, their layers queued in turn. in(piece) hears of each one once its rows are in, in order; a
+// piece is taken when its lane's last one is in, and none after `stop` says so.
+template <class Stop, class In>
+void Session::tensor_pieces(const std::vector<PromptPiece>& pieces, const Stop& stop, const In& in) {
     TensorShared& ts = *sh_->tensor;
-    const auto finish = [&](int k, int& rows, int& done) {   // lane k's chunk is in
-        if (rows == 0) return;
+    const PromptPiece* flying[2] = {};
+    size_t at = 0;
+    const auto land = [&](int k) {
+        if (!flying[k]) return;
         for (int c = 0; c < kTensorCards; ++c) {
             const core::OnDevice on(ts.devs[c]);
             if (cudaStreamSynchronize(ts.lanes[k].stream[c]) != cudaSuccess) throw std::runtime_error("a card's stream failed");
         }
-        hist_.insert(hist_.end(), r.tokens + done, r.tokens + done + rows);
-        done += rows;
-        rows = 0;
-        if (r.progress) r.progress(done);
+        in(*flying[k]);
+        flying[k] = nullptr;
     };
-    if (cudaStreamSynchronize(stream_) != cudaSuccess || !ts.sync()) throw std::runtime_error("a card's stream failed before the prompt");
-    const bool two = !r.beside && !r.between;
-    const int64_t end = r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0);
-    int rows[2] = {}, done = t0, k = 0;
     try {
-        for (int t = t0; t < r.n_tokens;) {
-            const int64_t at = r.pos + t;
-            const int n = (int) std::min<int64_t>(r.n_tokens - t, (at / kChunk + 1) * kChunk - at);
-            if ((at + n - 1) % kChunk < kRows) break;   // decode windows read it
-            finish(k, rows[k], done);
-            if (t > t0 && r.stop && r.stop()) break;
-            const bool drafted = ds_ && draft_reaches(*ds_, at, n, end);
-            tensor_prompt(r.tokens + t, nullptr, n, at, k, drafted, at + n < end);
-            if (ds_ && !drafted) note_skip(*ds_, at, n);
-            rows[k] = n;
-            t += n;
-            if (two) k ^= 1;
-            else finish(k, rows[k], done);
+        int k = 0;
+        for (;; k ^= 1) {
+            PromptPiece& p = ts.lanes[k].piece;
+            if (p.rows == 0 && at < pieces.size()) {
+                land(k);
+                if (at > 0 && stop()) at = pieces.size();
+                else {
+                    flying[k] = &pieces[at];
+                    if (ds_ && pieces[at].tokens && !pieces[at].drafted) note_skip(*ds_, pieces[at].pos0, pieces[at].rows);
+                    tensor_enter(k, pieces[at++]);
+                }
+            }
+            if (p.rows > 0) tensor_piece_layer(k);
+            else if (ts.lanes[1 - k].piece.rows == 0) break;
         }
-        finish(k, rows[k], done);   // the older one first
-        finish(k ^ 1, rows[k ^ 1], done);
+        land(k);   // the older one first
+        land(1 - k);
     } catch (...) {
+        for (PromptLane& a : ts.lanes) a.piece.rows = 0;
         cudaStreamSynchronize(stream_);
         ts.sync();
         throw;
     }
+}
+
+// The prompt-path chunks of a read from row t0 on. A chunk with no other one beside it (decode windows run beside or between them,
+// or it is a long read's odd last one) goes as two halves. Returns the rows read: fewer after a stop, which starts no further piece.
+int Session::tensor_read(const model::PrefillRequest& r, int t0) {
+    TensorShared& ts = *sh_->tensor;
+    if (cudaStreamSynchronize(stream_) != cudaSuccess || !ts.sync()) throw std::runtime_error("a card's stream failed before the prompt");
+    const bool alone = r.beside || r.between;
+    const int64_t end = r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0);
+    std::vector<PromptPiece> pieces;
+    const auto add = [&](int t, int n) {
+        PromptPiece p;
+        p.tokens = r.tokens + t, p.rows = n, p.pos0 = r.pos + t;
+        p.drafted = ds_ && draft_reaches(*ds_, p.pos0, n, end), p.kv_only = p.pos0 + n < end;
+        pieces.push_back(p);
+    };
+    int done = t0, chunks = 0;
+    const auto run = [&] {
+        tensor_pieces(pieces, [&] { return r.stop && r.stop(); }, [&](const PromptPiece& p) {
+            hist_.insert(hist_.end(), p.tokens, p.tokens + p.rows);
+            done += p.rows;
+            if (r.progress) r.progress(done);
+        });
+        pieces.clear();
+    };
+    for (int t = t0; t < r.n_tokens;) {
+        const auto rows_at = [&](int from) {   // of the chunk from there on; 0: decode windows read it, or there is none
+            const int64_t at = r.pos + from;
+            const int n = (int) std::min<int64_t>(r.n_tokens - from, (at / kChunk + 1) * kChunk - at);
+            return n > 0 && (at + n - 1) % kChunk >= kRows ? n : 0;
+        };
+        const int n = rows_at(t);
+        if (n == 0) break;
+        const bool halves = n >= kHalvedRows && (alone || (chunks % 2 == 0 && rows_at(t + n) == 0));
+        const int first = halves ? (n / 2 + 128) / 256 * 256 : n;   // whole tiles of the products
+        add(t, first);
+        if (first < n) add(t + first, n - first);
+        t += n, ++chunks;
+        if (!alone) continue;
+        const int before = done;
+        run();
+        if (done < before + n || (r.stop && r.stop())) return done - t0;
+    }
+    run();
     return done - t0;
+}
+
+// A picture's rows, at most a chunk of them, read as a prompt's are.
+void Session::tensor_picture(const float* rows, int n, int64_t pos0) {
+    std::vector<PromptPiece> pieces(1);
+    pieces[0].picture = rows, pieces[0].rows = n, pieces[0].pos0 = pos0;
+    tensor_pieces(pieces, [] { return false; }, [](const PromptPiece&) {});
 }
 
 }  // namespace basalt::models::museglimmer

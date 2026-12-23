@@ -319,10 +319,11 @@ private:
     void tensor_draft_head(const void* packed, int rows, float* logits, cudaStream_t s);
     uint64_t batch_kernels(int64_t full_keys) const;
     bool tensor_window(int rows, int head, int64_t full_keys, float* logits, uint64_t shape, std::string& err, bool tree = false);
-    /// `drafted`, `kv_only`: as split_prompt takes them.
-    void tensor_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, int lane = 0, bool drafted = true,
-                       bool kv_only = false);
+    void tensor_enter(int lane, const PromptPiece& piece);
+    void tensor_piece_layer(int lane);
+    template <class Stop, class In> void tensor_pieces(const std::vector<PromptPiece>& pieces, const Stop& stop, const In& in);
     int tensor_read(const model::PrefillRequest& r, int t0);
+    void tensor_picture(const float* rows, int n, int64_t pos0);
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
     // scratch's rows hold
     model::Result draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count);

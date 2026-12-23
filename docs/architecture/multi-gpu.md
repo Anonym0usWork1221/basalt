@@ -185,8 +185,9 @@ boundaries: `n_embd`, the local query width (`(n_head / 2) * hd`) and the local 
 multiples of 256 for the prompt products; other shapes are refused. Decode windows launch their kernels directly, a layer on
 both cards at a time, and exchange partial sums as packed int8 rows through mapped page-locked memory; an exchange starts while
 the product that makes its values still runs, and its rows take turns on a card's link, at the pace the link was timed at when the
-model loaded. Prompts run two chunks at once over the sharded W4A4 projections, one computing
-while the other's rows cross: the attention's heads as NVFP4 rows, for which each card holds the whole output projection
+model loaded. Prompts run two chunks at once over the sharded W4A4 projections, a layer of each in turn, and one's MLP waits for the
+other's: while one computes, the other's rows cross. A chunk alone, as beside decoding slots, runs as two halves in the same way. What
+crosses are the attention's heads as NVFP4 rows, for which each card holds the whole output projection
 (0.37 GiB more a card), and the MLP's partial sums in four parts. The embedding, the prompts' final norm and the drafter's
 attention stay on the main card; the image encoder runs there. A draft block's MLPs run half on each card, and
 so does its head: each card scores its part of the vocabulary and the main card merges their best. A decode window's head is

@@ -34,7 +34,19 @@ bool tensor_fits(const Geometry& g, std::string& err);
 /// The dry run of a tensor-parallel start (memory_plan.hpp).
 void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t want, KvType kv, model::MemoryPlan& p);
 
-/// A prompt chunk in flight: each card's prompt path and stream, and what orders the exchange of the partial sums. A card's
+/// Rows of a prompt (or a picture's) on their way through the layers on one lane: a chunk, or half of one.
+struct PromptPiece {
+    const int32_t* tokens = nullptr;                    ///< (host memory, read before the call that queues the piece returns)
+    const float* picture = nullptr;                     ///< or a picture's rows in their place
+    int rows = 0;                                       ///< 0: the lane is free
+    int64_t pos0 = 0;
+    bool drafted = false;                               ///< the drafter takes its taps
+    bool kv_only = false;                               ///< nothing reads the rows the last layer gives
+    int layer = 0;                                      ///< the next one to queue
+    const int32_t* pos[kTensorCards] = {};              ///< the rows' positions, on each card
+};
+
+/// A prompt piece in flight: each card's prompt path and stream, and what orders the exchange of the partial sums. A card's
 /// copy stream sends its packed rows into the other card's inbox, so the cards' streams are free for the other lane's chunk
 /// while the rows cross. Without peer access the rows go out to the lane's own page-locked memory and in from there, a piece
 /// apart: the driver stages its peer copies too, but queues every lane's in one line, so a second chunk's first copy would
@@ -52,7 +64,9 @@ struct PromptLane {
     void* stage[kTensorCards] = {};                     ///< and what the card sends, in page-locked memory
     cudaEvent_t left[kTensorCards][kParts][kPieces] = {};   ///< and piece i of it there
     std::vector<cudaEvent_t> read[kTensorCards];        ///< [layer] the chunk's attention has read the layer's cells
-    cudaEvent_t committed = nullptr;                    ///< the chunk's rows are in the drafter's rings
+    cudaEvent_t mlp[kTensorCards] = {};                 ///< the card's half of the last MLP queued is computed
+    cudaEvent_t committed = nullptr;                    ///< the piece's rows are in the drafter's rings
+    PromptPiece piece;                                  ///< what the lane reads
 };
 
 /// The head's first rows, card 0's when both cards score the drafts (0: the geometry has no drafter or too small a head for
