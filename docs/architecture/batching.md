@@ -59,6 +59,8 @@ the least likely drafts beyond each slot's first 2 come off first. A lone slot t
 drafter that sets its own windows' length (`own_window`: a stop rule in its chain) states no chances to weigh: each window
 takes the rows it would take alone, shared max-min fairly when they do not fit (`batch_fair_shares`: the windows wanting
 least served in full, the others splitting what is left), and the policy only weighs a lookup proposal against its drafts.
+A model whose drafts state how likely each row is kept (`priced_drafts`; a draft tree's nodes state it themselves) has the
+rows priced: the likeliest drafts of all the slots run, as many as raise the expected tokens a ms (`DraftCost`, a fit of the measured windows).
 With more slots than rows each may take the cap and the windows are packed first fit into passes of at most `cap` rows
 (`batch_groups`). A lone window runs as `decode_window`, the solo path. The engine keeps one draft policy for solo windows and
 one for batch windows, whose rounds cost differently. A runtime may hold a slot out of a round (`slot_ready`, Flash-Next's

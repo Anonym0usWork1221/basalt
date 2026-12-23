@@ -255,6 +255,13 @@ public:
         (void) slots;
         return false;
     }
+    /// The places each slot's drafts reach in a batch round of `slots` running slots whose rows go where a draft is likeliest to
+    /// be kept, as many as pay on this machine (DraftCost: the windows' and the rounds' measured times); 0: the round shares
+    /// its rows by the rules above.
+    virtual int priced_drafts(int slots) const {
+        (void) slots;
+        return 0;
+    }
     /// The routed experts a layer has and a token picks (0, 0: a dense model), for the round's draft cost model.
     virtual std::pair<int, int> routed_experts() const { return {0, 0}; }
     /// The windows reqs[0..n) of the distinct sessions[0..n) (sessions of one model, this one among them) as one batch, the
@@ -417,7 +424,8 @@ public:
     using DraftNeed = std::function<bool(const float* chance, int j, int n)>;
     /// The drafts draft_begin started: `n` tokens and each one's estimated chance of acceptance, at most `max_n`. A
     /// session that makes its drafts in turn may stop before the first draft `need` rules out (when set): no window
-    /// would verify it, so only its time is at stake.
+    /// would verify it, so only its time is at stake. A draft tree's nodes come best first (any first few are a tree), each
+    /// one's chance 2, plus the chance that it is kept where the session knows it (priced_drafts).
     virtual Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) { (void) ids; (void) conf; (void) max_n; (void) n; (void) need; return {Status::NotImplemented, "this model has no drafter"}; }
     /// Rows row0..row0+n of the last decoded window: picks[t]'s log probability and the row's `top` likeliest tokens,
     /// kernels::kLogprobStride floats a row to the host `out` (basalt/kernels/logprobs.hpp).

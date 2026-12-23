@@ -37,7 +37,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
                 ? f((int64_t) (bk::row_logprobs_scratch_floats(verify_rows, g.n_vocab) + (size_t) verify_rows * bk::kLogprobStride))
                 : nullptr;
     s.io = (int32_t*) a(2 * R * 4);
-    s.tree = (int32_t*) a((size_t) kRows * (kTreeSlots + 1) * 4);
+    s.tree = (int32_t*) a(Shared::tree_bytes(kBatchRows));
     if (head && drafter && g.draft.layers > 0) lay_draft(s.draft, g, R, blog ? R : kRows, a);   // (the drafter runs on the main card)
     window_workspace(g, s.ws.partial_floats, s.ws.tickets_n, mx8);
     const int64_t groups = (R + wg::kRows - 1) / wg::kRows;   // a call's groups each take their own part
@@ -232,7 +232,7 @@ bool Session::init(std::string& err) {
     else if (ok) pinned_.push_back(pick_h_);
     if (ok && cudaMallocHost((void**) &io_h_, (size_t) kStage * 2 * kBatchRows * 4) != cudaSuccess) ok = false;
     else if (ok) pinned_.push_back(io_h_);
-    if (ok && ds_ && cudaMallocHost((void**) &tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4) != cudaSuccess) ok = false;
+    if (ok && ds_ && cudaMallocHost((void**) &tree_h_, Shared::tree_bytes(kBatchRows)) != cudaSuccess) ok = false;
     else if (ok && ds_) pinned_.push_back(tree_h_);
     for (cudaEvent_t& e : stage_ev_)
         if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;

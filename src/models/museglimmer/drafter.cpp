@@ -144,14 +144,16 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     if (ds.pending == 0) return {};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the drafter failed"};
     if (ds.tree_ready) {
-        // a solo window: the whole tree (a row costs a window about 1% of a plain step's time, less than a node far down
-        // a likely path is worth), its nodes marked as a tree's by the chance 2: the window takes them all, and its verify
-        // reports the kept path's length, as deep as the tree goes
+        // The tree's nodes, best first, each marked as one by 2 and the chance that it is kept (its path's edges stated at
+        // kTreeTemp, which come true as often as they say). A solo window takes them all: a row costs it about 1% of a plain
+        // step's time, less than a node far down a likely path is worth. A round of several slots takes the likeliest.
         const bk::DraftTree& tr = *ds.tree_h;
         n = std::min({tr.n_nodes, max_n + 1, ds.pending + 1}) - 1;
-        for (int i = 0; i < n; ++i) {
-            ids[i] = tr.tokens[i + 1];
-            conf[i] = 2.0f;
+        float chance[kTreeNodes] = {1.0f};
+        for (int i = 1; i <= n; ++i) {
+            chance[i] = chance[tr.parent[i]] * tr.edge_p[i];
+            ids[i - 1] = tr.tokens[i];
+            conf[i - 1] = 2.0f + chance[i];
         }
         ds.tree_offered = n;
         ds.pending = 0;

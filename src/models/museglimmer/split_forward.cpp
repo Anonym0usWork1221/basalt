@@ -170,8 +170,8 @@ void Session::split_card_body(int card, int rows, int64_t full_keys, bool tree) 
 
 // Capture the entire window before submitting its first graph. A failed submission leaves
 // only a finite prefix of the chain in flight, with no waits on unsubmitted work.
-// `tree`: a tree window (tree_window): its key tables and depths, staged in tree_h_ and on the main card by forward, go to
-// every later card too, and each card's layers read their own copy (`shape` holds the tree's bit, so its graphs are its own).
+// `tree`: a window with a tree: its depths and key tables, staged in tree_h_ and on the main card, go to every later card
+// too, and each card's layers read their own copy (`shape` and a batch's key hold the tree's bit, so its graphs are its own).
 bool Session::split_window(int rows, int head, int64_t full_keys, float* logits, uint64_t shape, std::string& err, bool tree) {
     SplitShared& sp = *sh_->split;
     const int n = m_.cut().cards();
@@ -184,7 +184,7 @@ bool Session::split_window(int rows, int head, int64_t full_keys, float* logits,
         const core::OnDevice on(cd.dev);
         auto e = cudaMemcpyAsync(cd.sh->io, staged_h_, (size_t) 2 * x_->R * 4, cudaMemcpyHostToDevice, cd.stream);
         if (e == cudaSuccess && tree)
-            e = cudaMemcpyAsync(cd.sh->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, cd.stream);
+            e = cudaMemcpyAsync(cd.sh->tree, tree_h_, Shared::tree_bytes(rows), cudaMemcpyHostToDevice, cd.stream);
         if (e != cudaSuccess) {
             err = std::string("split input copy: ") + cudaGetErrorString(e);
             return false;
@@ -193,7 +193,7 @@ bool Session::split_window(int rows, int head, int64_t full_keys, float* logits,
     std::vector<core::CapturedGraph>* gs = nullptr;
     std::vector<uint64_t> key;
     if (view_) {
-        key = {(uint64_t) full_keys, (uint64_t) rows};
+        key = {(uint64_t) full_keys, (uint64_t) rows | (uint64_t) tree << 32};
         for (int i = 0; i < view_->n; ++i)
             key.insert(key.end(), {(uint64_t) (uintptr_t) view_->ss[i], (uint64_t) view_->w.segs[(size_t) i].rows, (uint64_t) view_->head[i]});
         gs = sp.batch.find(key);

@@ -74,7 +74,7 @@ struct Shared {
     float* blog = nullptr;                                               // a batch's logits [R][V], also wide lone-slot head rows
     float* blp = nullptr;                                                // shared logprob scratch for wide lone-slot windows (> kRows)
     int32_t* io = nullptr;                                               // tokens [R], positions [R]
-    int32_t* tree = nullptr;                                             // a tree window's key tables [kRows][kTreeSlots], then its rows' depths [kRows]
+    int32_t* tree = nullptr;                                             // a window with a tree: its rows' depths [kBatchRows], then their key tables
     int round_slots = 1;                                                 // active slots in the current round (round_begin)
     uint64_t blog_gen = 0;                                               // bumped on every write to `blog` (guards stale wide reads)
     model::BatchShared batch;
@@ -85,6 +85,8 @@ struct Shared {
     std::unique_ptr<SplitShared> split;                                  // [split] the later cards' (split_run.hpp)
     std::unique_ptr<TensorShared> tensor;                                // [tensor] two-card exchange and rank 1 scratch (tensor.hpp)
     std::vector<void*> bufs;
+    const int32_t* tree_keys() const { return tree + kBatchRows; }        // [kBatchRows][kTreeSlots]
+    static constexpr size_t tree_bytes(int rows) { return ((size_t) kBatchRows + (size_t) rows * kTreeSlots) * 4; }
     // session.cpp; `head`: the head's rows (not on a split's later card)
     ~Shared();
     bool init(const MuseGlimmerModel& m, int rows, bool main, std::string& err, bool head = true);
@@ -117,6 +119,13 @@ public:
     /// and eight 5-8% below it). A lone slot keeps its own window.
     bool full_draft_windows(int slots) const override { return slots >= 2 && slots <= kFullWindowSlots; }
     static constexpr int kFullWindowSlots = 3;
+    /// Two to kOneRowSlots - 1 running slots share a window's rows by what each slot's next draft is worth (DraftCost). A draft
+    /// block's rows cost a pass more than the drafts at its far end bring once several slots share the window: with more slots
+    /// each has a shorter one.
+    int priced_drafts(int slots) const override {
+        if (slots < 2 || slots >= kOneRowSlots || max_window() < kRows) return 0;
+        return slots == 2 ? 11 : slots == 3 ? 9 : slots <= 5 ? 7 : 5;
+    }
 
 protected:
     // the hooks of the shared driver (model/batch_driver.hpp)
@@ -132,10 +141,8 @@ protected:
     void batch_take(const model::BatchView& v, int i) override;
     bool batch_draw_together(const model::BatchView& v) override;
     bool batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) override;
-    const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override {
-        return draw(v.reqs[i], 0, v.head[i], err, v.stream);
-    }
-    bool batch_end(std::optional<cudaError_t> synced) override { return synced == cudaSuccess && cards_met(); }
+    const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override;
+    bool batch_end(std::optional<cudaError_t> synced) override;
 public:
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
@@ -246,6 +253,16 @@ private:
     // session_decode.cpp: a solo window over the drafter's tree (the request's leading tree nodes); false when the window
     // is not one (the caller runs it as a path)
     bool tree_window(const model::DecodeRequest& r, model::Result& res);
+    /// The nodes of the drafter's tree the request's window starts with, 0: it is a path. A tree serves one window.
+    int take_tree(const model::DecodeRequest& r);
+    /// `n` rows of a window after position `pos` into tree_h_ from row `row0` on, and their positions: a tree's nodes, or a
+    /// path's (null).
+    void lay_tree(const bk::DraftTree* tr, int n, int64_t pos, int row0, int32_t* positions);
+    /// A tree's picks p[0 .. n) are read: its kept path's cells and logits move to rows 0 .. L - 1 on `st` (the stream of the
+    /// window), its picks to p[0 .. L), and `path` names their rows. L, or 0 when a card's stream failed.
+    int keep_path(const model::DecodeRequest& r, int n, int32_t* p, int32_t* path, cudaStream_t st);
+    /// A batch window with trees, its picks read: every tree's kept path into place, then the drafter's context.
+    bool settle_trees(const model::BatchView& v);
     float* window_logits(int head) const { return m_.sessions() > 1 && head > kRows ? sh_->blog : logits_; }
     bool head_valid() const { return head_logits_ != sh_->blog || head_gen_ == sh_->blog_gen; }
     core::HeadRows head_rows() const { return {head_logits_, stream_, d_hist_, history_len_}; }
@@ -305,8 +322,9 @@ private:
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
     // scratch's rows hold
     model::Result draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count);
-    // batch_draft.cpp: a batch window's rows (their tap sums in the main scratch) into each segment's session's rings
-    void batch_commit(const model::BatchView& v);
+    // batch_draft.cpp: rows row0[i] .. row0[i + 1] of the main scratch's tap sums, at the positions staged in its cpos, into
+    // the rings of session ss[i]
+    void batch_commit(model::BatchSession* const* ss, int n, const int* row0, cudaStream_t s);
 
     MuseGlimmerModel& m_;
     const Geometry& g_;
@@ -336,7 +354,10 @@ private:
     uint64_t head_gen_ = 0;
     float* lp_ = nullptr;
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
-    int32_t* tree_h_ = nullptr;   // pinned staging of a tree window's key tables and depths (Shared::tree's layout)
+    int32_t* tree_h_ = nullptr;   // pinned staging of a window with trees (Shared::tree's layout)
+    int seg_nodes_ = 0;           // the nodes of the tree this session's segment of the batch window runs, 0: a path
+    int32_t* seg_picks_ = nullptr;   // the segment's picks on the host
+    const model::BatchView* trees_ = nullptr;   // on the leader: the batch window in flight, when a segment of it is a tree
     cudaEvent_t stage_ev_[kStage] = {};
     uint64_t stage_n_ = 0;
     std::vector<int32_t> hist_;

@@ -435,7 +435,7 @@ void Session::tensor_layer(int l, int rank, int rows, int64_t full_keys, bool tr
     p.kv_type = m_.layer_kv_type(l);
     p.q_out = x.qp;
     p.kv = kv_segs_rank(l, rank);
-    p.tree = tree ? x.tree : nullptr;
+    p.tree = tree ? x.tree_keys() : nullptr;
     p.warm_keys = kWarmKeys;
     attn_prep(p, rows, st);
 
@@ -602,7 +602,7 @@ uint64_t Session::batch_kernels(int64_t full_keys) const {
 // window up for its launch (1.4 ms here) and a batch's new composition for its capture (6 ms). A kernel's first launch may
 // wait for its card, and the card for the other one's kernel, which is not out yet: the first window of a set of kernels is
 // captured once and the graph dropped, which loads them with both cards idle. `shape` names a solo window's kernels.
-// `tree`: a tree window (tree_window), whose key tables forward staged in tree_h_ and on the main card; the other card gets
+// `tree`: a window with a tree, whose depths and key tables are staged in tree_h_ and on the main card; the other card gets
 // its own copy.
 bool Session::tensor_window(int rows, int head, int64_t full_keys, float* logits, uint64_t shape, std::string& err, bool tree) {
     TensorShared& ts = *sh_->tensor;
@@ -617,14 +617,14 @@ bool Session::tensor_window(int rows, int head, int64_t full_keys, float* logits
         const core::OnDevice on(ts.devs[1]);
         cudaMemcpyAsync(ts.sh1->io, staged_h_, (size_t) 2 * x_->R * 4, cudaMemcpyHostToDevice, ts.stream1);
         if (tree)
-            cudaMemcpyAsync(ts.sh1->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, ts.stream1);
+            cudaMemcpyAsync(ts.sh1->tree, tree_h_, Shared::tree_bytes(rows), cudaMemcpyHostToDevice, ts.stream1);
     }
     const auto run = [&](int r, bool first, auto&& f) {
         const core::OnDevice on(ts.devs[r]);
         const bk::PdlScope pdl(true, first);
         f(r);
     };
-    if (view_) shape |= 1ull << 63 | batch_kernels(full_keys);
+    if (view_) shape |= 1ull << 63 | (uint64_t) tree << 62 | batch_kernels(full_keys);
     if (ts.loaded.insert(shape).second) {   // kernels no window has run
         if (cudaStreamSynchronize(stream_) != cudaSuccess || !ts.sync()) {
             err = "a card's stream failed before a window of new kernels";

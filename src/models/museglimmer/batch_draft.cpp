@@ -1,8 +1,8 @@
 // src/models/museglimmer/batch_draft.cpp - the DFlash 2 drafter for several sessions at once: their blocks side by side in
 // passes of as many blocks as the shared scratch's rows hold (the slots of a batch round), each block reading its own
 // session's rings. A block's rows come out as they would alone (every product and the attention are row-independent,
-// the attention's split set by the rings' cells alone), so its drafts are its solo drafts; a pass of one block is
-// draft_begin, which walks the block's best-first tree for a solo window (tree_window).
+// the attention's split set by the rings' cells alone), so its drafts are its solo drafts: the best-first tree over its
+// candidates, which a solo window and a batch window's segment verify alike. A pass of one block is draft_begin.
 #include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/session_internal.hpp"
 
@@ -19,24 +19,25 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
 }
 
 // Session i's block after anchors[i], the token at pos[i]; no block (and no drafts) when n[i] < 1, its rings lack the row
-// before pos[i] or the context has no room for a block. Every block offers its B - 1 drafts, capped by the window and the
-// context (the policy picks the window from their chances).
+// before pos[i] or the context has no room for a block. A block offers a tree of a window's rows, as deep as its ask (the
+// round picks how many of its nodes run from their chances). A request with penalties takes the path through the candidates
+// instead: a row's penalties follow the tokens before it, which the engine lays out for a path.
 model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count) {
     if (!m_.has_drafter()) return {model::Status::NotImplemented, "museglimmer: the pack has no drafter"};
     const DraftWeights& w = m_.drafter();
     const DraftGeometry& dg = w.g;
     const int E = g_.n_embd;
     const int64_t V = g_.n_vocab;
-    const bool tree = count == 1;
+    const bool lone = count == 1;
     const bool both = m_.draft_head1().rows > 0;   // [tensor] the other card scores half of the vocabulary
     // A batch's blocks have the rows its longest ask needs, an even number: eight slots that verify 4 drafts each take one pass
     // of 48 rows, not two of 64. The drafter keeps nearly all of its accepted length at a shorter block than it was trained on
     // (DFlash, arXiv 2602.06036, table 8; 6 rows gave 8 rows' tokens here); the drafts change, never the output.
     constexpr int kBlockStep = 2;
-    const int ask = tree ? dg.block - 1 : *std::max_element(n, n + count);
+    const int ask = lone ? dg.block - 1 : *std::max_element(n, n + count);
     const int B = std::min(dg.block, (std::max(ask, 1) + kBlockStep) / kBlockStep * kBlockStep);
     struct Block {
-        int slot, drafts, row;
+        int slot, drafts, row, nodes;   // its scored places from row `row` on; a tree's nodes, 0: a path
     };
     std::vector<Block> act;
     int total = 0;
@@ -46,15 +47,16 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         ds.pending = 0;
         ds.tree_ready = false;
         if (n[i] < 1 || pos[i] < 1 || pos[i] - 1 < ds.from || pos[i] > ds.end || m_.context() - pos[i] < B) continue;
-        if (model::Result b = x.kv_back(std::min<int64_t>(pos[i] + B, m_.context())); !b.ok()) {
+        const int room = (int) std::min<int64_t>(std::min(x.max_window(), kTreeNodes), m_.context() - pos[i]);
+        const int nodes = x.history_len_ == 0 ? room : 0;
+        if (model::Result b = x.kv_back(pos[i] + std::max(room, B)); !b.ok()) {
             if (b.status == model::Status::Refused) continue;
             return b;
         }
-        // A batch needs only the requested prefix. A solo tree scores the whole block.
-        int drafts = (int) std::min<int64_t>({B - 1, x.max_window() - 1, m_.context() - pos[i] - 1});
-        if (count > 1) drafts = std::min(drafts, n[i]);
-        act.push_back({i, drafts, total});
-        total += tree ? B - 1 : drafts;
+        // A batch needs only the requested places. A solo block scores all of them.
+        const int drafts = std::min({B - 1, room - 1, lone ? B - 1 : n[i]});
+        act.push_back({i, drafts, total, nodes});
+        total += drafts;
     }
     if (act.empty()) return {};
     // the passes run on the first block's session's stream, after every other session's own work; the main scratch's
@@ -131,8 +133,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         for (size_t a = combine ? 0 : a0; a < end; ++a) {
             const Block& b = act[a];
             DraftState& ds = *ss[b.slot]->ds_;
-            const int row = b.row - base;
-            const int depth = tree ? B - 1 : b.drafts;
+            const int row = b.row - base, depth = b.drafts;
             // Every block has the same B - 1 mask ids after its anchor, including the last pass's first block.
             if (both)
                 bk::row_logprobs_from_parts(sh.tensor->head.parts + (size_t) row * bk::row_logprobs_chunks((int) V) * bk::logprob_part_floats(dg.top_k),
@@ -140,10 +141,9 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             else
                 bk::row_logprobs(sh.hraw + (size_t) row * m_.head().rows, depth, (int) V, d.tok + 1, dg.top_k, d.lp,
                                  d.lp_scratch, s, m_.head().rows);
-            if (tree) {
-                // draft_end offers the tree's nodes directly. Only a batch needs the separate path.
-                bk::candidate_tree(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, depth,
-                                   std::min(B, kTreeNodes), ds.tree, s, ds.tree_scale, ds.tree_scale + kTreeNodes, d.pairs);
+            if (b.nodes > 0) {
+                bk::candidate_tree(d.lp, bk::kLogprobStride, dg.top_k, d.sel + (size_t) row * dg.rank, w.pred, w.succ, dg.rank,
+                                   ds.anchor, depth, b.nodes, ds.tree, s, ds.tree_scale, ds.tree_scale + kTreeNodes, d.pairs);
                 cudaMemcpyAsync(ds.tree_h, ds.tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, s);
             } else {
                 bk::candidate_path(d.lp, bk::kLogprobStride, dg.top_k, d.sel + (size_t) row * dg.rank, w.pred, w.succ, dg.rank,
@@ -151,8 +151,8 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
                 cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) depth * 4, cudaMemcpyDeviceToHost, s);
                 cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) depth * 4, cudaMemcpyDeviceToHost, s);
             }
-            ds.pending = b.drafts;
-            ds.tree_ready = tree;
+            ds.pending = b.nodes > 0 ? b.nodes - 1 : b.drafts;
+            ds.tree_ready = b.nodes > 0;
         }
     }
     cudaEventRecord(sh.draft_done, s);
@@ -163,31 +163,27 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     return {};
 }
 
-// The drafter's context of a batch window, inside its graph: every row's tap sum normed and through each drafter layer's k
-// and v products once, then the keys and values prepared into each segment's session's rings in one launch a layer, a
-// segment's cells from its first row's position on the card (the window's staged positions). A product's row does not
-// depend on the rows beside it and the launch is bitwise one a segment, so each ring holds what its session's own commit of
-// the segment writes. The rows' positions [R][3] were staged by batch_stage; batch_take notes each ring's new end.
-void Session::batch_commit(const model::BatchView& v) {
+// The drafter's context of a batch window: every row's tap sum normed and through each drafter layer's k and v products
+// once, then the keys and values prepared into each segment's session's rings in one launch a layer, a segment's cells from
+// its first row's position on the card. A product's row does not depend on the rows beside it and the launch is bitwise one a
+// segment, so each ring holds what its session's own commit of the segment writes. A window of paths commits inside its
+// graph (batch_stage staged its rows' positions), one with a tree once the kept paths are known (settle_trees).
+void Session::batch_commit(model::BatchSession* const* ss, int n, const int* row0, cudaStream_t s) {
     const DraftWeights& w = m_.drafter();
     const DraftGeometry& dg = w.g;
     DraftScratch& d = sh_->draft;
-    const cudaStream_t s = v.stream;
-    const int R = v.w.rows, E = g_.n_embd;
+    const int R = row0[n], E = g_.n_embd;
     wg::norm_pack(d.dacc, w.hidden_norm, dg.eps, E, R, d.dact, nullptr, s);
     DraftOps ops{w, g_, d.dact, nullptr, sh_->ws, s};
     const spec::dflash2::Shape sh = draft_shape(g_);
     kernels::PrepSegs ps;
-    ps.n = v.n;
-    for (int i = 0; i < v.n; ++i) {
-        ps.row0[i] = v.w.segs[(size_t) i].row0;
-        ps.cell0[i] = x_->io + x_->R + ps.row0[i];   // the segment's first position (stage)
-    }
-    ps.row0[v.n] = R;
+    ps.n = n;
+    std::copy(row0, row0 + n + 1, ps.row0);
+    for (int i = 0; i < n; ++i) ps.cell0[i] = d.cpos + (size_t) row0[i] * 3;   // the segment's first position
     for (int l = 0; l < dg.layers; ++l) {
         ops.kv(l, d.dact, d.dk, d.dv, R);
-        for (int i = 0; i < v.n; ++i) {
-            DraftState& ds = *static_cast<Session*>(v.ss[i])->ds_;
+        for (int i = 0; i < n; ++i) {
+            DraftState& ds = *static_cast<Session*>(ss[i])->ds_;
             ps.kc[i] = ds.dk[(size_t) l];
             ps.vc[i] = ds.dv[(size_t) l];
         }

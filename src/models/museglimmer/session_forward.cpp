@@ -40,7 +40,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
                       bool tree) {
     const int64_t keys = stage(tokens, rows, pos0, positions);
     if (tree)
-        cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
+        cudaMemcpyAsync(x_->tree, tree_h_, Shared::tree_bytes(rows), cudaMemcpyHostToDevice, stream_);
     const uint64_t key = ((uint64_t) tree << 62) | ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
     float* out_logits = window_logits(head);
     if (out_logits == sh_->blog) ++sh_->blog_gen;
@@ -176,7 +176,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         p.kv_type = m_.layer_kv_type(l);
         p.q_out = x.qp;
         p.kv = kv_segs(l);
-        p.tree = tree ? x.tree : nullptr;
+        p.tree = tree ? x.tree_keys() : nullptr;
         p.warm_keys = kWarmKeys;
         attn_prep(p, rows, st);
         Attn a;

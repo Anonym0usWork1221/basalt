@@ -103,9 +103,10 @@ struct KvSegs {
 /// first position, then [1 + j] the cell position holding the row's ancestor at position w0 + j (its own at its own
 /// position). A row's keys before w0 sit at their positions as always; with the table a row writes its k and v at the cell
 /// position of its own entry and reads the window's keys from its ancestors' cells, at the same positions in the same
-/// tiles as a plain window whose rows are its path: a tree's row gets the bits of that window's row. Null: a row's keys
-/// sit at their own positions.
+/// tiles as a plain window whose rows are its path: a tree's row gets the bits of that window's row. Null, or w0 = kNoTree
+/// (a row of a batch window that is no tree's): a row's keys sit at their own positions.
 constexpr int kTreeSlots = 1 + 64;
+constexpr int32_t kNoTree = 0x7fffffff;
 /// The cell position of key `key` of a row whose table is `t` (null: the key's own position).
 #if defined(__CUDACC__)
 __host__ __device__

@@ -240,6 +240,7 @@ bool Runtime::batch_round() {
         if (o.reproducible || s.max_window() <= 1 || s.split_pipeline_capable()) return false;
         const int b = s.batch_rows();
         if (slots > (int) basalt::kernels::kWindowSegsMax || (b > 0 && s.round_rows(slots) > b)) return false;
+        if (s.priced_drafts(slots) > 0) return true;
         if (s.full_draft_windows(slots)) return draft_cost_on();
         return s.measured_rounds() && s.routed_experts().first > 0;
     };
@@ -269,7 +270,8 @@ bool Runtime::batch_round() {
                     {(int64_t) sl.n_dr, (int64_t) most - 1, std::max<int64_t>(0, slot_context(b) - sl.p - 1),
                      own_lim > 0 ? (int64_t) std::max(0, own_lim - 1) : INT64_MAX});
                 double all = 1.0;
-                for (int k = 0; k < lim; ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
+                for (int k = 0; k < lim; ++k)   // a tree's node states its own chance (draft_end)
+                    joint[(size_t) i].push_back(sl.dprob[k] > 2.0f ? sl.dprob[k] - 2.0 : all *= bpolicy->chance_rate(sl.dprob[k]));
             }
             const auto trim_rows = [&](int r) { return sess0.window_rows_class(r); };
             const std::vector<int> share = dcost.shares(joint, most, cap, trim_rows);
@@ -739,6 +741,7 @@ bool Runtime::batch_round() {
         // full draft windows: a slot that drafts asks for the drafts the next round's window can take, its share at the
         // slots that did not finish (a ceiling: admissions and the round's split can leave it less)
         const int n_next = std::max(1, n_act - round_fin);
+        const int priced_next = dcost_on ? slot_session(act[0]).priced_drafts(n_next) : 0;
         const int next_most = std::min(full_window_rows(slot_session(act[0]).round_rows(n_next), n_next),
                                        slot_session(act[0]).max_window()) - 1;
         for (const size_t i : group) {
@@ -756,8 +759,8 @@ bool Runtime::batch_round() {
                 anchors.push_back(sl.x);
                 dpos.push_back(sl.p);
                 // the drafts its chain may make: the ask, or under the cost planner (which can give one slot its whole
-                // window) the most a window takes
-                dn.push_back(full_windows && dcost_on ? slot_session(act[i]).max_window() - 1 : wins[i].want);
+                // window) the places the model names, or the most a window takes
+                dn.push_back(priced_next > 0 ? priced_next : full_windows && dcost_on ? slot_session(act[i]).max_window() - 1 : wins[i].want);
             }
         }
         const Clock::time_point kept0 = Clock::now();
@@ -788,7 +791,9 @@ bool Runtime::batch_round() {
     if (bandits && n_act > 1 && !any_reading) gpolicy.observe_round(round_win_rows, round_win_ms);
     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
     if (bandits) spolicy.observe(round_tokens, round_ms);
-    if (dcost_on && n_act > 1 && round_draft_ms > 0.0) dcost.observe_draft(round_draft_ms);
+    // (a drafter that runs behind the host is waited for in its slots' ends: a priced round counts all it takes beside its windows)
+    const double beside_ms = slot_session(act[0]).priced_drafts(n_act) > 0 && !any_reading ? round_ms - round_win_ms : round_draft_ms;
+    if (dcost_on && n_act > 1 && round_draft_ms > 0.0) dcost.observe_draft(beside_ms);
     return true;
 }
 

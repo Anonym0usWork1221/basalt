@@ -120,8 +120,9 @@ small buffers; the batch windows' scratch is sized for N slots' rows. `--kv-pool
 for every pooled model, and a start whose `--max-context` or floor does not fit is refused with the numbers.
 
 The running slots decode together in batch windows of up to 64 rows, which read the weights once. A request's tokens and
-log probabilities are the same alone and batched, drafted or not (greedy). Below 16 running slots each slot drafts into
-its share of the window's rows, and the slots' drafter blocks run together in passes of four; from 16 slots a round takes
+log probabilities are the same alone and batched, drafted or not (greedy). Below 16 running slots every slot drafts a tree
+of its likeliest continuations, as a lone one does, and a window's rows go to the likeliest nodes of all the trees, as many as
+the measured times say pay; the slots' drafter blocks run together, shorter with more slots. From 16 slots a round takes
 one row a slot without drafts, which is faster there, and those rounds skip the drafter's view of the rows: once fewer
 slots run, a slot's drafter reads its context from its first drafted round on.
 

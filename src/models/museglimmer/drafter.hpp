@@ -97,7 +97,7 @@ struct DraftState {
     int32_t* cpos_h = nullptr;       ///< [kBatchRows][3]
     int pending = 0;                 ///< drafts the last draft_begin started
     /// The block's drafts as a best-first tree (kernels::candidate_tree over the same candidates, the anchor its root): a
-    /// solo window's drafts are its first nodes (draft_end), verified as a tree (tree_window). Device, then its pinned copy.
+    /// window's drafts are its first nodes (draft_end), verified as a tree (take_tree). Device, then its pinned copy.
     kernels::DraftTree* tree = nullptr;
     kernels::DraftTree* tree_h = nullptr;
     float* tree_scale = nullptr;     ///< device [2][kTreeNodes]: candidate_tree's unary and coupling scales by depth
