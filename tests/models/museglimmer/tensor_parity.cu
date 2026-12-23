@@ -198,9 +198,7 @@ void cpu_add_norm(const float* x, const float* p0, const float* p1, const float*
     std::vector<double> s(width);
     for (int r = 0; r < rows; ++r) {
         const size_t o = (size_t) r * width;
-        const float* xr = x + o;
-        const float* a = p0 + o;
-        const float* b = p1 + o;
+        const float *xr = x + o, *a = p0 + o, *b = p1 + o;
         for (int i = 0; i < width; ++i) s[i] = (double) a[i] + (double) b[i];
         double ss = 0.0;
         for (int i = 0; i < width; ++i) ss += s[i] * s[i];
@@ -232,9 +230,7 @@ void cpu_ffn_end(const float* x, const float* p0, const float* p1, const float* 
     std::vector<double> s(width);
     for (int r = 0; r < rows; ++r) {
         const size_t o = (size_t) r * width;
-        const float* xr = x + o;
-        const float* a = p0 + o;
-        const float* b = p1 + o;
+        const float *xr = x + o, *a = p0 + o, *b = p1 + o;
         for (int i = 0; i < width; ++i) s[i] = (double) a[i] + (double) b[i];
         double ss = 0.0;
         for (int i = 0; i < width; ++i) ss += s[i] * s[i];
@@ -290,15 +286,14 @@ int beside_product(TestLinks& tl, cudaStream_t* st, std::mt19937& rng, int plan)
             check_cuda(cudaMalloc(&w[r], wb), "malloc w");
             check_cuda(cudaMemcpy(w[r], h.data(), wb, cudaMemcpyHostToDevice), "copy w");
             check_cuda(cudaMalloc(&act[r], wg::act_bytes(K)), "malloc act");
-            check_cuda(cudaMalloc(&y[r], h_x.size() * 4), "malloc y");
-            check_cuda(cudaMalloc(&x[r], h_x.size() * 4), "malloc x");
-            check_cuda(cudaMalloc(&nw[r], kWidth * 4), "malloc weights");
-            check_cuda(cudaMalloc(&next[r], kWidth * 4), "malloc weights");
+            for (float** p : {&y[r], &x[r]}) check_cuda(cudaMalloc(p, h_x.size() * 4), "malloc rows");
             check_cuda(cudaMalloc(&out[r], h_x.size() * 2), "malloc out");
             check_cuda(cudaMalloc(&ready[r], (kWidth / 128 + kTileRows) * 4), "malloc ready");
             check_cuda(cudaMemset(ready[r], 0, (kWidth / 128 + kTileRows) * 4), "memset ready");
-            check_cuda(cudaMemcpy(nw[r], h_w.data(), kWidth * 4, cudaMemcpyHostToDevice), "copy weights");
-            check_cuda(cudaMemcpy(next[r], h_w.data(), kWidth * 4, cudaMemcpyHostToDevice), "copy weights");
+            for (float** p : {&nw[r], &next[r]}) {
+                check_cuda(cudaMalloc(p, kWidth * 4), "malloc weights");
+                check_cuda(cudaMemcpy(*p, h_w.data(), kWidth * 4, cudaMemcpyHostToDevice), "copy weights");
+            }
             wg::workspace_need(call(r), ws[r].partial_floats, ws[r].tickets_n);
             if (ws[r].tickets_n) {
                 check_cuda(cudaMalloc(&ws[r].partial, ws[r].partial_floats * 4), "malloc partial");
