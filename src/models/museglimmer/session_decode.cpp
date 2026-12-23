@@ -221,6 +221,12 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     }
     stage(v.w.tokens.data(), v.w.rows, 0, trees_ ? at : v.w.positions.data());
     key.push_back((uint64_t) (trees_ != nullptr) << 62);
+    if (m_.kv_host_vmm()) {
+        for (int i = 0; i < v.n; ++i) {
+            key.push_back((uint64_t) host_dma_prefix(v.reqs[i].pos));
+            key.push_back((uint64_t) host_stage_bucket(v.reqs[i].pos + v.reqs[i].n_tokens, m_.context()));
+        }
+    }
     if (trees_) {
         cudaMemcpyAsync(x_->tree, tree_h_, Shared::tree_bytes(v.w.rows), cudaMemcpyHostToDevice, stream_);
     } else if (ds_ && !no_context(v)) {   // the drafter context's positions (batch_commit, in the graph)
