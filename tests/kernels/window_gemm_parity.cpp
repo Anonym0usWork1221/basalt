@@ -9,6 +9,8 @@
 // Qwen4 DFlash 2 drafter's products in each format).  Exit 77 without a GPU.
 #include "window_gemm_parity_util.hpp"
 
+#include "basalt/kernels/window_ahead.hpp"
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -21,6 +23,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -844,6 +847,47 @@ void bench_layer(int T, double seconds) {
 
 }  // namespace
 
+// The weights called ahead of a product (window_ahead.hpp): every line lies in its matrix, none comes twice, a first pick is one chunk
+// of every block, a walk cut in two calls the same lines, and all picks fit in the L2.
+void ahead_walk() {
+    struct S { const char* name; int64_t rows, K; bool swiglu; };
+    cudaDeviceProp prop;
+    cudaGetDeviceProperties(&prop, 0);
+    for (const S& s : {S{"qgkv, half", 4352, 6656, false}, S{"o, half", 6656, 2048, false}, S{"gate+up, half", 9984, 6656, true},
+                       S{"down, half", 6656, 9984, false}, S{"gate+up", 19968, 6656, true}, S{"128 rows", 128, 2048, false}}) {
+        wg::Call c;
+        c.fmt = wg::Format::Nvfp4, c.K = s.K, c.n = s.swiglu ? 2 : 1;
+        if (s.swiglu) c.epi = wg::Epilogue::SwiGLU;
+        const int64_t codes = s.rows * (s.K / 2), scales = (s.rows / 128) * (s.K / 64) * 512;
+        for (int i = 0; i < c.n; ++i) c.m[i] = {reinterpret_cast<const uint8_t*>((uintptr_t) (i + 1) << 40), s.rows, nullptr, nullptr, s.rows};
+        for (const int T : {1, 8, 9, 16, 24, 25, 48}) {
+            const wg::Ahead a = wg::ahead(c, T);
+            std::set<const uint8_t*> seen;
+            bool inside = true, whole = true, once = true;
+            for (int64_t i = 0; i < wg::ahead_lines(a); ++i) {
+                const uint8_t* p = wg::ahead_line(a, i);
+                if (!p) {
+                    whole = whole && i >= (int64_t) a.blocks * a.n * wg::kAheadLines;
+                    continue;
+                }
+                const int m = p >= a.w[1] && a.n > 1 ? 1 : 0;
+                const int64_t at = p - a.w[m];
+                inside = inside && at >= 0 && at + 128 <= codes + scales && at % 128 == 0;
+                once = seen.insert(p).second && once;
+            }
+            std::set<const uint8_t*> parts;
+            for (const wg::Ahead& h : {wg::ahead(c, T, 0, 5), wg::ahead(c, T, 5)})
+                for (int64_t i = 0; i < wg::ahead_lines(h); ++i)
+                    if (const uint8_t* p = wg::ahead_line(h, i)) parts.insert(p);
+            const bool fits = (int64_t) seen.size() * 128 <= (int64_t) prop.l2CacheSize;
+            const bool ok = inside && whole && once && fits && parts == seen && (T <= 24 || seen.empty()) && (T > 24 || s.rows == 128 || !seen.empty());
+            std::printf("%s called ahead: %-14s T=%2d %5.1f MB of %5.1f, inside %d, once %d, whole picks %d, the same in parts %d\n", ok ? "ok  " : "FAIL", s.name, T,
+                        (double) seen.size() * 128 / 1e6, (double) (codes + scales) * c.n / 1e6, inside, once, whole, parts == seen);
+            fails += !ok;
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return 77;
@@ -908,6 +952,7 @@ int main(int argc, char** argv) {
     parity_packs();
     parity_multi(wg::Format::Nvfp4);
     parity_swiglu(1024, 6656);   // a narrow gate and up projection to split K between blocks
+    ahead_walk();
     std::printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
 }

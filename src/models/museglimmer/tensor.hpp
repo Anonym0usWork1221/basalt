@@ -105,7 +105,7 @@ struct TensorShared {
     void* inbox[kTensorCards] = {};          ///< with peer access: card r's inbox, in card r's VRAM
     uint32_t* err_host = nullptr;
     uint64_t* gen_dev[kTensorCards] = {};
-    uint32_t* ready[kTensorCards] = {};      ///< a decode product's marks of its finished tiles (wgemm::Call::ready), in gen_dev's room
+    uint32_t* ready[kTensorCards] = {};      ///< a decode product's marks and its exchange's (TpEarly::ready), in gen_dev's room
     uint32_t ready_seq[kTensorCards] = {};
     DraftHead head;                          ///< with a drafter
     WindowHead window;                       ///< with a drafter

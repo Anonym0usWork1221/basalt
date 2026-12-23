@@ -94,6 +94,9 @@ void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
         g.act = static_cast<uint16_t*>(a.act) + (size_t) r0 * qd;
         if (a.stq_suh) g.stq_r0 = a.stq_r0 + r0;
         if (a.tree) g.tree = a.tree + (size_t) r0 * kTreeSlots;
+        const int groups = (rows + kRows - 1) / kRows, picks = a.ahead.to - a.ahead.from;   // each group calls its share
+        g.ahead.from = a.ahead.from + picks * (r0 / kRows) / groups;
+        g.ahead.to = a.ahead.from + picks * (r0 / kRows + 1) / groups;
         if (a.kv.at.n > 0) {   // the segments that hold rows r0 .. r0 + n - 1, their first rows from r0
             g.kv.at.n = 0;
             for (int k = 0; k < a.kv.at.n; ++k) {
@@ -193,6 +196,17 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             a.stq_r0 = 0;
             a.stq_T = rows;
         }
+        wg::Call mlp;   // gate and up, their SwiGLU as down's bf16 rows
+        if (!m_.pack().mx8 && !w.stq_gate.blob && !w.stq_up.blob) {
+            mlp.fmt = wg::Format::Nvfp4;
+            mlp.K = E;
+            mlp.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, nullptr, g_.n_ff};
+            mlp.m[1] = {w.up.w, w.up.rows, w.up.scale, nullptr, g_.n_ff};
+            mlp.n = 2;
+            mlp.epi = wg::Epilogue::SwiGLU;
+            mlp.act_out = x.act_h;
+            a.ahead = wg::ahead(mlp, rows);   // (the memory idles through the attention)
+        }
         attn_rows(a, qd, rows, st);
         if (w.stq_o.blob) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
         else product(x, w.o, x.tmp, E, rows, x.act, st);
@@ -209,15 +223,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
                              nullptr, rows, x.stq, st);
             product(x, w.down, x.mlp, E, rows, x.act_h, st);
         } else {
-            wg::Call c;
-            c.fmt = wg::Format::Nvfp4;
-            c.K = E;
-            c.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, nullptr, g_.n_ff};
-            c.m[1] = {w.up.w, w.up.rows, w.up.scale, nullptr, g_.n_ff};
-            c.n = 2;
-            c.epi = wg::Epilogue::SwiGLU;
-            c.act_out = x.act_h;
-            wg::gemm(c, x.act, rows, x.ws, st);
+            wg::gemm(mlp, x.act, rows, x.ws, st);
             if (w.stq_down.blob) stq_dense_gemm(dense_of(w.stq_down), x.act_h, true, x.mlp, E, rows, x.stq, st);
             else product(x, w.down, x.mlp, E, rows, x.act_h, st);
         }

@@ -9,6 +9,7 @@
 #pragma once
 
 #include "basalt/model/batch_rows.hpp"
+#include "basalt/kernels/window_ahead.hpp"
 #include "basalt/kernels/window_segs.hpp"
 
 #include <cstddef>
@@ -159,6 +160,7 @@ struct Attn {
     float* stq_inv = nullptr;            ///< StqDecodeScratch::act_inv (stride stq_T rows)
     int stq_r0 = 0;                      ///< first row index inside stq_T (for attn_rows chunking)
     int stq_T = 0;                       ///< total rows T of the enclosing decode window
+    basalt::kernels::wgemm::Ahead ahead;              ///< weights of a product after it that its blocks call into the L2 as they go through their keys
 };
 /// A tree window's kept path into place: in every layer's caches (`n` layers, k and v), the cell of position w0 + path[k]
 /// copied to the cell of w0 + k for k = 1 .. len - 1 in order (path[k] >= k and rising, so no source is overwritten
@@ -251,13 +253,15 @@ struct TpLink {
     uint64_t* gen = nullptr;            ///< [tile_rows] device-local monotonic generation counters
     uint32_t* err_flag = nullptr;       ///< mapped page-locked timeout flag
     int tile_rows = 0;                  ///< row slots in an inbox
+    int callers = 0;                    ///< blocks beside an exchange's rows that call weights into the L2 meanwhile (wgemm::Ahead)
+    int call_clocks = 0;                ///< clocks between two calls of 4 KB by one of them
 };
 
 /// A partial whose product may still run (wgemm::Call::ready, values 128 t .. of every row being its rows): the exchange starts
 /// beside it. The first `values` of a row, a multiple of 512, come well before the rest (wgemm::early_rows) and cross on their
 /// own meanwhile; both cards pass the same number. The rows' parts take turns on the link, every early one before the others.
 struct TpEarly {
-    const uint32_t* ready = nullptr;
+    const uint32_t* ready = nullptr;   ///< the product's marks, one per 128 values, then one per row slot: the row has crossed
     uint32_t seq = 0;
     int values = 0;
     int pace = 0;        ///< clocks from one row's early values to the next one's: what the slower card's link takes for them
@@ -274,10 +278,12 @@ void tp_partial_add(float* y, int rows, int width, const TpLink& link, void* str
 /// Both ways at once, packed (kernels/tp_rows.hpp: int8 codes and a BF16 scale per 32 values), with the norm and the residual add:
 /// add_norm_pack and ffn_end over the two cards' partials, the same bits on both.
 void tp_allreduce_add_norm_pack(float* x, const float* y_local, const float* w, float eps, const float* w_next, float eps_next,
-                                void* act, int rows, int width, const TpLink& link, void* stream, const TpEarly& early = {});
+                                void* act, int rows, int width, const TpLink& link, void* stream, const TpEarly& early = {},
+                                const basalt::kernels::wgemm::Ahead& ahead = {});
 /// x += rms_norm(y0 + y1, eps) * w: y0 card 0's packed partial
 /// rows (kernels/tp_rows.hpp), y1 card 1's, both in this card's VRAM. The same bits on both.
 void tp_sum_add_norm(float* x, const uint8_t* y0, const uint8_t* y1, const float* w, float eps, int rows, int width, void* stream);
-void tp_allreduce_ffn_end(const FfnEnd& f, int rows, int width, const TpLink& link, void* stream, const TpEarly& early = {});
+void tp_allreduce_ffn_end(const FfnEnd& f, int rows, int width, const TpLink& link, void* stream, const TpEarly& early = {},
+                          const basalt::kernels::wgemm::Ahead& ahead = {});
 
 }  // namespace basalt::models::museglimmer

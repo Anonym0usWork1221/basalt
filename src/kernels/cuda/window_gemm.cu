@@ -2,6 +2,7 @@
 // dispatch to the kernel instantiations (window_gemm_f8.cu, window_gemm_nvfp4.cu).
 // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES.
 #include "window_gemm_kernels.hpp"
+#include "basalt/kernels/window_ahead.hpp"
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -241,6 +242,19 @@ int sm_count() {
     return known[dev] = v > 0 ? v : 1;
 }
 
+// the L2 of the current device
+int64_t l2_bytes() {
+    static std::mutex mu;
+    static std::map<int, int64_t> known;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    std::lock_guard<std::mutex> lock(mu);
+    const auto [it, fresh] = known.try_emplace(dev, 0);
+    cudaDeviceProp prop;
+    if (fresh && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) it->second = prop.l2CacheSize;
+    return it->second;
+}
+
 // blocks of k that fit on the planning device at once: its blocks per SM (the same on every card of the architecture,
 // read on the current one after raising the kernel's smem allowance there) times the planning device's SMs
 int resident(const Kernel& k) {
@@ -419,6 +433,12 @@ detail::WMap code_map(const Matrix& m, int64_t K, int rs) {
     return cache[key] = d;
 }
 
+// the kernel that runs an NVFP4 call on T rows, by its 8-column tiles
+const Kernel& wide_kernel(const Call& c, int T) {
+    const int nt = T > 48 ? 8 : T > 32 ? 6 : (T + 7) / 8;
+    return c.epi == Epilogue::SwiGLU ? detail::nvfp4_swiglu_wide(nt) : detail::nvfp4_wide(nt);
+}
+
 // the workspace's rows: the call's, without the `whole` first ones of a single matrix or of each of a pair
 int64_t part_rows(const Call& c, int64_t whole) {
     if (c.epi == Epilogue::SwiGLU) return 2 * (c.m[0].rows - whole);
@@ -518,6 +538,28 @@ int64_t cut_rows(const Call& c, int64_t from) {
     return uncut(p, at) && uncut(pa, at) && rest ? at : 0;
 }
 
+Ahead ahead(const Call& c, int T, int from, int to) {
+    constexpr int kMostRows = 24;
+    Ahead a;
+    if (c.fmt != Format::Nvfp4 || c.n != (c.epi == Epilogue::SwiGLU ? 2 : 1) || c.K % 256 != 0 || T < 1 || T > kMostRows) return a;
+    const Plan p = plan_for(c);
+    const Kernel& k = wide_kernel(c, T);
+    for (int i = 0; i < c.n; ++i) {
+        if (c.m[i].rows % 128 != 0 || c.m[i].rows != c.m[0].rows) return a;
+        a.w[i] = c.m[i].w;
+        a.sp[i] = c.m[i].scales ? c.m[i].scales : c.m[i].w + c.m[i].rows * (c.K / 2);
+    }
+    a.K = (int) c.K, a.n = c.n;
+    a.tiles = p.tiles, a.whole = p.whole / 128, a.ks = p.ks, a.cps = p.cps, a.nchunks = p.nchunks;
+    const int items = a.whole + (a.tiles - a.whole) * a.ks;
+    a.blocks = std::min(items, std::max(1, resident(k) * k.rs / 128));
+    int steps = 0;   // the chunks block 0 streams
+    for (int u = 0; u < items; u += a.blocks) steps += u < a.whole ? a.nchunks : std::min(a.cps, a.nchunks - (u - a.whole) % a.ks * a.cps);
+    const int walk = (steps - kAheadFirst + kAheadStep - 1) / kAheadStep, kept = (int) (l2_bytes() / 4 * 3 / ((int64_t) a.blocks * a.n * kAheadLines * 128));
+    a.from = from, a.to = std::max(from, std::min({to, walk, kept}));
+    return a;
+}
+
 void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stream) {
     if (T <= 0) return;
     const int groups = (T + kRows - 1) / kRows;
@@ -549,7 +591,7 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     const int nt = T > 48 ? 8 : T > 32 ? 6 : (T + 7) / 8;   // 8-column tiles; a row's sums are the same in any
     // an NVFP4 window's blocks take the plan's slices (the same sums) at any width, their tiles the kernel's rows
     const bool wide = c.fmt == Format::Nvfp4;
-    const Kernel& k = !wide ? kernel_for(c, nt) : c.epi == Epilogue::SwiGLU ? detail::nvfp4_swiglu_wide(nt) : detail::nvfp4_wide(nt);
+    const Kernel& k = wide ? wide_kernel(c, T) : kernel_for(c, nt);
     const int64_t R = resident(k);   // (also its smem allowance)
     int tiles = p.tiles, grid = p.grid;
     if (wide) {

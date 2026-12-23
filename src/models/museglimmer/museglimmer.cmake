@@ -77,7 +77,7 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME museglimmer_attn_parity COMMAND museglimmer_attn_parity)
   # the decode attention against rows=1 and a double reference: chain, tree, and batched across F16/F8/I8/N4
   add_executable(museglimmer_attn_decode_parity tests/models/museglimmer/attn_decode_parity.cpp)
-  target_link_libraries(museglimmer_attn_decode_parity PRIVATE museglimmer_kernels ${_gpu_runtime_target} warnings)
+  target_link_libraries(museglimmer_attn_decode_parity PRIVATE museglimmer_kernels window_gemm ${_gpu_runtime_target} warnings)
   basalt_gpu_test(NAME museglimmer_attn_decode_parity COMMAND museglimmer_attn_decode_parity)
   set_tests_properties(museglimmer_attn_decode_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
   # the glue kernels and the decode attention's merge against plain references: the same bits (GPU, synthetic)

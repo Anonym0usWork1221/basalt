@@ -2,6 +2,7 @@
 // decode and batch windows launched on both cards in step, and concurrent sharded prompt chunks.
 #include "models/museglimmer/session_internal.hpp"
 
+#include "basalt/core/device.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/tp_rows.hpp"
@@ -280,7 +281,7 @@ bool TensorShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
             err = "tensor-parallel slab is not mapped on CUDA" + std::to_string(devs[r]);
             return false;
         }
-        const size_t counters = (size_t) tile * sizeof(uint64_t) + (size_t) (E + 127) / 128 * sizeof(uint32_t);
+        const size_t counters = (size_t) tile * sizeof(uint64_t) + (size_t) ((E + 127) / 128 + tile) * sizeof(uint32_t);
         if (cudaMalloc(&gen_dev[r], counters) != cudaSuccess || cudaMemset(gen_dev[r], 0, counters) != cudaSuccess) {
             cudaGetLastError();
             err = "out of device memory for tensor-parallel counters on CUDA" + std::to_string(devs[r]);
@@ -301,6 +302,15 @@ bool TensorShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
         ready[r] = reinterpret_cast<uint32_t*>(gen_dev[r] + tile);
         dl.err_flag = reinterpret_cast<uint32_t*>(db);
         dl.tile_rows = tile;
+        int khz = 0;
+        const double bytes = core::device_mem_bytes(devs[r]);
+        if (cudaDeviceGetAttribute(&dl.callers, cudaDevAttrMultiProcessorCount, devs[r]) != cudaSuccess ||
+            cudaDeviceGetAttribute(&khz, cudaDevAttrClockRate, devs[r]) != cudaSuccess || bytes <= 0.0) {
+            cudaGetLastError();
+            dl.callers = 0;   // (nothing is called ahead)
+        } else {
+            dl.call_clocks = (int) (dl.callers * 4096.0 * khz * 1e3 / bytes);   // together as fast as the memory reads
+        }
     }
     if (!p2p && !time_links(err)) return false;
     basalt::log::info("basalt museglimmer", "gpu-mode tensor: CUDA%d and CUDA%d link over %s", devs[0], devs[1],
@@ -449,34 +459,42 @@ void Session::tensor_layer(int l, int rank, int rows, int64_t full_keys, bool tr
     a.scratch = x.attn_scr;
     a.act = x.act;
     a.tree = p.tree;
+    // The memory idles through the attention and the exchanges: they call part of the weights to come (wgemm::Ahead). Most of
+    // it is for gate and up, the longest wait for memory; the products before it hardly run faster from the L2.
+    constexpr int kAttnPicks = 8;
+    wg::Call mlp;
+    mlp.fmt = wg::Format::Nvfp4;
+    mlp.K = E;
+    mlp.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, nullptr, w.gate.rows};
+    mlp.m[1] = {w.up.w, w.up.rows, w.up.scale, nullptr, w.up.rows};
+    mlp.n = 2;
+    mlp.epi = wg::Epilogue::SwiGLU;
+    mlp.act_out = x.act_h;
+    a.ahead = wg::ahead(mlp, rows, 0, kAttnPicks);
     attn_rows(a, qd, rows, st);
 
     const TpEarly o = last(w.o, x.tmp, x.act);
-    tp_allreduce_add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, link, st, o);
+    tp_allreduce_add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, link, st, o,
+                               wg::ahead(mlp, rows, kAttnPicks));
 
-    {
-        wg::Call c;
-        c.fmt = wg::Format::Nvfp4;
-        c.K = E;
-        c.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, nullptr, w.gate.rows};
-        c.m[1] = {w.up.w, w.up.rows, w.up.scale, nullptr, w.up.rows};
-        c.n = 2;
-        c.epi = wg::Epilogue::SwiGLU;
-        c.act_out = x.act_h;
-        wg::gemm(c, x.act, rows, x.ws, st);
-    }
+    wg::gemm(mlp, x.act, rows, x.ws, st);
     const TpEarly down = last(w.down, x.mlp, x.act_h);
 
     FfnEnd fe;
     fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
+    wg::Ahead next;
     if (l + 1 < g_.n_layers) {
+        const Mat& m = m_.layer(l + 1, rank).qgkv;
+        wg::Call c;
+        c.fmt = wg::Format::Nvfp4, c.K = m.K, c.m[0] = {m.w, m.rows, m.scale, nullptr, m.rows};
+        next = wg::ahead(c, rows);
         fe.next_w = m_.layer(l + 1, rank).attn_norm;
         fe.act = x.act;
     } else if (rank == 0 || norm1) {
         fe.next_w = rank == 0 ? m_.output_norm() : ts.window.norm1;
         fe.xn = x.xn;
     }
-    tp_allreduce_ffn_end(fe, rows, E, link, st, down);
+    tp_allreduce_ffn_end(fe, rows, E, link, st, down, next);
 
     for (int j = 0; rank == 0 && j < kTaps; ++j)
         if (kTapLayers[j] == l) drafter_tap(j, x.x, rows);

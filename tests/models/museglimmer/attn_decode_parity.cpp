@@ -279,6 +279,26 @@ void run_case(const CaseSpec& cs, uint32_t seed) {
     std::vector<uint16_t> got((size_t) rows * H * HD);
     ck(cudaMemcpy(got.data(), dact, got.size() * 2, cudaMemcpyDeviceToHost));
 
+    // the same with another product's weights called into the L2 beside it
+    bool called = true;
+    {
+        namespace wg = basalt::kernels::wgemm;
+        wg::Call c;
+        c.fmt = wg::Format::Nvfp4, c.K = 2048;
+        uint8_t* w = nullptr;
+        ck(cudaMalloc(&w, 6656 * (2048 / 2 + 2048 / 16)));
+        c.m[0] = {w, 6656, nullptr, nullptr, 6656};
+        mg::Attn b = a;
+        b.ahead = wg::ahead(c, 16);
+        ck(cudaMemset(dact, 0, got.size() * 2));
+        mg::attn_decode(b, rows, nullptr);
+        ck(cudaDeviceSynchronize());
+        std::vector<uint16_t> beside(got.size());
+        ck(cudaMemcpy(beside.data(), dact, beside.size() * 2, cudaMemcpyDeviceToHost));
+        called = beside == got && b.ahead.to > b.ahead.from;
+        cudaFree(w);
+    }
+
     // Bitwise reference: run every single row alone with rows = 1 (RG = 1)
     std::vector<uint16_t> solo((size_t) rows * H * HD);
     for (int r = 0; r < rows; ++r) {
@@ -329,7 +349,8 @@ void run_case(const CaseSpec& cs, uint32_t seed) {
         }
     }
     const double rms_rel = cs.check_cpu ? std::sqrt(sum_sq / std::max(ref_sq, 1e-300)) : 0.0;
-    const bool ok = bit_diffs == 0 && (!cs.check_cpu || (rms_rel < 5e-3 && max_abs < 3e-2 && max_rel < 2e-2));
+    if (!called) std::printf("FAIL %s: other bits with weights called beside it\n", cs.name);
+    const bool ok = called && bit_diffs == 0 && (!cs.check_cpu || (rms_rel < 5e-3 && max_abs < 3e-2 && max_rel < 2e-2));
     if (cs.check_cpu) {
         std::printf("%s %-48s | fnv=%016llx | bit_diffs=%d | cpu_max=%.3g cpu_rms_rel=%.3g cpu_max_rel=%.3g (floor=1e-2)\n",
                     ok ? "ok  " : "FAIL", cs.name, (unsigned long long) out_hash, bit_diffs, max_abs, rms_rel, max_rel);

@@ -5,6 +5,7 @@
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/tp_rows.cuh"
+#include "basalt/kernels/window_ahead.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -289,6 +290,7 @@ struct RowSum {
     uint16_t* act = nullptr;
     float* xn = nullptr;
     TpEarly early;   // y's product may still run
+    bk::wgemm::Ahead ahead;
 };
 
 // Tile t of 128 values of every row of y is written. False when it never comes. The product still runs on this SM: the looks are
@@ -357,6 +359,7 @@ __device__ __forceinline__ float holders_sum(float v) {
 // go out one after the other at the link's pace, every row's early values and then every row's others: a link's reads wait behind
 // all that was written before them, so rows sent at once would only be read when the last of them is out, and more than a link takes
 // backs up into the card's memory traffic, the running product's too.
+// The blocks past the rows call a coming product's weights into the L2 from the end of the running one until the rows have crossed.
 template <bool kNext>
 __global__ void __maxnreg__(kSumRegs) tp_sum_rows_kernel(RowSum f, int rows, int width, TpLink link) {
     __shared__ uint32_t s_abort;
@@ -367,6 +370,17 @@ __global__ void __maxnreg__(kSumRegs) tp_sum_rows_kernel(RowSum f, int rows, int
     const int part = sends ? warp - kSendWarp : tid >= cut;
     const int t0 = part ? cut : 0, team = part ? kSendWarp * 32 - cut : cut, q = t0 / 16 + lane;   // q: 8 of the part's scales a lane
     const bool scales = q < (part ? n16 : cut) / 16;
+    if (r >= rows) {
+        bk::pdl_launch_dependents();
+        if (warp > 0) return;
+        const bool lost = lane == 0 && !wait_ready(f.early, width / 128 - 1, link.err_flag);
+        if (__shfl_sync(0xffffffffu, (int) lost, 0)) return;
+        const uint32_t* const row = f.early.ready + width / 128 + (r - rows) % rows;
+        bk::wgemm::call_ahead(f.ahead, r - rows, (int) gridDim.x - rows, link.call_clocks, [&] {
+            return __nv_atomic_load_n(const_cast<uint32_t*>(row), __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE) == f.early.seq;
+        });
+        return;
+    }
     if (sends && team == 0) return;   // no early part
     if (!beside) bk::pdl_wait();
     const uint64_t gen = __nv_atomic_load_n(link.gen + r, __NV_ATOMIC_ACQUIRE, __NV_THREAD_SCOPE_DEVICE) + 1;
@@ -436,6 +450,8 @@ __global__ void __maxnreg__(kSumRegs) tp_sum_rows_kernel(RowSum f, int rows, int
             ss = __fmaf_rn(v.w, v.w, ss);
         }
     }
+    if (beside && part && tid == t0)
+        __nv_atomic_store_n(const_cast<uint32_t*>(f.early.ready) + width / 128 + r, f.early.seq, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
     if (beside) bk::pdl_wait();   // before the rows the kernels before this one wrote are read or written
     if (in)
 #pragma unroll
@@ -545,7 +561,8 @@ void sum_rows(const char* what, const RowSum& f, int rows, int width, const TpLi
     if (rows > link.tile_rows) throw std::invalid_argument(std::string("museglimmer ") + what + ": more rows than the link's slots");
     if (f.early.ready && (f.early.values % 512 != 0 || f.early.values >= width))
         throw std::invalid_argument(std::string("museglimmer ") + what + ": unsupported early values");
-    const dim3 grid((unsigned) rows), block(kTpThreads);
+    const bool calls = f.early.ready && link.callers > 0 && f.ahead.to > f.ahead.from;
+    const dim3 grid((unsigned) (rows + (calls ? link.callers : 0))), block(kTpThreads);
     if (f.next_w) bk::launch_pdl(tp_sum_rows_kernel<true>, grid, block, 0, (cudaStream_t) stream, f, rows, width, link);
     else bk::launch_pdl(tp_sum_rows_kernel<false>, grid, block, 0, (cudaStream_t) stream, f, rows, width, link);
     check(what);
@@ -591,9 +608,10 @@ void tp_partial_add(float* y, int rows, int width, const TpLink& link, void* str
 }
 
 void tp_allreduce_add_norm_pack(float* x, const float* y_local, const float* w, float eps, const float* w_next, float eps_next,
-                                void* act, int rows, int width, const TpLink& link, void* stream, const TpEarly& early) {
-    sum_rows("tp_allreduce_add_norm_pack", {x, y_local, w, eps, eps_next, w_next, static_cast<uint16_t*>(act), nullptr, early}, rows, width,
-             link, stream);
+                                void* act, int rows, int width, const TpLink& link, void* stream, const TpEarly& early,
+                                const bk::wgemm::Ahead& ahead) {
+    sum_rows("tp_allreduce_add_norm_pack", {x, y_local, w, eps, eps_next, w_next, static_cast<uint16_t*>(act), nullptr, early, ahead}, rows,
+             width, link, stream);
 }
 
 void tp_sum_add_norm(float* x, const uint8_t* y0, const uint8_t* y1, const float* w, float eps, int rows, int width, void* stream) {
@@ -603,9 +621,10 @@ void tp_sum_add_norm(float* x, const uint8_t* y0, const uint8_t* y1, const float
     check("tp_sum_add_norm");
 }
 
-void tp_allreduce_ffn_end(const FfnEnd& f, int rows, int width, const TpLink& link, void* stream, const TpEarly& early) {
-    sum_rows("tp_allreduce_ffn_end", {f.x, f.mlp, f.n_post, f.eps_post, f.eps, f.next_w, static_cast<uint16_t*>(f.act), f.xn, early}, rows,
-             width, link, stream);
+void tp_allreduce_ffn_end(const FfnEnd& f, int rows, int width, const TpLink& link, void* stream, const TpEarly& early,
+                          const bk::wgemm::Ahead& ahead) {
+    sum_rows("tp_allreduce_ffn_end", {f.x, f.mlp, f.n_post, f.eps_post, f.eps, f.next_w, static_cast<uint16_t*>(f.act), f.xn, early, ahead},
+             rows, width, link, stream);
 }
 
 }  // namespace basalt::models::museglimmer

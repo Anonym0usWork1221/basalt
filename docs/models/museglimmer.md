@@ -67,7 +67,10 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
 - **Weights:** every product reads the release's NVFP4 codes, E4M3 scales and FP32 tensor scale as stored.
 - **Decode:** the projections and the head read their weights once per window of up to 16 rows against bf16 activations;
   the attention splits each row's keys in chunks by its own position on the fp16 tensor cores (the query as two fp16 terms)
-  and merges them, so a row's result does not depend on the rows beside it.
+  and merges them, so a row's result does not depend on the rows beside it. Up to 24 rows a window waits for memory, which
+  idles through the attention and, on two cards, through their exchanges: these kernels meanwhile call every other chunk of the
+  MLP's weights (and of the next layer's first projection) into the L2, as much as it keeps, and the product reads the
+  chunks between them from memory while it computes these. That moves reads, not results.
 - **Prompt:** chunks of up to 2,048 positions, each ending at a multiple of 2,048 (a piece that ends within its chunk's
   first 16 rows runs as a decode window), so a prompt's rows get the same arithmetic in one call or in parts, unless a
   part ends within a chunk's first 16 rows. Every product runs W4A4 on the FP4 tensor cores: the MLP's activations

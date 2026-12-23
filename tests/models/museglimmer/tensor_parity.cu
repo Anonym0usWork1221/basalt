@@ -291,8 +291,8 @@ void beside_product(TestLinks& tl, cudaStream_t* st, std::mt19937& rng) {
             check_cuda(cudaMalloc(&nw[r], kWidth * 4), "malloc weights");
             check_cuda(cudaMalloc(&next[r], kWidth * 4), "malloc weights");
             check_cuda(cudaMalloc(&out[r], h_x.size() * 2), "malloc out");
-            check_cuda(cudaMalloc(&ready[r], kWidth / 128 * 4), "malloc ready");
-            check_cuda(cudaMemset(ready[r], 0, kWidth / 128 * 4), "memset ready");
+            check_cuda(cudaMalloc(&ready[r], (kWidth / 128 + kTileRows) * 4), "malloc ready");
+            check_cuda(cudaMemset(ready[r], 0, (kWidth / 128 + kTileRows) * 4), "memset ready");
             check_cuda(cudaMemcpy(nw[r], h_w.data(), kWidth * 4, cudaMemcpyHostToDevice), "copy weights");
             check_cuda(cudaMemcpy(next[r], h_w.data(), kWidth * 4, cudaMemcpyHostToDevice), "copy weights");
             wg::workspace_need(call(r), ws[r].partial_floats, ws[r].tickets_n);
@@ -327,7 +327,9 @@ void beside_product(TestLinks& tl, cudaStream_t* st, std::mt19937& rng) {
                         e = {c.ready, c.ready_seq, early, t % 3 * 1500, t % 2 * 700};
                     }
                     wg::gemm(c, act[r], rows, ws[r], st[r]);
-                    mg::tp_allreduce_add_norm_pack(x[r], y[r], nw[r], 1e-6f, next[r], 1e-6f, out[r], rows, kWidth, tl.link[r], st[r], e);
+                    mg::TpLink link = tl.link[r];   // every other run calls weights into the L2 beside the rows
+                    link.callers = t % 2 * 20, link.call_clocks = 900;
+                    mg::tp_allreduce_add_norm_pack(x[r], y[r], nw[r], 1e-6f, next[r], 1e-6f, out[r], rows, kWidth, link, st[r], e, wg::ahead(call(r), rows));
                 }
                 for (int r = 0; r < 2; ++r) {
                     check_cuda(cudaSetDevice(r), "setDevice");

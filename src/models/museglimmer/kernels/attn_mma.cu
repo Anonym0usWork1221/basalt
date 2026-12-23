@@ -10,6 +10,7 @@
 #include "attn_split.cuh"
 #include "kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/window_ahead.cuh"
 #include "basalt/models/museglimmer/kernels.hpp"
 
 #include <cuda_fp16.h>
@@ -41,6 +42,7 @@ struct MmaArgs {
     float* out = nullptr;
     const int32_t* tree = nullptr;   // decode: the rows' key tables (kernels.hpp kTreeSlots), or null
     int run = 1;                     // chunks a block takes, one after the other (kRuns)
+    bk::wgemm::Ahead ahead;          // a later product's weights, called while the blocks go through their keys
     uint8_t grp_r0[kBatchRows] = {};
     uint8_t grp_rn[kBatchRows] = {};
     uint8_t grp_seg[kBatchRows] = {};
@@ -471,8 +473,12 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
             __syncthreads();
             convert(0, 0);
         }
+        const int64_t callers = (int64_t) gridDim.x * gridDim.y * gridDim.z * C::kThreads, calls = bk::wgemm::ahead_lines(a.ahead);
+        const int64_t caller = (blockIdx.x + gridDim.x * (blockIdx.y + (int64_t) gridDim.y * blockIdx.z)) * C::kThreads + tid;
         for (int tile = t0; tile <= t_shared_end; ++tile) {
             const int buf = (int) ((tile - t0) & 1);
+            // a line a thread and tile, in the last tiles: a long conversation's keys would push it out again
+            if (const int64_t i = (t_shared_end - tile) * callers + caller; i < calls) bk::wgemm::call_line(bk::wgemm::ahead_line(a.ahead, i));
             cp_wait<0>();
             __syncthreads();   // the tile is in (fp16: its rows; else converted, and the next one's raw rows); every warp is
                                // done with the last tile
@@ -658,6 +664,7 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     check_shape(d.sh);
     if (rows > kBatchRows) throw std::invalid_argument("museglimmer attention: rows exceed kBatchRows");
     MmaArgs a;
+    a.ahead = d.ahead;
     a.q = d.q, a.pos = d.pos, a.sh = d.sh, a.kv = d.kv, a.kv_type = d.kv_type, a.tree = d.tree;
     a.out = d.scratch;
     const int64_t keys = d.sh.window > 0 && d.max_keys > d.sh.window ? d.sh.window : d.max_keys;
