@@ -847,6 +847,61 @@ void bench_layer(int T, double seconds) {
 
 }  // namespace
 
+// A BF16 matrix rounded to NVFP4 planes (nvfp4_planes.hpp from_bf16), a DFlash 2 drafter's convolution: every value within half a
+// code step of its group's scale, a group's largest within the scale's rounding, and the product close to the BF16 one.
+void parity_from_bf16(int64_t rows, int64_t K) {
+    std::normal_distribution<float> nd;
+    std::vector<uint16_t> w((size_t) rows * K);
+    for (size_t i = 0; i < w.size(); ++i) w[i] = bf16_of(0.01f * nd(rng) * (i % 211 == 0 ? 6.0f : 1.0f));
+    const auto value = [&](size_t i) { const uint32_t u = (uint32_t) w[i] << 16; float f; std::memcpy(&f, &u, 4); return (double) f; };
+    uint16_t* d_w = up(w);
+    uint8_t* d_p;
+    float* d_s;
+    cudaMalloc(&d_p, np::bytes(rows, K));
+    cudaMalloc(&d_s, 4);
+    np::from_bf16(d_w, rows, K, d_p, d_s, nullptr);
+    const auto p = down((const uint8_t*) d_p, np::bytes(rows, K));
+    const double gs = down(d_s, 1)[0], code[8] = {0, .5, 1, 1.5, 2, 3, 4, 6};
+    double worst = 0, top = 0;
+    for (int64_t r = 0; r < rows; ++r)
+        for (int64_t g = 0; g < K / 16; ++g) {
+            const int sb = p[np::scale_offset(rows, K) + np::scale_index(r, g, K)] & 127, e = sb >> 3, f = sb & 7;
+            const double s = gs * (e ? std::ldexp(1.0 + f / 8.0, e - 7) : std::ldexp(f / 8.0, -6));
+            double most = 0, got = 0;
+            for (int j = 0; j < 16; ++j) {
+                const size_t i = (size_t) (r * K + g * 16 + j);
+                const int c = p[i / 2] >> (i % 2 ? 4 : 0) & 15;
+                const double v = value(i), q = (c & 8 ? -1 : 1) * code[c & 7] * s;
+                worst = std::max(worst, std::fabs(q - v) / s);
+                if (std::fabs(v) > most) most = std::fabs(v), got = std::fabs(q);
+            }
+            if (most > 0) top = std::max(top, std::fabs(got - most) / most);
+        }
+    std::vector<float> x((size_t) R * K);
+    for (auto& v : x) v = nd(rng);
+    float *d_x = up(x), *d_y, *d_z;
+    void* act;
+    cudaMalloc(&act, wg::act_bytes(K));
+    cudaMalloc(&d_y, (size_t) R * rows * 4);
+    cudaMalloc(&d_z, (size_t) R * rows * 4);
+    wg::pack(d_x, K, K, R, act, nullptr);
+    wg::Call a, b;
+    a.fmt = wg::Format::Nvfp4, a.K = b.K = K, b.fmt = wg::Format::Bf16;
+    a.m[0] = {d_p, rows, d_s, d_y, rows}, b.m[0] = {(const uint8_t*) d_w, rows, nullptr, d_z, rows};
+    need(a, 1), need(b, 1);
+    wg::gemm(a, act, R, ws, nullptr);
+    wg::gemm(b, act, R, ws, nullptr);
+    const auto y = down(d_y, (size_t) R * rows), z = down(d_z, (size_t) R * rows);
+    double off = 0, all = 0;
+    for (size_t i = 0; i < y.size(); ++i) off += (y[i] - z[i]) * (double) (y[i] - z[i]), all += z[i] * (double) z[i];
+    const double rms = std::sqrt(off / all);
+    const bool ok = worst <= 1.0 + 1e-6 && top <= 0.07 && rms < 0.15;
+    std::printf("%s bf16 to nvfp4 planes %lldx%lld: a value off by at most %.3f of its group's step, a group's largest by %.1f%%, the product by %.1f%%\n",
+                ok ? "ok  " : "FAIL", (long long) rows, (long long) K, worst, 100 * top, 100 * rms);
+    fails += !ok;
+    for (void* q : {(void*) d_w, (void*) d_p, (void*) d_s, (void*) d_x, act, (void*) d_y, (void*) d_z}) cudaFree(q);
+}
+
 // The weights called ahead of a product (window_ahead.hpp): every line lies in its matrix, none comes twice, a first pick is one chunk
 // of every block, a walk cut in two calls the same lines, and all picks fit in the L2.
 void ahead_walk() {
@@ -952,6 +1007,7 @@ int main(int argc, char** argv) {
     parity_packs();
     parity_multi(wg::Format::Nvfp4);
     parity_swiglu(1024, 6656);   // a narrow gate and up projection to split K between blocks
+    parity_from_bf16(1664, 6656);   // Glimmer's drafter
     ahead_walk();
     std::printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;

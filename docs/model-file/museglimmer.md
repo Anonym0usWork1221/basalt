@@ -63,7 +63,7 @@ with or without it.
 | Part | Format |
 | --- | --- |
 | Feature projection (`dflash.fc.0` .. `dflash.fc.4`: the release's matrix over the five layers' outputs side by side, cut into its five column blocks, one per layer, codes and scales unchanged), attention (`attn_q`, `attn_k`, `attn_v`, `attn_output`) and MLP (`ffn_gate`, `ffn_up`, `ffn_down`) projections | NVFP4 (type 45, `NVFP4_PLANES`) as the model's, each with its FP32 `weight_scale_2` as `<name>.scale` |
-| Convolutions (`attn_conv` / `ffn_conv`: `.weight` the kernel projection, `.base` the base kernel), norms, selector (`selector.hidden.weight`, `selector.pred`, `selector.succ`) | BF16, as stored |
+| Convolutions (`attn_conv` / `ffn_conv`: `.weight` the kernel projection, `.base` the base kernel), norms, selector (`selector.hidden.weight`, `selector.pred`, `selector.succ`) | BF16, as stored; the engine rounds the kernel projections to NVFP4 as it loads them |
 
 ## Sections
 

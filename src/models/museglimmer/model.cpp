@@ -161,7 +161,7 @@ void window_workspace(const Geometry& g, size_t& partial, size_t& tickets, bool 
     dc[2].K = dq, dc[2].m[0].rows = E;
     dc[3].K = E, dc[3].m[0].rows = dc[3].m[1].rows = d.n_ff, dc[3].n = 2, dc[3].epi = wg::Epilogue::SwiGLU;
     dc[4].K = d.n_ff, dc[4].m[0].rows = E;
-    dc[5].fmt = wg::Format::Bf16, dc[5].K = E, dc[5].m[0].rows = 4 * E / d.conv_group;
+    dc[5].K = E, dc[5].m[0].rows = 4 * E / d.conv_group;
     dc[6].fmt = wg::Format::Bf16, dc[6].K = E, dc[6].m[0].rows = d.rank;
     dc[7] = dc[3], dc[8] = dc[4];
     if (draft_mlp_shared(g)) dc[7].m[0].rows = dc[7].m[1].rows = d.n_ff / 2, dc[8].K = d.n_ff / 2;   // [tensor] a card's half
@@ -780,7 +780,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
 uint64_t drafter_card_bytes(const Pack& pack) {
     uint64_t n = 0;
     for (const auto& [name, t] : pack.tensors)
-        if (name.starts_with("dflash.")) n += core::cuda_malloc_bytes(t.type == kTypeBF16 && t.shape.size() != 2 ? t.bytes * 2 : t.bytes);
+        if (name.starts_with("dflash.blk.") && name.ends_with("_conv.weight"))   // rounded to NVFP4 at load
+            n += core::cuda_malloc_bytes(basalt::kernels::nvfp4p::bytes(t.shape[1], t.shape[0])) + core::cuda_malloc_bytes(4);
+        else if (name.starts_with("dflash."))
+            n += core::cuda_malloc_bytes(t.type == kTypeBF16 && t.shape.size() != 2 ? t.bytes * 2 : t.bytes);
     return n;
 }
 

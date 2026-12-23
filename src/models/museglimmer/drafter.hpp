@@ -36,7 +36,7 @@ namespace basalt::models::museglimmer {
 struct DraftLayer {
     Mat q, k, v, o, gate, up, down;                      ///< NVFP4 planes as released
     Mat gate1, up1, down1;                               ///< [tensor] card 1's halves of the MLP (gate, up and down are card 0's), else empty
-    const uint16_t *conv_a = nullptr, *conv_f = nullptr;  ///< BF16 [4 E / group][E]: the convolutions' kernel projections
+    Mat conv_a, conv_f;                                  ///< the convolutions' kernel projections [4 E / group][E], BF16 in the pack, rounded at load
     const float *attn_norm = nullptr, *ffn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
     const float *base_a = nullptr, *base_f = nullptr;     ///< the convolutions' base kernels [2][2][E]
 };
@@ -131,8 +131,7 @@ struct DraftPeer {
     const kernels::wgemm::Workspace* ws = nullptr;
 };
 
-// The drafter's products on the window gemm (spec/dflash2_block.hpp's Ops): the NVFP4 projections as released against
-// bf16 rows, the convolutions' BF16 kernel projections likewise.
+// The drafter's products on the window gemm (spec/dflash2_block.hpp's Ops): the NVFP4 projections against bf16 rows.
 struct DraftOps {
     const DraftWeights& w;
     const Geometry& g;
@@ -164,21 +163,15 @@ struct DraftOps {
     static kernels::wgemm::Matrix mat(const Mat& m, float* y, int64_t ld) { return {m.w, m.rows, m.scale, y, ld}; }
     void run(kernels::wgemm::Call& c, const void* a, int R) { kernels::wgemm::gemm(c, a, R, ws, s); }
     void prod(spec::dflash2::Kind k, int l, const void* a, float* y, int R) {
+        using spec::dflash2::Kind;
         const DraftLayer& L = w.layers[(size_t) l];
+        const Mat& m = k == Kind::ConvA ? L.conv_a : k == Kind::ConvF ? L.conv_f : k == Kind::O ? L.o : L.down;
         kernels::wgemm::Call c;
-        if (k == spec::dflash2::Kind::ConvA || k == spec::dflash2::Kind::ConvF) {
-            const int64_t dyn = ld_dyn();
-            c.fmt = kernels::wgemm::Format::Bf16;
-            c.K = g.n_embd;
-            c.m[0] = {(const uint8_t*) (k == spec::dflash2::Kind::ConvA ? L.conv_a : L.conv_f), dyn, nullptr, y, dyn};
-        } else {
-            const Mat& m = k == spec::dflash2::Kind::O ? L.o : L.down;
-            c.fmt = kernels::wgemm::Format::Nvfp4;
-            c.K = m.K;
-            c.m[0] = mat(m, y, m.rows);
-        }
+        c.fmt = kernels::wgemm::Format::Nvfp4;
+        c.K = m.K;
+        c.m[0] = mat(m, y, m.rows);
         run(c, a, R);
-        if (k == spec::dflash2::Kind::Down && L.down1.w) tp_partial_add(y, R, g.n_embd, peer->link[0], s);
+        if (k == Kind::Down && L.down1.w) tp_partial_add(y, R, g.n_embd, peer->link[0], s);
     }
     // Card 1's half of layer l's MLP over the rows in `a`, its partial sum on the way back. Launched before card 0's half: a kernel
     // that waits for the other card then waits only for one already launched there.

@@ -1,10 +1,11 @@
 // src/models/museglimmer/drafter_load.cpp - the drafter's weights to the main card (drafter.hpp): its NVFP4 projections as
-// the release stores them, the convolutions' kernel projections and the selector BF16 as stored, the norms' and base
+// the release stores them, the convolutions' BF16 kernel projections rounded to NVFP4, the selector BF16 as stored, the norms' and base
 // kernels' BF16 values as fp32 (exact).
 #include "models/museglimmer/drafter.hpp"
 
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 
@@ -63,6 +64,37 @@ const uint16_t* MuseGlimmerModel::bf16_as_stored(const std::string& name, int64_
     return static_cast<const uint16_t*>(p);
 }
 
+// A BF16 matrix rounded to NVFP4 planes, for a product that only shapes drafts: under a third of the bytes to read a pass.
+bool MuseGlimmerModel::rounded_mat(const std::string& name, int64_t rows, int64_t K, Mat& m, std::string& err) {
+    namespace nvfp4p = basalt::kernels::nvfp4p;
+    const TensorRef* t = pack_.find(name);
+    if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) rows * K * 2 || !nvfp4p::fits(rows, K)) {
+        err = name + (t ? " is not BF16 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
+        return false;
+    }
+    std::vector<uint8_t> raw(t->bytes);
+    if (!platform::pread_all(fd_, raw.data(), t->bytes, t->offset)) {
+        err = "cannot read " + name;
+        return false;
+    }
+    void* w = device_buf(nvfp4p::bytes(rows, K));
+    float* scale = static_cast<float*>(device_buf(4));
+    void* values = nullptr;
+    const bool ok = w && scale && cudaMalloc(&values, t->bytes) == cudaSuccess &&
+                    core::device_copy(values, raw.data(), t->bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+    if (ok) nvfp4p::from_bf16(static_cast<const uint16_t*>(values), rows, K, w, scale, nullptr);
+    const bool done = ok && cudaStreamSynchronize(nullptr) == cudaSuccess;
+    if (values) cudaFree(values);
+    if (!done) {
+        (void) cudaGetLastError();
+        err = "out of device memory loading " + name;
+        return false;
+    }
+    m = {static_cast<const uint8_t*>(w), scale, rows, K};
+    weight_bytes_ += nvfp4p::bytes(rows, K);
+    return true;
+}
+
 bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string& err) {
     const Geometry& g = pack_.geo;
     const DraftGeometry& d = g.draft;
@@ -99,15 +131,14 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
                    !mat(b + "ffn_down", E, d.n_ff, reads, file, L.down, err)) {
             return false;
         }
-        if (!(L.conv_a = bf16_as_stored(b + "attn_conv.weight", dyn, E, reads, file, err)) ||
-            !(L.conv_f = bf16_as_stored(b + "ffn_conv.weight", dyn, E, reads, file, err)) ||
+        if (!rounded_mat(b + "attn_conv.weight", dyn, E, L.conv_a, err) || !rounded_mat(b + "ffn_conv.weight", dyn, E, L.conv_f, err) ||
             !(L.attn_norm = f32_of_bf16(b + "attn_norm.weight", E, err)) || !(L.ffn_norm = f32_of_bf16(b + "post_attention_norm.weight", E, err)) ||
             !(L.q_norm = f32_of_bf16(b + "attn_q_norm.weight", d.hd, err)) || !(L.k_norm = f32_of_bf16(b + "attn_k_norm.weight", d.hd, err)) ||
             !(L.base_a = f32_of_bf16(b + "attn_conv.base", 4 * E, err)) || !(L.base_f = f32_of_bf16(b + "ffn_conv.base", 4 * E, err)))
             return false;
     }
     w->bytes = weight_bytes_ - before;
-    basalt::log::info("basalt museglimmer", "drafter: DFlash 2, %d layers, blocks of %d, %.2f GiB as the release stores it",
+    basalt::log::info("basalt museglimmer", "drafter: DFlash 2, %d layers, blocks of %d, %.2f GiB",
                       d.layers, d.block, (double) w->bytes / (double) (1ull << 30));
     draft_ = std::move(w);
     return true;
