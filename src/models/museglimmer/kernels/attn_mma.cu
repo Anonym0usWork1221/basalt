@@ -16,10 +16,14 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <climits>
 #include <cmath>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -36,6 +40,7 @@ struct MmaArgs {
     KvType kv_type = KvType::F16;
     float* out = nullptr;
     const int32_t* tree = nullptr;   // decode: the rows' key tables (kernels.hpp kTreeSlots), or null
+    int run = 1;                     // chunks a block takes, one after the other (kRuns)
     uint8_t grp_r0[kBatchRows] = {};
     uint8_t grp_rn[kBatchRows] = {};
     uint8_t grp_seg[kBatchRows] = {};
@@ -134,7 +139,9 @@ __device__ __forceinline__ float quad_sum(float v) {
 // either way. A one-row block (RG 1) over an E4M3 or int8 cache stages its raw rows a tile ahead and converts
 // each key and value as its fragment reads it, the conversion of the tiles' (so the same fp16 values reach the tensor
 // cores): a third of the shared memory, so an SM holds a few times the blocks.
-template <int RG, int KF, int kKeys = kDecKeys>
+// kRuns: a block goes through a.run chunks of its rows in their order. The keys stream on over the chunks' ends, and a tile that two
+// chunks share is loaded and scored once. A chunk's sums are its own, whatever run it is in.
+template <int RG, int KF, bool kRuns, int kKeys = kDecKeys>
 __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(MmaArgs a, int rows) {
     using C = Cfg<RG, kKeys>;
     using R = RawLayout<RG, KF, kKeys>;
@@ -151,26 +158,27 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     // once, each warp computing its own row's tiles as a block of one row would. For a tree window, all prefix tiles
     // strictly before the window's first position share the exact same cells; only the <= 2 boundary/tree tiles at the
     // end of the last chunk read per-row tree cells in parallel across warps.
-    const int gi = (int) blockIdx.x, ch = (int) blockIdx.y, h = (int) blockIdx.z;
+    const int run = kRuns ? a.run : 1;
+    const int gi = (int) blockIdx.x, ch0 = (int) blockIdx.y * run, h = (int) blockIdx.z;
     const int r0 = a.grp_r0[gi], rn = a.grp_rn[gi];
     const SegKv cache = a.kv.c[a.grp_seg[gi]];
-    int kmin = INT_MAX, kmax = -1, wlo = 0, whi = -1, w0_min = INT_MAX;
+    int kmin = INT_MAX, kmax = -1, wlo = 0, whi = -1, wlen = 1, w0_min = INT_MAX;
     for (int j = 0; j < rn; ++j) {
         const Split sp = split_of(a.pos[r0 + j], W);
-        const int64_t start = ch * sp.len;
+        const int64_t start = ch0 * sp.len;
         if (start >= sp.n) continue;
-        const int lo = (int) (sp.lo + start), hi = (int) (sp.lo + min(start + sp.len, sp.n) - 1);
+        const int lo = (int) (sp.lo + start), hi = (int) (sp.lo + min(start + run * sp.len, sp.n) - 1);
         kmin = min(kmin, lo), kmax = max(kmax, hi);
         if (a.tree) w0_min = min(w0_min, a.tree[(size_t) (r0 + j) * kTreeSlots]);
-        if (j == rg) wlo = lo, whi = hi;
+        if (j == rg) wlo = lo, whi = hi, wlen = (int) sp.len;
     }
     if (kmax < 0) return;
     const int r = rg < rn ? r0 + rg : r0;
-    const bool wact = rg < rn && whi >= 0;            // this warp's row has this chunk
-    const int wt0 = wlo / kKeys, wt1 = whi / kKeys;   // and these tiles of it
-    // this thread's rows g and g + 8 of the group: (query head, row) and their keys [rlo, rhi]; a padding row reads a
-    // real one and is not stored
-    int rlo[2], rhi[2], rrow[2], rhead[2];
+    const bool wact = rg < rn && whi >= 0;            // this warp's row has these chunks
+    const int wt0 = wlo / kKeys, wt1 = whi / kKeys;   // and these tiles of them
+    int ch = ch0, klo = wlo, khi = kRuns ? min(wlo + wlen - 1, whi) : whi;   // the chunk in hand and its keys
+    // this thread's rows g and g + 8 of the group: (query head, row); a padding row reads a real one and is not stored
+    int rrow[2], rhead[2];
     bool rok[2];
 #pragma unroll
     for (int e = 0; e < 2; ++e) {
@@ -178,7 +186,6 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
         rok[e] = rr < G;
         rrow[e] = r;
         rhead[e] = h * G + (rok[e] ? rr : 0);
-        rlo[e] = wlo, rhi[e] = whi;
     }
     const int t0 = kmin / kKeys, t1 = kmax / kKeys;
     // the queries as A fragments: 8 steps of 16 dims, as two fp16 terms (the rounding and what it leaves), so the scores
@@ -357,7 +364,7 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
 #pragma unroll
                 for (int c = 0; c < 2; ++c) {
                     const int key = tile * kKeys + nt * 8 + 2 * t + c;
-                    const bool ok = key >= rlo[e] && key <= rhi[e];
+                    const bool ok = key >= klo && key <= khi;
                     v[nt][c] = ok ? s[nt][2 * e + c] * kLog2e : -INFINITY;
                     mx = fmaxf(mx, v[nt][c]);
                 }
@@ -397,6 +404,36 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
                 }
                 mma16816(o[dt], pa, b0, b1);
                 mma16816(o[dt + 1], pa, b2, b3);
+            }
+        }
+    };
+
+    // the chunk's unnormalized output, its max (natural log units) and sum (attn_split.cuh)
+    const auto emit = [&] {
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            const float L = quad_sum(l[e]);
+            if (!rok[e]) continue;
+            const size_t at = ((size_t) rrow[e] * sh.n_head + rhead[e]) * kMaxChunks + ch;
+            float* out = a.out + at * HD + 2 * t;
+            if (t == 0)
+                *reinterpret_cast<float2*>(a.out + part_ml(rows, sh.n_head) + 2 * at) = make_float2(m[e] * 0.6931471805599453f, L);
+#pragma unroll
+            for (int dt = 0; dt < NT; ++dt) *reinterpret_cast<float2*>(out + dt * 8) = make_float2(o[dt][2 * e], o[dt][2 * e + 1]);
+        }
+    };
+    // a scored tile into the chunk in hand and, where that one ends in it, into the run's next ones
+    const auto take = [&]<bool kRawFrag>(int tile, const float (&s)[kKeys / 8][4], const __half* Vt) {
+        soft_pv.template operator()<kRawFrag>(tile, s, Vt);
+        if constexpr (kRuns) {
+            while (khi / kKeys == tile) {
+                emit();
+                if (khi == whi) return;
+                ++ch, klo = khi + 1, khi = min(klo + wlen - 1, whi);
+                for (int i = 0; i < NT; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
+                m[0] = m[1] = -INFINITY, l[0] = l[1] = 0.f;
+                if (klo / kKeys != tile) return;
+                soft_pv.template operator()<kRawFrag>(tile, s, Vt);
             }
         }
     };
@@ -453,11 +490,11 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
             if constexpr (R::kFrag) {
                 const __half* Rt = reinterpret_cast<const __half*>(sm + buf * R::kStage);
                 qk.template operator()<true>(Rt, s);
-                soft_pv.template operator()<true>(tile, s, Rt);
+                take.template operator()<true>(tile, s, Rt);
             } else {
                 const __half* Kt = reinterpret_cast<const __half*>(sm + buf * C::kTile);
                 qk.template operator()<false>(Kt, s);
-                soft_pv.template operator()<false>(tile, s, Kt + kKeys * C::kLd);
+                take.template operator()<false>(tile, s, Kt + kKeys * C::kLd);
             }
         }
     }
@@ -488,7 +525,7 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
                         cp_wait<0>();
                         __syncwarp();
                         qk.template operator()<false>(kt, s);
-                        soft_pv.template operator()<false>(tile, s, kt + kKeys * C::kLd);
+                        take.template operator()<false>(tile, s, kt + kKeys * C::kLd);
                     } else {
                         uint8_t* raw = sm + (size_t) rg * C::kRawF;
                         if constexpr (KF == (int) KvType::N4) {
@@ -542,26 +579,34 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
                         __syncwarp();
                         const __half* Rt = reinterpret_cast<const __half*>(raw);
                         qk.template operator()<true>(Rt, s);
-                        soft_pv.template operator()<true>(tile, s, Rt);
+                        take.template operator()<true>(tile, s, Rt);
                     }
                     __syncwarp();
                 }
             }
         }
     }
-#pragma unroll
-    for (int e = 0; e < 2; ++e) {
-        const float L = quad_sum(l[e]);
-        if (!rok[e] || !wact) continue;
-        // the chunk's unnormalized output, its max (natural log units) and sum (attn_split.cuh)
-        const size_t at = ((size_t) rrow[e] * sh.n_head + rhead[e]) * kMaxChunks + ch;
-        float* out = a.out + at * HD + 2 * t;
-        if (t == 0)
-            *reinterpret_cast<float2*>(a.out + part_ml(rows, sh.n_head) + 2 * at) = make_float2(m[e] * 0.6931471805599453f, L);
-#pragma unroll
-        for (int dt = 0; dt < NT; ++dt) *reinterpret_cast<float2*>(out + dt * 8) = make_float2(o[dt][2 * e], o[dt][2 * e + 1]);
-    }
+    if constexpr (!kRuns)
+        if (wact) emit();
 }
+
+// The blocks of a kernel that the current card holds at once.
+int resident(const void* kernel, int threads, size_t smem) {
+    static std::mutex mu;
+    static std::map<std::tuple<int, const void*, size_t>, int> known;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    std::lock_guard<std::mutex> lock(mu);
+    const auto [it, fresh] = known.try_emplace({dev, kernel, smem}, 1);
+    int sms = 1, per = 1;
+    if (fresh && cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, kernel, threads, smem) == cudaSuccess)
+        it->second = std::max(1, sms * per);
+    check("attn_chunks: occupancy");
+    return it->second;
+}
+
+constexpr int kMostRun = 4;
 
 template <int RG, int KF>
 void launch_kf(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
@@ -570,8 +615,23 @@ void launch_kf(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
     constexpr bool kFrag = RawLayout<RG, KF, kDecKeys>::kFrag;
     constexpr size_t kMaxSmem = C::smem(kDirect, kFrag, true);
     static_assert(kMaxSmem <= 99 * 1024, "decode attention block fits within dynamic shared memory");
-    const auto kernel = attn_mma_kernel<RG, KF>;
+    const auto kernel = attn_mma_kernel<RG, KF, false>;
     const size_t smem = C::smem(kDirect, kFrag, a.tree != nullptr);
+    // A window layer's chunks are short: a block spends as long on its start as on its keys. More blocks than the card holds
+    // at once take a few chunks each instead, so all of them run together. (A longer chunk gains nothing from it.)
+    if constexpr (kDirect && RG > 1) {
+        const auto runs = attn_mma_kernel<RG, KF, true>;
+        cudaFuncSetAttribute(runs, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kMaxSmem);
+        const int room = a.sh.window > 0 ? resident((const void*) runs, C::kThreads, smem) : INT_MAX;
+        const int blocks = (int) (grid.x * grid.y * grid.z), run = std::min((blocks - 1) / room + 1, kMostRun);
+        if (run > 1) {
+            MmaArgs b = a;
+            b.run = run;
+            grid.y = (grid.y + run - 1) / run;
+            bk::launch_pdl(runs, grid, dim3(C::kThreads), smem, st, b, rows);
+            return;
+        }
+    }
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kMaxSmem);
     bk::launch_pdl(kernel, grid, dim3(C::kThreads), smem, st, a, rows);
 }
