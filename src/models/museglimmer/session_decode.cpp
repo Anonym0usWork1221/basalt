@@ -219,8 +219,9 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
         lay_tree(s.seg_nodes_ > 0 ? s.ds_->tree_h : nullptr, sg.rows, sg.pos0, sg.row0, at + sg.row0);
     }
-    stage(v.w.tokens.data(), v.w.rows, 0, trees_ ? at : v.w.positions.data());
+    stage(v.w.tokens.data(), v.w.rows, 0, trees_ ? at : v.w.positions.data(), &v);
     key.push_back((uint64_t) (trees_ != nullptr) << 62);
+    if (adapted_) key.push_back(1);
     if (m_.kv_host_vmm()) {
         for (int i = 0; i < v.n; ++i) {
             key.push_back((uint64_t) host_dma_prefix(v.reqs[i].pos));
