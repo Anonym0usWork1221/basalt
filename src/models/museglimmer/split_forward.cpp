@@ -140,7 +140,7 @@ void Session::split_head_body(int rows, int head, float* logits) {
     bk::PdlScope pdl(true, true);
     wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_, m_.fp16_rows());
     const Mat& hm = m_.head();
-    product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
+    product(x, hm, x.hraw, hm.rows, head, x.act, m_.fp16_rows(), stream_);
     softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
 }
 

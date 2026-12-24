@@ -105,9 +105,9 @@ void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
     }
 }
 
-// y [rows][m.rows], its rows `ld_y` apart, = m times the rows of `act` (window_gemm.hpp's: fp16 ones, bf16 with fp16_rows() off). An 8-bit pack's matrix
-// (`ld_y` is m.rows): the rows widened to fp32 (exact), rounded to Q8_1 and multiplied on the MXFP8 decode kernel, W8A8.
-void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st) {
+// y [rows][m.rows], its rows `ld_y` apart, = m times the rows of `act` (window_gemm.hpp's, `fp16` or bf16 ones). An 8-bit pack's
+// matrix (`ld_y` is m.rows): the bf16 rows widened to fp32 (exact), rounded to Q8_1 and multiplied on the MXFP8 decode kernel, W8A8.
+void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, bool fp16, cudaStream_t st) {
     if (m_.pack().mx8) {
         bk::to_f32(static_cast<const uint16_t*>(act), x.mx_in, (int64_t) rows * m.K, st);
         bk::native_quantize_q8_1(x.mx_in, x.mx_q, (int) m.K, rows, st);
@@ -119,7 +119,7 @@ void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int
     c.K = m.K;
     c.m[0] = {m.w, m.rows, m.scale, y, ld_y};
     c.n = 1;
-    c.fp16 = m_.fp16_rows();
+    c.fp16 = fp16;
     wg::gemm(c, act, rows, x.ws, st);
 }
 
@@ -166,7 +166,7 @@ void Session::body(int rows, int head, float* logits, bool tree, int64_t dma_pre
     if (head <= 0) return;
     wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_, m_.fp16_rows());
     const Mat& hm = m_.head();
-    product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
+    product(x, hm, x.hraw, hm.rows, head, x.act, m_.fp16_rows(), stream_);
     softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
 }
 
@@ -268,7 +268,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
         if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
-        else product(x, w.qgkv, x.qg, QG, rows, x.act, st);
+        else product(x, w.qgkv, x.qg, QG, rows, x.act, m_.fp16_rows(), st);
         adapt(x, l, {{At::Q, x.qg}, {At::Gate, x.qg + qd}, {At::K, x.qg + 2 * qd}, {At::V, x.qg + 2 * qd + kd}}, QG, x.act, rows, st);
         Prep p;
         p.q = x.qg, p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
@@ -322,7 +322,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         attn_rows(a, qd, rows, st);
         if (used_buf >= 0) cudaEventRecord(x.kv_copy_ready[used_buf], st);
         if (w.stq_o.blob) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
-        else product(x, w.o, x.tmp, E, rows, x.act, st);
+        else product(x, w.o, x.tmp, E, rows, x.act, m_.fp16_rows(), st);
         adapt(x, l, {{At::O, x.tmp}}, E, x.act, rows, st);
         // the post-attention norm and residual, then the MLP's input
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st,
@@ -336,15 +336,15 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         } else if (w.stq_gate.blob && w.stq_up.blob) {
             stq_dense_swiglu(dense_of(w.stq_gate), dense_of(w.stq_up), x.act, true, static_cast<uint16_t*>(x.act_h),
                              nullptr, rows, x.stq, st);
-            product(x, w.down, x.mlp, E, rows, x.act_h, st);
+            product(x, w.down, x.mlp, E, rows, x.act_h, m_.fp16_rows(), st);
         } else if (touched(l, At::MlpGate) || touched(l, At::MlpUp)) {   // the fused call shows neither product
             float* up = x.gu + (size_t) x.R * g_.n_ff;
-            product(x, w.gate, x.gu, g_.n_ff, rows, x.act, st);
-            product(x, w.up, up, g_.n_ff, rows, x.act, st);
+            product(x, w.gate, x.gu, g_.n_ff, rows, x.act, m_.fp16_rows(), st);
+            product(x, w.up, up, g_.n_ff, rows, x.act, m_.fp16_rows(), st);
             adapt(x, l, {{At::MlpGate, x.gu}, {At::MlpUp, up}}, g_.n_ff, x.act, rows, st);
             if (m_.fp16_rows()) bk::swiglu_fp16(x.gu, up, wg::kFp16Most, x.act_h, rows, g_.n_ff, g_.n_ff, st);
             else bk::swiglu_bf16(x.gu, up, x.act_h, rows, g_.n_ff, g_.n_ff, st);
-            product(x, w.down, x.mlp, E, rows, x.act_h, st);
+            product(x, w.down, x.mlp, E, rows, x.act_h, m_.fp16_rows(), st);
         } else {
             wg::Call c;
             c.fmt = wg::Format::Nvfp4;
@@ -357,7 +357,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             c.fp16 = m_.fp16_rows();
             wg::gemm(c, x.act, rows, x.ws, st);
             if (w.stq_down.blob) stq_dense_gemm(dense_of(w.stq_down), x.act_h, true, x.mlp, E, rows, x.stq, st);
-            else product(x, w.down, x.mlp, E, rows, x.act_h, st);
+            else product(x, w.down, x.mlp, E, rows, x.act_h, m_.fp16_rows(), st);
         }
         adapt(x, l, {{At::Down, x.mlp}}, E, x.act_h, rows, st);
         FfnEnd fe;
