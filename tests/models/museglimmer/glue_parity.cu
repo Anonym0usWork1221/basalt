@@ -75,8 +75,8 @@ __global__ void ref_ffn_end(mg::FfnEnd f, int width) {
         if (f.xn) f.xn[(size_t) r * width + i] = v;
     }
 }
-// the merge as thread 0 walking the chunks (kMaxChunks 64, chunk_len as attn_split.cuh)
-constexpr int kChunks = 64;
+// the merge as thread 0 walking the chunks (kMaxChunks 36, chunk_len as attn_split.cuh)
+constexpr int kChunks = 36;
 __global__ void ref_merge(const float* scratch, const int32_t* pos, const float* gate, int64_t ld_gate, int n_head, int window,
                           uint16_t* act, bool fp16) {
     __shared__ float wt[kChunks];
@@ -87,6 +87,7 @@ __global__ void ref_merge(const float* scratch, const int32_t* pos, const float*
     const int64_t lo = window > 0 && p - window + 1 > 0 ? p - window + 1 : 0, n = p - lo + 1;
     int64_t len = (n + kChunks - 1) / kChunks;
     len = len < 16 ? 16 : (len + 31) / 32 * 32;
+    if (window > 0 && len < 128) len = 128;
     const int chunks = (int) ((n + len - 1) / len);
     // a chunk's output at [row][head][chunk][hd], its (max, sum) after every row's ([row][head][chunk][2])
     const int rows = (int) gridDim.x / n_head;

@@ -12,8 +12,11 @@
 
 namespace basalt::models::museglimmer {
 
-constexpr int kMaxChunks = 64;     // chunks a row's keys split into at most
-constexpr int kMinChunk = 16;      // keys a chunk holds at least
+// chunks a row's keys split into at most: a block each on a card of 36 SMs, whose registers one block of eight rows fills, and few
+// enough that the chunks' outputs of 64 rows stay in the L2 (19 MB, 64 chunks took 33)
+constexpr int kMaxChunks = 36;
+constexpr int kMinChunk = 16;         // keys a chunk holds at least,
+constexpr int kMinWindowChunk = 128;  // and in a window layer, whose rows have few keys: a chunk costs its start and its output, not its keys
 
 // Where a call of `rows` rows keeps its chunks' (max, sum) pairs in the scratch, in floats.
 __host__ __device__ __forceinline__ size_t part_ml(int rows, int n_head) { return (size_t) rows * n_head * kMaxChunks * kHeadDim; }
@@ -24,20 +27,20 @@ struct Split {
     int64_t len;
     int chunks;
 };
-__host__ __device__ __forceinline__ int64_t chunk_len(int64_t n) {
-    const int64_t len = (n + kMaxChunks - 1) / kMaxChunks;
-    return len < kMinChunk ? kMinChunk : (len + 31) / 32 * 32;
+__host__ __device__ __forceinline__ int64_t chunk_len(int64_t n, int window) {
+    const int64_t len = (n + kMaxChunks - 1) / kMaxChunks, whole = len < kMinChunk ? kMinChunk : (len + 31) / 32 * 32;
+    return window > 0 && whole < kMinWindowChunk ? kMinWindowChunk : whole;
 }
 // The most chunks any row of at most n keys splits into (a launch's grid; chunk_len is not monotonic in n).
-inline int64_t chunk_bound(int64_t n) {
-    const int64_t b = (n + kMinChunk - 1) / kMinChunk;
+inline int64_t chunk_bound(int64_t n, int window) {
+    const int64_t least = window > 0 ? kMinWindowChunk : kMinChunk, b = (n + least - 1) / least;
     return b < kMaxChunks ? b : kMaxChunks;
 }
 __device__ __forceinline__ Split split_of(int pos, int window) {
     Split s;
     s.lo = window > 0 && pos - window + 1 > 0 ? pos - window + 1 : 0;
     s.n = pos - s.lo + 1;
-    s.len = chunk_len(s.n);
+    s.len = chunk_len(s.n, window);
     s.chunks = (int) ((s.n + s.len - 1) / s.len);
     return s;
 }
