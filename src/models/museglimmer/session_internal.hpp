@@ -242,9 +242,13 @@ public:
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
-    // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
-    int prefill_window_rows() const override { return m_.multi_card() ? 0 : kChunk; }
-    int prefill_beside_rows() const override { return 1; }
+    // beside running slots a prompt goes in parts of this many rows. On one card a part runs beside the slots' windows; on
+    // several it uses the windows' own streams, so the windows run between two parts (a split's part is two chunks, which
+    // overlap on its cards)
+    int prefill_window_rows() const override { return m_.cut().split() ? 2 * kChunk : kChunk; }
+    int prefill_beside_rows() const override { return m_.multi_card() ? std::numeric_limits<int>::max() : 1; }
+    // alone, chunks overlap across the cards: longer parts before the read looks whether a shorter request waits
+    int prefill_alone_rows() const override { return m_.multi_card() ? 4 * kChunk : kChunk; }
     // the rings hold a checkpoint's cells while the session runs no more than kChunk rows past it (running_state)
     int64_t checkpoint_lag_rows() const override { return kChunk; }
     std::vector<CardKv> kv_by_card() const override;

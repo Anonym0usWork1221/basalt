@@ -28,7 +28,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     const cudaStream_t ps = r.beside ? sh_->prompt.beside_stream() : stream_;
     if (r.beside) cudaStreamSynchronize(stream_);   // after the session's own work
     const int64_t end = r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0);
-    const bool pipeline = !r.beside && !r.between && split_ahead(m_.pack(), m_.cut(), m_.has_drafter());
+    const bool pipeline = !r.beside && split_ahead(m_.pack(), m_.cut(), m_.has_drafter());
     bool staged = false;
     int windows = 0;
     for (int t0 = 0; t0 < r.n_tokens;) {
