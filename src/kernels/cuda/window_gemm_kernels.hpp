@@ -15,13 +15,14 @@ const Kernel& q8(int nt);
 const Kernel& nvfp4();
 const Kernel& nvfp4_swiglu();
 /// NVFP4 windows at every width: more rows a warp, the slices planned with nvfp4 / nvfp4_swiglu.
-const Kernel& nvfp4_wide(int nt);
-const Kernel& nvfp4_swiglu_wide(int nt, int64_t rows, int64_t K);
+/// `fp16`: Call::fp16's.
+const Kernel& nvfp4_wide(int nt, bool fp16);
+const Kernel& nvfp4_swiglu_wide(int nt, int64_t rows, int64_t K, bool fp16);
 
-template <int F, int RS, int NM, int CH, int ST, int NT, int MW, int CS = 1, bool TM = false> Kernel make_kernel() {
+template <int F, int RS, int NM, int CH, int ST, int NT, int MW, int CS = 1, bool TM = false, bool H16 = false> Kernel make_kernel() {
     using C = Cfg<F, RS, NM, CH, ST>;
     Kernel k;
-    if constexpr (TM) k.fn_tm = wgemm_kernel<F, RS, NM, CH, ST, NT, MW, CS, true>;
+    if constexpr (TM) k.fn_tm = wgemm_kernel<F, RS, NM, CH, ST, NT, MW, CS, true, H16>;
     else k.fn = wgemm_kernel<F, RS, NM, CH, ST, NT, MW, CS>;
     k.threads = C::kThreads * CS / MW;
     k.smem = TM ? ST * NM * (RS * C::CB + (CH / 64) * 512) + 1024 : C::kSmem;

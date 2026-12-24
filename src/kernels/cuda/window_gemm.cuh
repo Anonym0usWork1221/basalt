@@ -17,6 +17,7 @@
 // see THIRD_PARTY_LICENSES): weights staged before the PDL wait, dependents started once the weights are read.
 #pragma once
 
+#include "basalt/kernels/fp16_within.cuh"
 #include "basalt/kernels/narrow_bf16.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_gemm.hpp"
@@ -124,6 +125,57 @@ __device__ __forceinline__ void mma(float (&d)[4], unsigned a0, unsigned a1, uns
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
+// ---- fp16 sums (Call::fp16)
+__device__ __forceinline__ void mma_fp16(unsigned (&d)[2], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%0, %1};"
+                 : "+r"(d[0]), "+r"(d[1])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void add_fp16(float (&acc)[4], const unsigned (&d)[2]) {
+    const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&d[0])), hi = __half22float2(*reinterpret_cast<const __half2*>(&d[1]));
+    acc[0] += lo.x, acc[1] += lo.y, acc[2] += hi.x, acc[3] += hi.y;
+}
+// The weights in fp16 are times 2^-13: at most 6 * 448 / 8192 = 0.33, and still exact, as the smallest scale (E4M3's subnormal
+// 2^-9) times the smallest code (0.5) is then 2^-23, a multiple of fp16's 2^-24. Every output is times kFp16Back.
+constexpr float kFp16Back = 8192.0f;
+__device__ __forceinline__ unsigned scale_fp16x2(unsigned s) {   // a group's scale, twice
+    unsigned f;
+    const unsigned short v = (unsigned short) (s | (s << 8));
+    asm("{\n.reg .b32 t;\ncvt.rn.f16x2.e4m3x2 t, %1;\nmul.rn.f16x2 %0, t, %2;\n}" : "=r"(f) : "h"(v), "r"(0x08000800u));
+    return f;
+}
+// the four bytes of w, each two E2M1 codes (the low nibble the lower half), times their group's scale_fp16x2
+__device__ __forceinline__ void codes_fp16x2(unsigned w, unsigned sc, unsigned (&h)[4]) {
+    asm("{\n.reg .b8 b0, b1, b2, b3;\n.reg .b32 t0, t1, t2, t3;\nmov.b32 {b0, b1, b2, b3}, %4;\n"
+        "cvt.rn.f16x2.e2m1x2 t0, b0;\ncvt.rn.f16x2.e2m1x2 t1, b1;\ncvt.rn.f16x2.e2m1x2 t2, b2;\ncvt.rn.f16x2.e2m1x2 t3, b3;\n"
+        "mul.rn.f16x2 %0, t0, %5;\nmul.rn.f16x2 %1, t1, %5;\nmul.rn.f16x2 %2, t2, %5;\nmul.rn.f16x2 %3, t3, %5;\n}\n"
+        : "=r"(h[0]), "=r"(h[1]), "=r"(h[2]), "=r"(h[3])
+        : "r"(w), "r"(sc));
+}
+// A thread's fp16 weights of a row tile in one slice of 64 values: rows r and r + 8 of a tensor-copied matrix stage `sm` of RS rows
+// (r the row in the stage, `line` its place in its 128-row scale line), values 16c .. 16c + 15
+template <int RS, int CB> __device__ __forceinline__ void tile_fp16(const uint8_t* sm, int r, int line, int b, int c, unsigned (&h0)[8],
+                                                                    unsigned (&h1)[8]) {
+    const int pc = 2 * b + (c >> 1), half = (c & 1) * 8;
+    const uint8_t* ss = sm + RS * CB + b * 512;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int rj = r + 8 * j, lj = line + 8 * j;
+        const uint2 w = *(const uint2*) (sm + rj * CB + ((pc ^ (rj & 7)) << 4) + half);
+        const unsigned sc = scale_fp16x2(ss[(lj & 31) * 16 + (lj >> 5) * 4 + c]);
+        unsigned* h = j ? h1 : h0;
+        codes_fp16x2(w.x, sc, *reinterpret_cast<unsigned(*)[4]>(h));
+        codes_fp16x2(w.y, sc, *reinterpret_cast<unsigned(*)[4]>(h + 4));
+    }
+}
+// 64 products of a row tile and 8 columns, summed in fp16, into acc
+__device__ __forceinline__ void slice_fp16(float (&acc)[4], const unsigned (&h0)[8], const unsigned (&h1)[8], const uint4& lo, const uint4& hi) {
+    const unsigned x[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+    unsigned d[2] = {0u, 0u};
+#pragma unroll
+    for (int s = 0; s < 4; ++s) mma_fp16(d, h0[2 * s], h1[2 * s], h0[2 * s + 1], h1[2 * s + 1], x[2 * s], x[2 * s + 1]);
+    add_fp16(acc, d);
+}
 // two int8 (the low 16 bits of x, the low byte the lower half) as bf16x2, exact
 __device__ __forceinline__ unsigned s8x2_bf16(unsigned x) {
     const float f0 = __int_as_float(0x4B000000 | ((x ^ 0x80u) & 0xffu)) - 8388736.0f;
@@ -161,7 +213,9 @@ __device__ __forceinline__ void ld_nc32(const void* p, uint4& lo, uint4& hi) {
 // with one bulk copy, completing on the stage's mbarrier: at these widths the card's power sets the speed, and a few
 // large copies cost far less of it than every thread's 16-byte copies (each its own L2 access)
 // (TM: the maps must stay in the parameter space, as the tensor copies read them: a grid constant)
-template <int F, int RS, int NM, int CH, int ST, int NT, int MW, int CS = 1, bool TM = false>
+// H16 (TM): Call::fp16. A warp whose columns fill its registers (NT == 4 over two warps) then goes through its chunk by slices of 64
+// values, all its row tiles a slice, and holds two slices of activations instead of the chunk's four: a sum's order is the same.
+template <int F, int RS, int NM, int CH, int ST, int NT, int MW, int CS = 1, bool TM = false, bool H16 = false>
 __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
     wgemm_kernel(const __grid_constant__ std::conditional_t<TM, TmArgs, Args> p) {
     const Args& a = arg_of(p);
@@ -170,6 +224,8 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
     constexpr bool kBf16 = F == (int) Format::Bf16, kQ8 = F == (int) Format::Q8;
     constexpr int KB = CH / 64;                       // 64-value blocks per chunk
     static_assert(!TM || (F == (int) Format::Nvfp4 && RS % 32 == 0 && RS <= 128), "window gemm: tensor-copied stages");
+    static_assert(!H16 || TM, "window gemm: fp16 sums are the tensor-copied kernels'");
+    constexpr float kBack = H16 ? kFp16Back : 1.0f;
     constexpr int MBP = RS * C::CB + (TM ? KB * 512 : C::SB);   // a matrix's bytes in a stage (TM: whole 128-row scale lines)
     // One warp owns matching gate and up rows in a 128-row SwiGLU tile. Each activation load
     // feeds both products, and their results meet in registers.
@@ -342,8 +398,42 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                     if (live[t]) ld_nc32(xcol[t] + k0 + i * CH + b * 64, na[b][t], nb[b][t]);
                 }
         };
-        if constexpr (kAhead || kSlide) load_x(0);
-        for (int i = 0; i < n; ++i, ++q) {
+        constexpr bool kBySlice = H16 && NT == 4 && CS == 2;
+        if constexpr (!kBySlice && (kAhead || kSlide)) load_x(0);
+        if constexpr (kBySlice) {
+            uint4 lo[NT], hi[NT], next_lo[NT], next_hi[NT];   // the warp's columns of this slice, and of the next one, which load meanwhile
+            const auto fetch = [&](int64_t k) {
+#pragma unroll
+                for (int t = 0; t < NT; ++t) {
+                    next_lo[t] = next_hi[t] = make_uint4(0, 0, 0, 0);
+                    if (live[t]) ld_nc32(xcol[t] + k, next_lo[t], next_hi[t]);
+                }
+            };
+            fetch(k0);
+            for (int i = 0; i < n; ++i, ++q) {
+                issue_next();
+                const int first = (q % ST) * (kPair ? 2 : 1);
+                mbar_wait(&full[first], (unsigned) (q / ST) & 1u);
+                if constexpr (kPair) mbar_wait(&full[first + 1], (unsigned) (q / ST) & 1u);
+                const uint8_t* stage = smem + first * kStage;
+#pragma unroll
+                for (int b = 0; b < KB; ++b) {
+#pragma unroll
+                    for (int t = 0; t < NT; ++t) lo[t] = next_lo[t], hi[t] = next_hi[t];
+                    if (b + 1 < KB || i + 1 < n) fetch(k0 + (int64_t) i * CH + (b + 1) * 64);
+#pragma unroll
+                    for (int mt = 0; mt < MW; ++mt) {
+                        unsigned h0[8], h1[8];
+                        tile_fp16<RS, C::CB>(stage + (kPair ? mt / kTiles : wm) * MBP, tile_row(mt), (int) (row0 & 127) + tile_row(mt), b, c, h0, h1);
+#pragma unroll
+                        for (int t = 0; t < NT; ++t) slice_fp16(acc[mt][t], h0, h1, lo[t], hi[t]);
+                    }
+                }
+                __syncthreads();
+                if constexpr (kPair) issue_next();   // both of the chunk's stages are free
+            }
+        }
+        for (int i = kBySlice ? n : 0; i < n; ++i, ++q) {
             issue_next();
             if constexpr (!kAhead && !kSlide && NT <= 4) load_x(i);
             uint4 xa[kHoldB][NT], xb[kHoldB][NT];
@@ -381,7 +471,10 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
 #pragma unroll
                 for (int b = 0; b < KB; ++b) {
                     unsigned a0[4], a1[4], a2[4], a3[4];   // step s: rows g, g + 8 at k-slots 2c.., then 2c + 8..
-                    if constexpr (kBf16) {   // values 16c .. 16c + 15 as eight bf16 pairs, two 16-byte pieces
+                    unsigned f0[8], f1[8];                 // the same with fp16 sums
+                    if constexpr (H16) {
+                        tile_fp16<RS, C::CB>(sm, r0l, (int) (row0 & 127) + r0l, b, c, f0, f1);
+                    } else if constexpr (kBf16) {   // values 16c .. 16c + 15 as eight bf16 pairs, two 16-byte pieces
                         const int pc = 8 * b + 2 * c;
                         const uint4 p0 = *(const uint4*) (q0 + ((pc ^ swz<F, C::P>(r0l)) << 4));
                         const uint4 p1 = *(const uint4*) (q0 + (((pc + 1) ^ swz<F, C::P>(r0l)) << 4));
@@ -453,6 +546,10 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                     const int bi = NT <= 4 ? b : 0;
 #pragma unroll
                     for (int t = 0; t < NT; ++t) {
+                        if constexpr (H16) {
+                            slice_fp16(acc[mt][t], f0, f1, xa[bi][t], xb[bi][t]);
+                            continue;
+                        }
                         const unsigned xw[8] = {xa[bi][t].x, xa[bi][t].y, xa[bi][t].z, xa[bi][t].w,
                                                 xb[bi][t].x, xb[bi][t].y, xb[bi][t].z, xb[bi][t].w};
 #pragma unroll
@@ -542,7 +639,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
         if (!final_block) continue;
         if constexpr (NM == 2) {
             // Separate up warps hand off through xchg. Paired warps already have both accumulators.
-            const float su = a.scale[1] ? *a.scale[1] : 1.0f, sg = a.scale[0] ? *a.scale[0] : 1.0f;
+            const float su = (a.scale[1] ? *a.scale[1] : 1.0f) * kBack, sg = (a.scale[0] ? *a.scale[0] : 1.0f) * kBack;
             if (!kPair && wm == 1)
 #pragma unroll
                 for (int mt = 0; mt < MW; ++mt)
@@ -570,11 +667,12 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                             const float hv = gv / (1.0f + expf(-gv)) * uv;
                             const int64_t cg = c0 + col;
                             if (a.y[0]) a.y[0][cg * a.ld_y[0] + row0 + rl] = hv;
-                            if (a.act_out) a.act_out[cg * rows + row0 + rl] = __bfloat16_as_ushort(__float2bfloat16_rn(hv));
+                            if (a.act_out)
+                                a.act_out[cg * rows + row0 + rl] = H16 ? fp16_within(hv, kFp16Most) : __bfloat16_as_ushort(__float2bfloat16_rn(hv));
                         }
             if constexpr (!kPair) __syncthreads();   // xchg is free for the next item
         } else {
-            const float sc = a.scale[mat] ? *a.scale[mat] : 1.0f;
+            const float sc = (a.scale[mat] ? *a.scale[mat] : 1.0f) * kBack;
             float* y = a.y[mat];
             const int64_t ld = a.ld_y[mat];
             // Choose the output operation once for a tensor-copy tile. The cooperative kernels use fewer
@@ -600,9 +698,9 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                             }
                             float* dst = y + cg * ld + r;
                             // Add, pinned as the compiler contracted it: one tile of columns rounds the product, then
-                            // adds; wider tiles fuse the two (a row's bits differ between the widths)
+                            // adds; wider tiles fuse the two (a row's bits differ between the widths; not with fp16 sums)
                             if (epi == (int) Epilogue::Add)
-                                *dst = NT == 1 ? __fadd_rn(*dst, __fmul_rn(acc[mt][t][j], sc)) : __fmaf_rn(acc[mt][t][j], sc, *dst);
+                                *dst = H16 || NT == 1 ? __fadd_rn(*dst, __fmul_rn(acc[mt][t][j], sc)) : __fmaf_rn(acc[mt][t][j], sc, *dst);
                             else *dst = v;
                         }
             };

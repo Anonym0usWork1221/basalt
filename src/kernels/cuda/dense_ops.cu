@@ -89,6 +89,13 @@ void swiglu_bf16(const float* g, const float* u, void* h, int64_t rows, int64_t 
     check("swiglu_bf16");
 }
 
+void swiglu_fp16(const float* g, const float* u, float most, void* h, int64_t rows, int64_t width, int64_t ld_gu, void* stream) {
+    if (rows <= 0) return;
+    launch_pdl(swiglu_fp16_kernel, blocks_for(rows * width), dim3(256), 0, (cudaStream_t) stream, g, u, most, (uint16_t*) h, rows,
+               width, ld_gu);
+    check("swiglu_fp16");
+}
+
 void swiglu_clamped(const float* g, const float* u, float limit, float* h, int64_t rows, int64_t width, int64_t ld_gu,
                     void* stream) {
     if (rows <= 0) return;

@@ -61,7 +61,7 @@ template <class T> std::vector<T> down(const T* d, size_t n) {
     return h;
 }
 
-std::vector<float> bf16_rows(const void* act, size_t n) {
+[[maybe_unused]] std::vector<float> bf16_rows(const void* act, size_t n) {
     const auto h = down((const uint16_t*) act, n);
     std::vector<float> f(n);
     for (size_t i = 0; i < n; ++i) f[i] = bf16f(h[i]);
@@ -135,7 +135,7 @@ void need(const wg::Call& c, int groups = 1) {   // groups: of kRows rows each
     }
 }
 
-std::vector<float> make_x(int64_t K) {
+[[maybe_unused]] std::vector<float> make_x(int64_t K) {
     std::normal_distribution<float> nd;
     std::vector<float> x((size_t) R * K);
     for (int t = 0; t < R; ++t)
@@ -145,7 +145,7 @@ std::vector<float> make_x(int64_t K) {
 }
 
 // max |y - ref| / sum |w x| over a sample of rows (ref in double on the packed activations)
-double check_ref(const Mat& m, const std::vector<float>& hx, const std::vector<float>& fac, const std::vector<float>& y,
+[[maybe_unused]] double check_ref(const Mat& m, const std::vector<float>& hx, const std::vector<float>& fac, const std::vector<float>& y,
                  int64_t ld, double scale, int T) {
     double worst = 0;
     const int64_t step = m.rows > 4096 ? 13 : 1;
