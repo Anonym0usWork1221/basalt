@@ -9,6 +9,7 @@
 // is online, in fp32, base 2. (The prompt attention is attn_prompt.cu.)
 #include "attn_split.cuh"
 #include "kv_fp4.cuh"
+#include "mma_fp16.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_ahead.cuh"
 #include "basalt/models/museglimmer/kernels.hpp"
@@ -104,11 +105,6 @@ __device__ __forceinline__ void ldsm_x4_t(unsigned& r0, unsigned& r1, unsigned& 
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(smem_u32(p)));
 }
-__device__ __forceinline__ void mma16816(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
 __device__ __forceinline__ void cp16(void* dst, const void* src, bool ok) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_u32(dst)), "l"(src), "r"(ok ? 16 : 0));
 }
@@ -190,9 +186,8 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
         rhead[e] = h * G + (rok[e] ? rr : 0);
     }
     const int t0 = kmin / kKeys, t1 = kmax / kKeys;
-    // the queries as A fragments: 8 steps of 16 dims, as two fp16 terms (the rounding and what it leaves), so the scores
-    // keep the fp32 queries' precision
-    unsigned qf[KS][4], ql[KS][4];
+    // the queries as A fragments: 8 steps of 16 dims, rounded to fp16 (the products they come from are off by more)
+    unsigned qf[KS][4];
 
     constexpr bool kDirect = KF == (int) KvType::F16;
     const int32_t* tt_single = (RG == 1 && a.tree) ? a.tree + (size_t) r0 * kTreeSlots : nullptr;
@@ -340,20 +335,25 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
 #pragma unroll
         for (int kb = 0; kb < kKeys / 16; ++kb)
 #pragma unroll
-            for (int ks = 0; ks < HD / 16; ++ks) {
-                unsigned b0, b1, b2, b3;
-                if constexpr (kRawFrag) {   // ldmatrix's fragments: key g (and 8 + g), dims 2t, 2t + 1 (and 8 more)
-                    const uint8_t* Rt = reinterpret_cast<const uint8_t*>(Kt);
-                    const int k0 = kb * 16 + g, d = ks * 16 + 2 * t;
-                    b0 = conv2(Rt, k0, d, k0, d + 1), b1 = conv2(Rt, k0, d + 8, k0, d + 9);
-                    b2 = conv2(Rt, k0 + 8, d, k0 + 8, d + 1), b3 = conv2(Rt, k0 + 8, d + 8, k0 + 8, d + 9);
-                } else {
-                    ldsm_x4(b0, b1, b2, b3, Kt + (kb * 16 + (lane & 7) + ((lane >> 4) << 3)) * C::kLd + ks * 16 + ((lane >> 3) & 1) * 8);
+            for (int k0s = 0; k0s < KS; k0s += kScoreSteps) {
+                unsigned d0[2] = {0u, 0u}, d1[2] = {0u, 0u};
+#pragma unroll
+                for (int ks = k0s; ks < k0s + kScoreSteps; ++ks) {
+                    unsigned b0, b1, b2, b3;
+                    if constexpr (kRawFrag) {   // ldmatrix's fragments: key g (and 8 + g), dims 2t, 2t + 1 (and 8 more)
+                        const uint8_t* Rt = reinterpret_cast<const uint8_t*>(Kt);
+                        const int k0 = kb * 16 + g, d = ks * 16 + 2 * t;
+                        b0 = conv2(Rt, k0, d, k0, d + 1), b1 = conv2(Rt, k0, d + 8, k0, d + 9);
+                        b2 = conv2(Rt, k0 + 8, d, k0 + 8, d + 1), b3 = conv2(Rt, k0 + 8, d + 8, k0 + 8, d + 9);
+                    } else {
+                        ldsm_x4(b0, b1, b2, b3,
+                                Kt + (kb * 16 + (lane & 7) + ((lane >> 4) << 3)) * C::kLd + ks * 16 + ((lane >> 3) & 1) * 8);
+                    }
+                    mma_fp16(d0, qf[ks], b0, b1);
+                    mma_fp16(d1, qf[ks], b2, b3);
                 }
-                mma16816(s[2 * kb], qf[ks], b0, b1);
-                mma16816(s[2 * kb + 1], qf[ks], b2, b3);
-                mma16816(s[2 * kb], ql[ks], b0, b1);
-                mma16816(s[2 * kb + 1], ql[ks], b2, b3);
+                add_fp16(s[2 * kb], d0);
+                add_fp16(s[2 * kb + 1], d1);
             }
     };
     const auto soft_pv = [&]<bool kRawFrag>(int tile, const float (&s)[kKeys / 8][4], const __half* Vt) {
@@ -383,16 +383,18 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
                 }
             l[e] = l[e] * corr + sum;
             m[e] = mn;
+            if (__any_sync(0xffffffffu, corr != 1.f))   // a new largest score, which few tiles bring
 #pragma unroll
-            for (int dt = 0; dt < HD / 8; ++dt) {
-                o[dt][2 * e] *= corr;
-                o[dt][2 * e + 1] *= corr;
-            }
+                for (int dt = 0; dt < HD / 8; ++dt) {
+                    o[dt][2 * e] *= corr;
+                    o[dt][2 * e + 1] *= corr;
+                }
         }
 #pragma unroll
-        for (int kb = 0; kb < kKeys / 16; ++kb) {   // 16 keys a step
-            const unsigned pa[4] = {pack_h2(p[0][2 * kb][0], p[0][2 * kb][1]), pack_h2(p[1][2 * kb][0], p[1][2 * kb][1]),
-                                    pack_h2(p[0][2 * kb + 1][0], p[0][2 * kb + 1][1]), pack_h2(p[1][2 * kb + 1][0], p[1][2 * kb + 1][1])};
+        for (int kb = 0; kb < kKeys / 16; ++kb) {   // 16 keys a step, whose chances over 16 cannot take their values out of fp16's range
+            unsigned pa[4];
+#pragma unroll
+            for (int f = 0; f < 4; ++f) pa[f] = pack_h2(p[f & 1][2 * kb + (f >> 1)][0] * 0.0625f, p[f & 1][2 * kb + (f >> 1)][1] * 0.0625f);
 #pragma unroll
             for (int dt = 0; dt < HD / 8; dt += 2) {
                 unsigned b0, b1, b2, b3;
@@ -404,8 +406,11 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
                 } else {
                     ldsm_x4_t(b0, b1, b2, b3, Vt + (kb * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * C::kLd + dt * 8 + (lane >> 4) * 8);
                 }
-                mma16816(o[dt], pa, b0, b1);
-                mma16816(o[dt + 1], pa, b2, b3);
+                unsigned d0[2] = {0u, 0u}, d1[2] = {0u, 0u};
+                mma_fp16(d0, pa, b0, b1);
+                mma_fp16(d1, pa, b2, b3);
+                add_fp16<16>(o[dt], d0);
+                add_fp16<16>(o[dt + 1], d1);
             }
         }
     };
@@ -463,8 +468,6 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
             const float2 v = *reinterpret_cast<const float2*>(a.q + ((size_t) rrow[e] * sh.n_head + rhead[e]) * HD + d);
             const __half2 hi = __floats2half2_rn(v.x, v.y);
             qf[ks][r] = rok[e] ? *reinterpret_cast<const unsigned*>(&hi) : 0u;
-            const float2 hv = __half22float2(hi);
-            ql[ks][r] = rok[e] ? pack_h2(v.x - hv.x, v.y - hv.y) : 0u;
         }
     if (has_shared) {
         if constexpr (!kDirect && !R::kFrag) {

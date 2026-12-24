@@ -69,8 +69,8 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
   products are made in fp16, which a GeForce card's tensor cores do at twice the rate of fp32 ones, and added up in fp32.
   Activations of up to 3,118 cannot overflow such a sum: a normed row stays below 523 by its norm's weights, and the gated
   attention and the SwiGLU's output are held within it. The attention splits each row's keys in chunks by its own position
-  on the fp16 tensor cores (the query as two fp16 terms) and merges them, so a row's result does not depend on the rows
-  beside it. A window waits for memory, which idles through the attention and, on two cards, through their exchanges: these
+  on the fp16 tensor cores and merges them, so a row's result does not depend on the rows beside it; its sums run in fp16
+  over 32 dims of a score and 16 keys of an output and are added up in fp32. A window waits for memory, which idles through the attention and, on two cards, through their exchanges: these
   kernels meanwhile call every other chunk of the MLP's weights (and of the next layer's first projection) into the L2, as
   much as it keeps, and the product reads the chunks between them from memory while it computes these. That moves reads, not
   results.

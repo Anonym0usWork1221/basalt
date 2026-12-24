@@ -12,6 +12,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "kv_fp4.cuh"
+#include "mma_fp16.cuh"
 
 #include <cuda.h>
 #include <cuda_fp16.h>
@@ -38,11 +39,6 @@ __device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, 
 __device__ __forceinline__ void ldsm4t(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(su32(p)));
-}
-__device__ __forceinline__ void mma(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 __device__ __forceinline__ unsigned h2(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
@@ -386,15 +382,23 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
     const auto keys_of = [&](int s) { return reinterpret_cast<const __half*>(sm + s * C::kStage); };
     const auto qk = [&](const __half* Kt, float (&s)[NK][4]) {
 #pragma unroll
-        for (int ks = 0; ks < KS; ++ks)
+        for (int k0 = 0; k0 < KS; k0 += kScoreSteps) {
+            unsigned d[NK][2];
 #pragma unroll
-            for (int kb = 0; kb < kKeys / 16; ++kb) {   // the chains of every key tile in turn
-                unsigned b0, b1, b2, b3;
-                ldsm4(b0, b1, b2, b3,
-                      Kt + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 4) << 3), ks * 16 + ((lane >> 3) & 1) * 8));
-                mma(s[2 * kb], qf[ks], b0, b1);
-                mma(s[2 * kb + 1], qf[ks], b2, b3);
-            }
+            for (int nt = 0; nt < NK; ++nt) d[nt][0] = d[nt][1] = 0u;
+#pragma unroll
+            for (int ks = k0; ks < k0 + kScoreSteps; ++ks)
+#pragma unroll
+                for (int kb = 0; kb < kKeys / 16; ++kb) {   // the chains of every key tile in turn
+                    unsigned b0, b1, b2, b3;
+                    ldsm4(b0, b1, b2, b3,
+                          Kt + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 4) << 3), ks * 16 + ((lane >> 3) & 1) * 8));
+                    mma_fp16(d[2 * kb], qf[ks], b0, b1);
+                    mma_fp16(d[2 * kb + 1], qf[ks], b2, b3);
+                }
+#pragma unroll
+            for (int nt = 0; nt < NK; ++nt) add_fp16(s[nt], d[nt]);
+        }
     };
     const auto soft_pv = [&](int tile, const float (&s)[NK][4], const __half* Vt) {
         float p[2][NK][2];
@@ -432,23 +436,32 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
                 }
             l[e] = l[e] * corr + sum;
             m[e] = mn;
+            if (__any_sync(0xffffffffu, corr != 1.f))   // a new largest score, which few tiles bring
 #pragma unroll
-            for (int dt = 0; dt < NT; ++dt) {
-                o[dt][2 * e] *= corr;
-                o[dt][2 * e + 1] *= corr;
-            }
+                for (int dt = 0; dt < NT; ++dt) {
+                    o[dt][2 * e] *= corr;
+                    o[dt][2 * e + 1] *= corr;
+                }
         }
+        // A tile's keys in one fp16 sum: their chances over kKeys cannot take their values out of fp16's range.
+        constexpr float kPart = 1.0f / kKeys;
+        unsigned pa[kKeys / 16][4];
 #pragma unroll
-        for (int kb = 0; kb < kKeys / 16; ++kb) {
-            const unsigned pa[4] = {h2(p[0][2 * kb][0], p[0][2 * kb][1]), h2(p[1][2 * kb][0], p[1][2 * kb][1]),
-                                    h2(p[0][2 * kb + 1][0], p[0][2 * kb + 1][1]), h2(p[1][2 * kb + 1][0], p[1][2 * kb + 1][1])};
+        for (int kb = 0; kb < kKeys / 16; ++kb)
 #pragma unroll
-            for (int dt = 0; dt < NT; dt += 2) {
+            for (int f = 0; f < 4; ++f) pa[kb][f] = h2(p[f & 1][2 * kb + (f >> 1)][0] * kPart, p[f & 1][2 * kb + (f >> 1)][1] * kPart);
+#pragma unroll
+        for (int dt = 0; dt < NT; dt += 2) {
+            unsigned d0[2] = {0u, 0u}, d1[2] = {0u, 0u};
+#pragma unroll
+            for (int kb = 0; kb < kKeys / 16; ++kb) {
                 unsigned b0, b1, b2, b3;
                 ldsm4t(b0, b1, b2, b3, Vt + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, dt * 8 + (lane >> 4) * 8));
-                mma(o[dt], pa, b0, b1);
-                mma(o[dt + 1], pa, b2, b3);
+                mma_fp16(d0, pa[kb], b0, b1);
+                mma_fp16(d1, pa[kb], b2, b3);
             }
+            add_fp16<kKeys>(o[dt], d0);
+            add_fp16<kKeys>(o[dt + 1], d1);
         }
     };
     float sc[NK][4] = {};
