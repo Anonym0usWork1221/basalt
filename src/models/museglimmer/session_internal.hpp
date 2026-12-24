@@ -280,6 +280,8 @@ public:
     // end whether a shorter request waits
     int prefill_alone_rows() const override { return m_.multi_card() ? 0 : kChunk; }
     bool prefill_alone_asks() const override { return m_.multi_card(); }
+    // an STQ chunk's layers compute long for their tokens while the windows wait on memory: small steps overlap the two
+    int64_t beside_step_tokens() const override { return m_.pack().has_stq ? 256 : model::kStepTokens; }
     uint64_t adapter_id(const std::string& name, bool& known) const override { return adapter::id_of(m_.adapters(), name, known); }
     bool adapter_decode_only(uint64_t id) const override { return adapter::decode_only_of(m_.adapters(), id); }
     void set_adapter(uint64_t id) override { adapter_ = m_.adapters() ? m_.adapters()->by_id(id) : adapter::Bank::kBase; }
