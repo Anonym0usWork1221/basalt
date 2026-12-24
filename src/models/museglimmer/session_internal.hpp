@@ -246,6 +246,7 @@ public:
     // several it uses the windows' own streams, so the windows run between two parts (a split's part is two chunks, which
     // overlap on its cards)
     int prefill_window_rows() const override { return m_.cut().split() ? 2 * kChunk : kChunk; }
+    int64_t prompt_checkpoint_rows() const override { return m_.multi_card() ? 0 : m_.flags().prompt_cache_every; }
     int prefill_beside_rows() const override { return m_.multi_card() ? std::numeric_limits<int>::max() : 1; }
     // alone, chunks overlap across the cards: longer parts before the read looks whether a shorter request waits
     int prefill_alone_rows() const override { return m_.multi_card() ? 4 * kChunk : kChunk; }
