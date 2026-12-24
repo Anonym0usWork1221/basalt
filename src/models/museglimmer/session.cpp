@@ -206,8 +206,7 @@ Session::~Session() {
         const core::OnDevice on(sh_->tensor->devs[1]);
         cudaFree(logits1_);
     }
-    graphs_.clear();
-    split_graphs_.clear();
+    clear_graphs();
     for (void* p : bufs_) cudaFree(p);
     for (void* p : pinned_) cudaFreeHost(p);
     for (cudaEvent_t e : stage_ev_)
