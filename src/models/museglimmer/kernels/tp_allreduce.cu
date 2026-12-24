@@ -216,8 +216,8 @@ __global__ void __launch_bounds__(kTpThreads) tp_broadcast_recv_kernel(float* __
     bk::pdl_launch_dependents();
 }
 
-// A row of partial sums one way, packed (tp_rows.hpp): 16 values a thread, in 16-byte accesses over the link. The row's codes,
-// then its scales, lie at the start of its FP32 slot.
+// A row of partial sums one way, packed (tp_rows.hpp): 16 values a thread, in 16-byte accesses over the link. The packed row lies at
+// the start of its FP32 slot.
 __global__ void __launch_bounds__(kTpThreads) tp_partial_send_kernel(const float* __restrict__ y, int width, TpLink link) {
     __shared__ __align__(16) uint16_t s_scale[kTpThreads];
     bk::pdl_wait();
@@ -229,14 +229,17 @@ __global__ void __launch_bounds__(kTpThreads) tp_partial_send_kernel(const float
 #pragma unroll
     for (int j = 0; j < 4; ++j) v[j] = tid < n16 ? y4[4 * tid + j] : make_float4(0.f, 0.f, 0.f, 0.f);
     float scale;
-    const uint4 codes = bk::tp_row_codes16(v, scale);
+    uint32_t low;
+    const uint4 codes = bk::tp_row_codes16(v, low, scale);
     if (tid < n16) st_cs_v4(to + (size_t) tid * 16, codes);
+    const uint4 low4 = bk::tp_gather4(low);
+    if (tid < n16 && (tid & 3) == 0) st_cs_v4(to + width + (size_t) tid * 4, low4);
     if ((tid & 1) == 0) {
         const __nv_bfloat16 b = __float2bfloat16(scale);
         s_scale[tid >> 1] = *reinterpret_cast<const uint16_t*>(&b);
     }
     __syncthreads();
-    if (tid * 8 < width / 32) st_cs_v4(to + width + (size_t) tid * 16, reinterpret_cast<const uint4*>(s_scale)[tid]);
+    if (tid * 8 < width / 32) st_cs_v4(to + width + width / 4 + (size_t) tid * 16, reinterpret_cast<const uint4*>(s_scale)[tid]);
     __syncthreads();
     if (tid == 0) {
         st_release_sys_u64(&link.my_flags[r].val, gen);
@@ -256,15 +259,16 @@ __global__ void __launch_bounds__(kTpThreads) tp_partial_add_kernel(float* __res
     if (tid == 0) s_abort = wait_peer(&link.peer_flags[r], gen, link.err_flag) ? 0 : 1;
     __syncthreads();
     if (s_abort) return;
-    if (tid * 8 < width / 32) reinterpret_cast<uint4*>(s_scale)[tid] = ld_cv_v4(from + width + (size_t) tid * 16);
+    if (tid * 8 < width / 32) reinterpret_cast<uint4*>(s_scale)[tid] = ld_cv_v4(from + width + width / 4 + (size_t) tid * 16);
     const uint4 c = tid < n16 ? ld_cv_v4(from + (size_t) tid * 16) : make_uint4(0, 0, 0, 0);
+    const uint32_t low = bk::tp_spread4(tid < n16 && (tid & 3) == 0 ? ld_cv_v4(from + width + (size_t) tid * 4) : make_uint4(0, 0, 0, 0));
     __syncthreads();
     if (tid < n16) {
         const float scale = bk::f32_from_bf16(s_scale[tid >> 1]);
         const uint32_t w[4] = {c.x, c.y, c.z, c.w};
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const float4 p = bk::tp_row_values(w[j], scale);
+            const float4 p = bk::tp_row_values(w[j], low >> 8 * j, scale);
             float4 v = y4[4 * tid + j];
             v.x += p.x, v.y += p.y, v.z += p.z, v.w += p.w;
             y4[4 * tid + j] = v;
@@ -352,8 +356,7 @@ __device__ __forceinline__ float holders_sum(float v) {
 }
 
 // One block a row, 16 values a thread. Over PCIe an access costs a packet however small it is, so a thread moves the high bits of 16
-// codes at once, one of four the low bits of 64, and one warp a part's scales (tp_rows.hpp: 10-bit codes, whose rounding does not
-// show in the model's logits; int8 ones' did). A card sums its own partial as the other card reads it, so both hold the same rows. Beside a running
+// codes at once, one of four the low bits of 64, and one warp a part's scales. A card sums its own partial as the other card reads it, so both hold the same rows. Beside a running
 // product (TpEarly) the row crosses in two parts, each by its own warps as its values come and as the other card's land, neither
 // waiting for the other: the kernel is up before the product ends, takes y by the product's marks, and waits for the kernels before
 // it only ahead of what they do not mark. A flag's store waits until its part has landed, so a warp of its own makes it. The parts
@@ -385,7 +388,7 @@ __global__ void __maxnreg__(kSumRegs) tp_sum_rows_kernel(RowSum f, int rows, int
     if (sends && team == 0) return;   // no early part
     if (!beside) bk::pdl_wait();
     const uint64_t gen = __nv_atomic_load_n(link.gen + r, __NV_ATOMIC_ACQUIRE, __NV_THREAD_SCOPE_DEVICE) + 1;
-    const size_t off = ((size_t) (gen & 1) * tile + r) * bk::tp_fine_row_bytes(width);
+    const size_t off = ((size_t) (gen & 1) * tile + r) * bk::tp_row_bytes(width);
     const int scales_at = n16 + width / 64;   // after the codes' high bits and their low ones, in 16 bytes
     uint4* tx = reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(link.tx) + off);
     const uint4* rx = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(link.rx) + off);
@@ -421,14 +424,14 @@ __global__ void __maxnreg__(kSumRegs) tp_sum_rows_kernel(RowSum f, int rows, int
         const float4 v[4] = {y4[0], y4[1], y4[2], y4[3]};
         float s = 0.f;
         uint32_t low = 0;
-        const uint4 c = bk::tp_fine_codes16(v, low, s);
+        const uint4 c = bk::tp_row_codes16(v, low, s);
         st_cs_v4(tx + tid, c);
         const uint4 low4 = bk::tp_gather4(low);
         if ((tid & 3) == 0) st_cs_v4(tx + n16 + (tid >> 2), low4);
         if ((tid & 1) == 0) reinterpret_cast<uint16_t*>(s_mine)[tid >> 1] = bk::bf16_from_f32(s);
         const uint32_t cw[4] = {c.x, c.y, c.z, c.w};
 #pragma unroll
-        for (int j = 0; j < 4; ++j) yv[j] = bk::tp_fine_values(cw[j], low >> 8 * j, s);
+        for (int j = 0; j < 4; ++j) yv[j] = bk::tp_row_values(cw[j], low >> 8 * j, s);
     }
     meet_sender(part, team + 32);
     if (part) bk::pdl_launch_dependents();   // the next product's blocks take their places and stage weights
@@ -447,7 +450,7 @@ __global__ void __maxnreg__(kSumRegs) tp_sum_rows_kernel(RowSum f, int rows, int
         const uint32_t cw[4] = {pc.x, pc.y, pc.z, pc.w}, low = bk::tp_spread4(pl);
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const float4 p = bk::tp_fine_values(cw[j], low >> 8 * j, s);
+            const float4 p = bk::tp_row_values(cw[j], low >> 8 * j, s);
             float4& v = yv[j];
             v = make_float4(v.x + p.x, v.y + p.y, v.z + p.z, v.w + p.w);
             ss = __fmaf_rn(v.x, v.x, ss);
@@ -527,9 +530,10 @@ __global__ void __launch_bounds__(kTpThreads) tp_sum_add_norm_kernel(float* __re
         if (i >= n8) continue;
         const uint2 c0 = reinterpret_cast<const uint2*>(y0 + off)[i], c1 = reinterpret_cast<const uint2*>(y1 + off)[i];
         const float s0 = bk::tp_row_scale(y0 + off, width, i), s1 = bk::tp_row_scale(y1 + off, width, i);
+        const uint32_t l0 = bk::tp_row_low(y0 + off, width, i), l1 = bk::tp_row_low(y1 + off, width, i);
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
-            const float4 a = bk::tp_row_values(h ? c0.y : c0.x, s0), b = bk::tp_row_values(h ? c1.y : c1.x, s1);
+            const float4 a = bk::tp_row_values(h ? c0.y : c0.x, l0 >> 8 * h, s0), b = bk::tp_row_values(h ? c1.y : c1.x, l1 >> 8 * h, s1);
             const float4 v = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
             yv[2 * j + h] = v;
             ss = __fmaf_rn(v.x, v.x, ss);
@@ -622,7 +626,7 @@ void tp_allreduce_add_norm_pack(float* x, const float* y_local, const float* w, 
 
 void tp_sum_add_norm(float* x, const uint8_t* y0, const uint8_t* y1, const float* w, float eps, int rows, int width, void* stream) {
     if (rows <= 0) return;
-    if (width % 32 != 0 || width > kTpHeld4 * kTpThreads * 4) throw std::invalid_argument("museglimmer tp_sum_add_norm: unsupported width");
+    if (width % 256 != 0 || width > kTpHeld4 * kTpThreads * 4) throw std::invalid_argument("museglimmer tp_sum_add_norm: unsupported width");
     bk::launch_pdl(tp_sum_add_norm_kernel, dim3((unsigned) rows), dim3(kTpThreads), 0, (cudaStream_t) stream, x, y0, y1, w, eps, width);
     check("tp_sum_add_norm");
 }
