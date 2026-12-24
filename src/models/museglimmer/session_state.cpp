@@ -151,6 +151,7 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
 }
 
 model::Result Session::running_restored(int64_t pos, const uint8_t*) {
+    keep_before(pos);
     if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
     stale_ = false;
     draft_reset(pos);   // the drafter's rings are not part of a checkpoint: its context starts again here
@@ -165,17 +166,73 @@ size_t Session::cells_bytes(int64_t positions) const {
 }
 
 // A global layer's cache is cell-major ([cell][head][dim]): its first `positions` cells are one run.
+int64_t Session::reusable_prefix(int64_t positions, const core::ConversationKvReuse& reuse) const {
+    if (!reuses_restored_cells() || positions <= 0 || positions > m_.context() || restored_tokens_ <= 0 ||
+        reuse.unchanged_tokens <= 0 || reuse.unchanged_tokens > reuse.captured_tokens ||
+        reuse.captured_tokens > m_.context() || !reuse.stages.empty() || reuse.kv.empty() ||
+        restored_image_ != reinterpret_cast<uintptr_t>(reuse.kv.data())) return 0;
+    const size_t run = (size_t) reuse.captured_tokens * cell_bytes();
+    size_t i = 0;
+    for (int l = 0; l < g_.n_layers; ++l) {
+        if (g_.swa[(size_t) l]) continue;
+        if (i >= reuse.kv.size()) return 0;
+        const auto& k = reuse.kv[i++];
+        const LayerShape s = g_.shape(l);
+        if (k.format != cell_format() || k.page_size != 1 || k.cells != reuse.captured_tokens ||
+            k.heads != s.n_kv || k.head_dim != s.hd || k.k.size() != run || k.v.size() != run ||
+            !k.k_scale.empty() || !k.v_scale.empty() || !k.pooled.empty()) return 0;
+    }
+    return i == reuse.kv.size() ? std::min({positions, restored_tokens_, reuse.unchanged_tokens}) : 0;
+}
+
+size_t Session::cells_capture_bytes(int64_t positions, const core::ConversationKvReuse* reuse) const {
+    if (!reuse) return cells_bytes(positions);
+    if (!reusable_prefix(positions, *reuse)) return SIZE_MAX;
+    const size_t run = (size_t) positions * cell_bytes();
+    size_t peak = reuse->bytes();
+    for (const auto& k : reuse->kv) {
+        for (const auto* b : {&k.k, &k.v}) {
+            const size_t now = b->bytes(), next = b->allocation_peak(run, true);
+            if (next == SIZE_MAX || next < now || next - now > SIZE_MAX - peak) return SIZE_MAX;
+            peak += next - now;
+        }
+    }
+    return peak;
+}
+
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
+    return save_global(kv, positions, nullptr, nullptr);
+}
+
+model::Result Session::save_reusing_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
+                                         core::ConversationKvReuse& reuse, size_t* reused_bytes) {
+    return save_global(kv, positions, &reuse, reused_bytes);
+}
+
+model::Result Session::save_global(std::vector<core::ConversationKv>& kv, int64_t positions,
+                                  core::ConversationKvReuse* reuse, size_t* reused_bytes) {
+    if (reused_bytes) *reused_bytes = 0;
     if (stale_) return stale();
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "museglimmer: positions past the context"};
-    cudaStreamSynchronize(stream_);
+    if (cudaStreamSynchronize(stream_) != cudaSuccess)
+        return {model::Status::Error, "museglimmer: stream failed before transferring global KV"};
     if (!split_sync() || !tensor_sync()) return {model::Status::Error, "museglimmer: a card's stream failed"};
-    kv.clear();
+    const int64_t prefix = reuse ? reusable_prefix(positions, *reuse) : 0;
+    const size_t skip = (size_t) prefix * cell_bytes();
+    if (skip) {
+        if (&kv != &reuse->kv) kv = std::move(reuse->kv);
+        reuse->unchanged_tokens = prefix;
+        restored_tokens_ = 0;
+    } else {
+        if (reuse) *reuse = {};
+        kv.clear();
+    }
+    size_t i = 0;
     for (int l = 0; l < g_.n_layers; ++l) {
         if (g_.swa[(size_t) l]) continue;
         const LayerShape s = g_.shape(l);
         const size_t run = (size_t) positions * cell_bytes();
-        core::ConversationKv k;
+        core::ConversationKv& k = skip ? kv[i] : kv.emplace_back();
         k.format = cell_format();
         k.page_size = 1;
         k.cells = positions;
@@ -184,20 +241,22 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
         const int64_t cs = caches_[(size_t) l].cs;
         const size_t row = cell_bytes();
         const auto down = [&](const void* dev, core::ConversationBuffer& to) {
-            return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
+            return to.visit(skip, to.size() - skip, [&](uint8_t* p, size_t n, size_t at) {
                 return core::cells_copy(p, (uint8_t*) dev, at, n, row, cs, true);
             });
         };
-        k.k.resize_for_overwrite(run);
-        k.v.resize_for_overwrite(run);
+        k.k.resize_for_overwrite(run, nullptr, skip != 0);
+        k.v.resize_for_overwrite(run, nullptr, skip != 0);
         if (!m_.tensor()) {
             const core::OnDevice on(m_.device_of(m_.card_of(l)));   // [split] the cells' card: its pool maps them for it alone
             if (!down(caches_[(size_t) l].k, k.k) || !down(caches_[(size_t) l].v, k.v))
                 return {model::Status::Error, "museglimmer: reading a cache back failed"};
         }
-        kv.push_back(std::move(k));
+        ++i;
     }
+    // [tensor] the cards' halves are joined anew: nothing is kept (reuses_restored_cells), so `skip` is 0
     if (m_.tensor() && !tensor_cells<true>(kv, positions)) return {model::Status::Error, "museglimmer: reading a cache back failed"};
+    if (reused_bytes) *reused_bytes = 2 * i * skip;
     return {};
 }
 
@@ -230,9 +289,11 @@ bool Session::tensor_cells(Image& kv, int64_t positions) {
 }
 
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
+    keep_before(0);
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "museglimmer: positions past the context"};
     if (model::Result b = kv_back(positions); !b.ok()) return b;
-    cudaStreamSynchronize(stream_);
+    if (cudaStreamSynchronize(stream_) != cudaSuccess)
+        return {model::Status::Error, "museglimmer: stream failed before restoring global KV"};
     draft_reset(positions);
     if (!split_sync() || !tensor_sync()) return {model::Status::Error, "museglimmer: a card's stream failed"};
     size_t i = 0;
@@ -258,6 +319,10 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
         ++i;
     }
     if (m_.tensor() && !tensor_cells<false>(kv, positions)) return {model::Status::Error, "museglimmer: writing a cache back failed"};
+    if (reuses_restored_cells()) {
+        restored_image_ = reinterpret_cast<uintptr_t>(kv.data());
+        restored_tokens_ = positions;
+    }
     return {};
 }
 
@@ -270,6 +335,7 @@ bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t posit
 // Each card copies its own part: a position's cells of all its global layers lie side by side, so a beginning is one run from
 // the first of them on (a run a layer and half where the cells lie in host memory, each layer's alone there).
 model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
+    keep_before(0);
     if (!can_copy_cells_from(from, positions)) return {model::Status::Error, "museglimmer: that slot has no such cells"};
     auto& f = static_cast<Session&>(from);
     if (model::Result b = kv_back(positions); !b.ok()) return b;
@@ -318,6 +384,7 @@ void Session::clear_graphs() {
 }
 
 void Session::kv_trim(int64_t positions) {
+    keep_before(positions);
     if (positions <= 0) {
         cudaStreamSynchronize(stream_);
         split_sync();

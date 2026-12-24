@@ -137,6 +137,12 @@ while it holds a conversation, beside one conversation of the whole `--max-conte
 small buffers; the batch windows' scratch is sized for N slots' rows. `--kv-pool N` and `--kv-pool full` hold a floor as
 for every pooled model, and a start whose `--max-context` or floor does not fit is refused with the numbers.
 
+With one slot, one card, `--kv-resident host --kv int8` and a RAM conversation cache, a restored conversation
+can keep its original global keys and values in the cache budget. On the next switch only new or rewritten
+positions need copying. The sliding-window state is still saved in full. If the retained buffers no longer
+fit, the server can drop them and save the full conversation as usual. `--kv-resident auto` always saves
+the full global KV, even when all global layers end up in host memory.
+
 The running slots decode together in batch windows of up to 64 rows, which read the weights once. A request's tokens and
 log probabilities are the same alone and batched, drafted or not (greedy). Below 16 running slots every slot drafts a tree
 of its likeliest continuations, as a lone one does, and a window's rows go to the likeliest nodes of all the trees, as many as

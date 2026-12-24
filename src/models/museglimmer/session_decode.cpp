@@ -6,6 +6,7 @@ namespace basalt::models::museglimmer {
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens < 1) return {model::Status::Error, "museglimmer: an empty window"};
+    keep_before(r.pos);
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "museglimmer: the window runs past the context"};
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
@@ -190,6 +191,7 @@ bool Session::settle_trees(const model::BatchView& v) {
 }
 
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
+    keep_before(0);
     if (stale_) {
         err = stale().message;
         return false;
@@ -396,6 +398,7 @@ model::Result Session::copy_logits(int row, float* out) {
 }
 
 model::Result Session::set_history(const int32_t* tokens, int64_t n) {
+    keep_before(n);
     hist_.assign(tokens, tokens + n);
     return {};
 }
