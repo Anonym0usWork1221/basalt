@@ -436,7 +436,7 @@ void Session::tensor_layer(int l, int rank, int rows, int64_t full_keys, bool tr
         wg::gemm(c, act, rows, x.ws, st);
         const int values = (int) (wg::early_rows(c) / 512 * 512);
         // a row's turn on the link: the early ones cross beside the product, no faster than the slower card takes them
-        const auto turn = [](double clocks, int n) { return (int) (kTurn * clocks * (double) bk::tp_row_bytes(n)); };
+        const auto turn = [](double clocks, int n) { return (int) (kTurn * clocks * (double) bk::tp_fine_row_bytes(n)); };
         return TpEarly{c.ready, c.ready_seq, values, turn(std::max(ts.link_clocks[0], ts.link_clocks[1]), values), turn(ts.link_clocks[rank], E - values)};
     };
 
