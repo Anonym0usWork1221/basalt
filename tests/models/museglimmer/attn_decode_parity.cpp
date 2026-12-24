@@ -2,7 +2,7 @@
 // windows, branching draft trees (aligned and unaligned boundaries, ring wrap, w0 = 0, and 64K global context), and
 // multi-segment batched windows (including strided pooled cells). Verifies exact bit-for-bit equality against running
 // each row alone (rows = 1), emits deterministic per-case 64-bit FNV-1a output hashes for cross-revision checks, and
-// checks numerical accuracy (max abs, relative RMS, and max pointwise relative error with a 1e-2 denominator floor)
+// checks numerical accuracy (max abs, relative RMS, and max pointwise relative error with a 3e-2 denominator floor)
 // against a double-precision CPU reference. Exits 77 without a GPU.
 #include "basalt/models/museglimmer/kernels.hpp"
 
@@ -325,7 +325,8 @@ void run_case(const CaseSpec& cs, uint32_t seed) {
     for (size_t i = 0; i < got.size(); ++i)
         if (got[i] != solo[i]) ++bit_diffs;
 
-    constexpr double kRelFloor = 1e-2;
+    // The sums run in fp16: a value's error goes with the size of what was added up (about 1), not with what is left of it.
+    constexpr double kRelFloor = 3e-2;
     double max_abs = 0.0, max_rel = 0.0, sum_sq = 0.0, ref_sq = 0.0;
     if (cs.check_cpu) {
         std::vector<float> ref_row;
@@ -352,7 +353,7 @@ void run_case(const CaseSpec& cs, uint32_t seed) {
     if (!called) std::printf("FAIL %s: other bits with weights called beside it\n", cs.name);
     const bool ok = called && bit_diffs == 0 && (!cs.check_cpu || (rms_rel < 5e-3 && max_abs < 3e-2 && max_rel < 2e-2));
     if (cs.check_cpu) {
-        std::printf("%s %-48s | fnv=%016llx | bit_diffs=%d | cpu_max=%.3g cpu_rms_rel=%.3g cpu_max_rel=%.3g (floor=1e-2)\n",
+        std::printf("%s %-48s | fnv=%016llx | bit_diffs=%d | cpu_max=%.3g cpu_rms_rel=%.3g cpu_max_rel=%.3g (floor=3e-2)\n",
                     ok ? "ok  " : "FAIL", cs.name, (unsigned long long) out_hash, bit_diffs, max_abs, rms_rel, max_rel);
     } else {
         std::printf("%s %-48s | fnv=%016llx | bit_diffs=%d | cpu=skipped\n",

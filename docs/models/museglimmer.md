@@ -66,14 +66,14 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
 
 - **Weights:** every product reads the release's NVFP4 codes, E4M3 scales and FP32 tensor scale as stored.
 - **Decode:** the projections and the head read their weights once per window against fp16 activations. Their sums of 64
-  products are made in fp16, which a GeForce card's tensor cores do at twice the rate of fp32 ones, and added up in fp32.
-  Activations of up to 3,118 cannot overflow such a sum: a normed row stays below 523 by its norm's weights, and the gated
-  attention and the SwiGLU's output are held within it. The attention splits each row's keys in chunks by its own position
-  on the fp16 tensor cores and merges them, so a row's result does not depend on the rows beside it; its sums run in fp16
-  over 32 dims of a score and 16 keys of an output and are added up in fp32. A window waits for memory, which idles through the attention and, on two cards, through their exchanges: these
-  kernels meanwhile call every other chunk of the MLP's weights (and of the next layer's first projection) into the L2, as
-  much as it keeps, and the product reads the chunks between them from memory while it computes these. That moves reads, not
-  results.
+  products are made in fp16, which a GeForce card's tensor cores do at twice the rate of fp32 ones, and added up in
+  fp32. Activations of up to 3,118 cannot overflow such a sum: a normed row stays below 523 by its norm's weights, and
+  the gated attention and the SwiGLU's output are held within it. The attention splits each row's keys in chunks by its
+  own position on the fp16 tensor cores and merges them, so a row's result does not depend on the rows beside it; its
+  sums run in fp16 over 16 dims of a score and 16 keys of an output and are added up in fp32. A window waits for memory,
+  which idles through the attention and, on two cards, through their exchanges: these kernels meanwhile call every other
+  chunk of the MLP's weights (and of the next layer's first projection) into the L2, as much as it keeps, and the
+  product reads the chunks between them from memory while it computes these. That moves reads, not results.
 - **Prompt:** chunks of up to 2,048 positions, each ending at a multiple of 2,048 (a piece that ends within its chunk's
   first 16 rows runs as a decode window), so a prompt's rows get the same arithmetic in one call or in parts, unless a
   part ends within a chunk's first 16 rows. Every product runs W4A4 on the FP4 tensor cores: the MLP's activations

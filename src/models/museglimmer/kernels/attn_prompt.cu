@@ -29,7 +29,6 @@ namespace {
 
 namespace bk = basalt::kernels;
 constexpr int HD = kHeadDim;
-constexpr float kLog2e = 1.4426950408889634f;
 
 __device__ __forceinline__ unsigned su32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, const void* p) {
@@ -43,19 +42,6 @@ __device__ __forceinline__ void ldsm4t(unsigned& r0, unsigned& r1, unsigned& r2,
 __device__ __forceinline__ unsigned h2(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
     return *reinterpret_cast<const unsigned*>(&h);
-}
-__device__ __forceinline__ float qmax(float v) {
-    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
-    return fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
-}
-__device__ __forceinline__ float qsum(float v) {
-    v += __shfl_xor_sync(0xffffffffu, v, 1);
-    return v + __shfl_xor_sync(0xffffffffu, v, 2);
-}
-__device__ __forceinline__ float ex2(float x) {
-    float y;
-    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
-    return y;
 }
 __device__ __forceinline__ void bar_init(uint64_t* b, unsigned n) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"(su32(b)), "r"(n));
@@ -358,13 +344,13 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
         for (int r = 0; r < 4; ++r) {
             const int e = r & 1, d = ks * 16 + 2 * t + (r >> 1) * 8;
             const float2 v = *reinterpret_cast<const float2*>(a.q + ((size_t) rrow[e] * sh.n_head + rhead[e]) * HD + d);
-            qf[ks][r] = h2(v.x, v.y);
+            qf[ks][r] = h2(v.x * kLog2e, v.y * kLog2e);
         }
     float o[NT][4];
 #pragma unroll
     for (int i = 0; i < NT; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
     float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
-    // The same block owns the same rows on every slab. Resume the four lane sums separately, before qsum.
+    // The same block owns the same rows on every slab. Resume the four lane sums separately, before quad_sum.
     if (begin > 0) {
 #pragma unroll
         for (int e = 0; e < 2; ++e)
@@ -402,54 +388,27 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
     };
     const auto soft_pv = [&](int tile, const float (&s)[NK][4], const __half* Vt) {
         float p[2][NK][2];
+        const int key0 = tile * kKeys;
+        // Only a tile touching a boundary of the block's positions can need a mask.
+        const bool edge = key0 + kKeys - 1 > (int) a.pos0 + first || (W > 0 && key0 < kmax - W + 1);
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
-            float v[NK][2], mx = -INFINITY;
+            float v[NK][2];
 #pragma unroll
-            for (int nt = 0; nt < NK; ++nt)
-#pragma unroll
-                for (int c = 0; c < 2; ++c) v[nt][c] = s[nt][2 * e + c] * kLog2e;
-            // Only a tile touching a boundary of the block's positions can need a mask.
-            if (tile * kKeys + kKeys - 1 > (int) a.pos0 + first || (W > 0 && tile * kKeys < kmax - W + 1)) {
+            for (int nt = 0; nt < NK; ++nt) v[nt][0] = s[nt][2 * e], v[nt][1] = s[nt][2 * e + 1];
+            if (edge)
 #pragma unroll
                 for (int nt = 0; nt < NK; ++nt)
 #pragma unroll
-                    for (int c = 0; c < 2; ++c) {
-                        const int key = tile * kKeys + nt * 8 + 2 * t + c;
-                        if (key < rlo[e] || key > rhi[e]) v[nt][c] = -INFINITY;
-                    }
-            }
-#pragma unroll
-            for (int nt = 0; nt < NK; ++nt)
-#pragma unroll
-                for (int c = 0; c < 2; ++c) mx = fmaxf(mx, v[nt][c]);
-            mx = qmax(mx);
-            const float mn = fmaxf(m[e], mx);
-            const float corr = mn == -INFINITY ? 1.f : ex2(m[e] - mn);
-            float sum = 0.f;
-#pragma unroll
-            for (int nt = 0; nt < NK; ++nt)
-#pragma unroll
-                for (int c = 0; c < 2; ++c) {
-                    p[e][nt][c] = v[nt][c] == -INFINITY ? 0.f : ex2(v[nt][c] - mn);
-                    sum += p[e][nt][c];
-                }
-            l[e] = l[e] * corr + sum;
-            m[e] = mn;
-            if (__any_sync(0xffffffffu, corr != 1.f))   // a new largest score, which few tiles bring
-#pragma unroll
-                for (int dt = 0; dt < NT; ++dt) {
-                    o[dt][2 * e] *= corr;
-                    o[dt][2 * e + 1] *= corr;
-                }
+                    for (int c = 0; c < 2; ++c)
+                        if (const int key = key0 + nt * 8 + 2 * t + c; key < rlo[e] || key > rhi[e]) v[nt][c] = -INFINITY;
+            soft_tile(e, v, m[e], l[e], o, p[e]);
         }
-        // A tile's keys in one fp16 sum: their chances over kKeys cannot take their values out of fp16's range.
-        constexpr float kPart = 1.0f / kKeys;
         unsigned pa[kKeys / 16][4];
 #pragma unroll
         for (int kb = 0; kb < kKeys / 16; ++kb)
 #pragma unroll
-            for (int f = 0; f < 4; ++f) pa[kb][f] = h2(p[f & 1][2 * kb + (f >> 1)][0] * kPart, p[f & 1][2 * kb + (f >> 1)][1] * kPart);
+            for (int f = 0; f < 4; ++f) pa[kb][f] = h2(p[f & 1][2 * kb + (f >> 1)][0], p[f & 1][2 * kb + (f >> 1)][1]);
 #pragma unroll
         for (int dt = 0; dt < NT; dt += 2) {
             unsigned d0[2] = {0u, 0u}, d1[2] = {0u, 0u};
@@ -460,8 +419,8 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
                 mma_fp16(d0, pa[kb], b0, b1);
                 mma_fp16(d1, pa[kb], b2, b3);
             }
-            add_fp16<kKeys>(o[dt], d0);
-            add_fp16<kKeys>(o[dt + 1], d1);
+            add_fp16(o[dt], d0);
+            add_fp16(o[dt + 1], d1);
         }
     };
     float sc[NK][4] = {};
@@ -489,7 +448,7 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
     }
 #pragma unroll
     for (int e = 0; e < 2; ++e) {
-        const float L = qsum(l[e]);   // the shuffle is warp-wide, including rows done in a prior slab
+        const float L = quad_sum(l[e]);   // the shuffle is warp-wide, including rows done in a prior slab
         if (!rok[e] || (kSlabs && rhi[e] < begin)) continue;
         float* out = a.out + ((size_t) rrow[e] * sh.n_head + rhead[e]) * HD + 2 * t;
         if (kSlabs && rhi[e] >= a.key_end) {

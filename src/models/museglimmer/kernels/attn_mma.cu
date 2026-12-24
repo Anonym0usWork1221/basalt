@@ -59,7 +59,6 @@ void check(const char* what) {
 constexpr int kDecKeys = 16;               // keys a tile
 constexpr int kDecRows4 = 4;               // small multi-row group
 constexpr int kDecRows8 = 8;               // wide multi-row group (8 warps = 256 threads)
-constexpr float kLog2e = 1.4426950408889634f;
 constexpr int HD = kHeadDim;
 
 template <int RG, int kKeys>
@@ -122,14 +121,6 @@ __device__ __forceinline__ void cp_wait() {
 __device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
     return *reinterpret_cast<const unsigned*>(&h);
-}
-__device__ __forceinline__ float quad_max(float v) {
-    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
-    return fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
-}
-__device__ __forceinline__ float quad_sum(float v) {
-    v += __shfl_xor_sync(0xffffffffu, v, 1);
-    return v + __shfl_xor_sync(0xffffffffu, v, 2);
 }
 
 // KF: the cache format (KvType). An fp16 cache's rows go straight into the tiles (cp.async), a tile ahead; an E4M3 or
@@ -358,45 +349,31 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     };
     const auto soft_pv = [&]<bool kRawFrag>(int tile, const float (&s)[kKeys / 8][4], const __half* Vt) {
         float p[2][kKeys / 8][2];   // [row e][n-tile][key]
+        const int key0 = tile * kKeys;
+        const bool whole = key0 >= klo && key0 + kKeys - 1 <= khi;   // all of the tile's keys are the chunk's
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
-            float v[kKeys / 8][2], mx = -INFINITY;
+            float v[kKeys / 8][2];
 #pragma unroll
-            for (int nt = 0; nt < kKeys / 8; ++nt)
+            for (int nt = 0; nt < kKeys / 8; ++nt) v[nt][0] = s[nt][2 * e], v[nt][1] = s[nt][2 * e + 1];
+            if (!whole)
 #pragma unroll
-                for (int c = 0; c < 2; ++c) {
-                    const int key = tile * kKeys + nt * 8 + 2 * t + c;
-                    const bool ok = key >= klo && key <= khi;
-                    v[nt][c] = ok ? s[nt][2 * e + c] * kLog2e : -INFINITY;
-                    mx = fmaxf(mx, v[nt][c]);
-                }
-            mx = quad_max(mx);
-            const float mn = fmaxf(m[e], mx);
-            const float corr = mn == -INFINITY ? 1.f : exp2f(m[e] - mn);
-            float sum = 0.f;
+                for (int nt = 0; nt < kKeys / 8; ++nt)
 #pragma unroll
-            for (int nt = 0; nt < kKeys / 8; ++nt)
-#pragma unroll
-                for (int c = 0; c < 2; ++c) {
-                    p[e][nt][c] = v[nt][c] == -INFINITY ? 0.f : exp2f(v[nt][c] - mn);
-                    sum += p[e][nt][c];
-                }
-            l[e] = l[e] * corr + sum;
-            m[e] = mn;
-            if (__any_sync(0xffffffffu, corr != 1.f))   // a new largest score, which few tiles bring
-#pragma unroll
-                for (int dt = 0; dt < HD / 8; ++dt) {
-                    o[dt][2 * e] *= corr;
-                    o[dt][2 * e + 1] *= corr;
-                }
+                    for (int c = 0; c < 2; ++c)
+                        if (const int key = key0 + nt * 8 + 2 * t + c; key < klo || key > khi) v[nt][c] = -INFINITY;
+            soft_tile(e, v, m[e], l[e], o, p[e]);
         }
+        unsigned pa[kKeys / 16][4];
 #pragma unroll
-        for (int kb = 0; kb < kKeys / 16; ++kb) {   // 16 keys a step, whose chances over 16 cannot take their values out of fp16's range
-            unsigned pa[4];
+        for (int kb = 0; kb < kKeys / 16; ++kb)
 #pragma unroll
-            for (int f = 0; f < 4; ++f) pa[f] = pack_h2(p[f & 1][2 * kb + (f >> 1)][0] * 0.0625f, p[f & 1][2 * kb + (f >> 1)][1] * 0.0625f);
+            for (int f = 0; f < 4; ++f) pa[kb][f] = pack_h2(p[f & 1][2 * kb + (f >> 1)][0], p[f & 1][2 * kb + (f >> 1)][1]);
 #pragma unroll
-            for (int dt = 0; dt < HD / 8; dt += 2) {
+        for (int dt = 0; dt < HD / 8; dt += 2) {
+            unsigned d0[2] = {0u, 0u}, d1[2] = {0u, 0u};
+#pragma unroll
+            for (int kb = 0; kb < kKeys / 16; ++kb) {
                 unsigned b0, b1, b2, b3;
                 if constexpr (kRawFrag) {   // the transposed fragments: keys 2t, 2t + 1 (and 8 more), dim g of tiles dt, dt + 1
                     const uint8_t* Rt = reinterpret_cast<const uint8_t*>(Vt);
@@ -406,12 +383,11 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
                 } else {
                     ldsm_x4_t(b0, b1, b2, b3, Vt + (kb * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * C::kLd + dt * 8 + (lane >> 4) * 8);
                 }
-                unsigned d0[2] = {0u, 0u}, d1[2] = {0u, 0u};
-                mma_fp16(d0, pa, b0, b1);
-                mma_fp16(d1, pa, b2, b3);
-                add_fp16<16>(o[dt], d0);
-                add_fp16<16>(o[dt + 1], d1);
+                mma_fp16(d0, pa[kb], b0, b1);
+                mma_fp16(d1, pa[kb], b2, b3);
             }
+            add_fp16(o[dt], d0);
+            add_fp16(o[dt + 1], d1);
         }
     };
 
@@ -466,7 +442,7 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
         for (int r = 0; r < 4; ++r) {
             const int e = r & 1, d = ks * 16 + 2 * t + (r >> 1) * 8;
             const float2 v = *reinterpret_cast<const float2*>(a.q + ((size_t) rrow[e] * sh.n_head + rhead[e]) * HD + d);
-            const __half2 hi = __floats2half2_rn(v.x, v.y);
+            const __half2 hi = __floats2half2_rn(v.x * kLog2e, v.y * kLog2e);
             qf[ks][r] = rok[e] ? *reinterpret_cast<const unsigned*>(&hi) : 0u;
         }
     if (has_shared) {
