@@ -190,7 +190,7 @@ It splits each layer's attention heads, KV heads and MLP width in half (each mus
 on both cards, and gives each card its half of every layer's KV cache. Every sharded projection must be NVFP4 on its tile
 boundaries: `n_embd`, the local query width (`(n_head / 2) * hd`) and the local feed-forward width (`n_ff / 2`) must be
 multiples of 256 for the prompt products; other shapes are refused. Decode windows launch their kernels directly, a layer on
-both cards at a time, and exchange partial sums as packed int8 rows through mapped page-locked memory; an exchange starts while
+both cards at a time, and exchange partial sums as 10-bit codes with a BF16 scale per 32 values; an exchange starts while
 the product that makes its values still runs, and its rows take turns on a card's link, at the pace the link was timed at when the
 model loaded. Prompts run two chunks at once over the sharded W4A4 projections, a layer of each in turn, and one's MLP waits for the
 other's: while one computes, the other's rows cross. A chunk alone, as beside decoding slots, runs as two halves in the same way. What
