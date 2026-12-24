@@ -129,6 +129,24 @@ void pipelined_read(model::ModelSession& s, const model::PrefillRequest& p, cons
     q.pos = reached, q.tokens += reached, q.n_tokens -= reached;
     need(s.prefill_chunk(q), "resume a read");
     compare();
+    q = p;
+    model::PrefillYield give_way;
+    int asked = 0;
+    give_way.requested = [&](int, int) { return ++asked == 2; };   // asked once more after a yes, it would say no
+    q.yield = &give_way;
+    need(s.prefill_chunk(q), "a read gives way");
+    check(give_way.tokens >= 2 * kChunk && give_way.tokens < p.n_tokens && give_way.tokens % kChunk == 0, "it gives way at a chunk's end");
+    q = p;
+    q.pos = give_way.tokens, q.tokens += give_way.tokens, q.n_tokens -= give_way.tokens;
+    need(s.prefill_chunk(q), "it goes on later");
+    compare();
+    q = p;
+    give_way = {};
+    give_way.requested = [](int, int) { return false; };
+    q.yield = &give_way;
+    need(s.prefill_chunk(q), "nobody waits");
+    check(give_way.tokens == 0, "then it reads to the end");
+    compare();
 }
 
 enum class Cards { One, Split, Tensor };
@@ -144,10 +162,10 @@ void run(const std::string& pack, const char* kv, bool drafter, Cards cards, boo
     req.kv_host_vmm = kv_host_vmm;
     req.draft = drafter;
     req.spec = drafter ? 16 : 0;
+    req.prompt_cache_every = 2 * models::museglimmer::kChunk;
     if (cards != Cards::One) {
         req.gpus.mode = cards == Cards::Split ? program::GpuMode::Split : program::GpuMode::Tensor;
         if (cards == Cards::Split) req.gpus.given = {0.5, 0.5};
-    req.prompt_cache_every = 2 * models::museglimmer::kChunk;
         for (int i = 0; i < 2; ++i) {
             model::GpuCards::Card c;
             c.device = c.index = i;

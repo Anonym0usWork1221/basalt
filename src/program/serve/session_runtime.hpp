@@ -381,6 +381,7 @@ private:
     Flow read_windows(int64_t to, int fw);
     basalt::model::Result read_beside(basalt::model::PrefillRequest& pr, bool& failed);
     bool yield_admission();
+    bool admission_yield_waits();   // whether the server asked for it
     Flow slot_bind() override { rt_.set_active(slot_b); return Flow::proceed; }
     void slot_init(BSlot& sl) override;
     bool disk_kv_in_files(bool whole) const override { return !whole && rt_.session().streams_cells(); }

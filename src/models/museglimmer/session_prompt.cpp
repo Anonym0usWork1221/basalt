@@ -16,6 +16,12 @@ namespace basalt::models::museglimmer {
 // reaches its rows (draft_reaches), so its taps and its commit are left out and the rings start again after it. One
 // that ends before that stop gives no logits and no state but its keys and values, the rows after it being read before
 // anything is saved or decoded: the model's last layer ends at them (PromptPath::forward's kv_only).
+bool Session::read_ends(const model::PrefillRequest& r, int read) {
+    if (r.stop && r.stop()) return true;
+    if (!gives_way_ && read > 0 && r.yield && r.yield->requested) gives_way_ = r.yield->requested(read, kChunk);
+    return gives_way_;
+}
+
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     std::optional<core::OnDevice> on;
     if (r.beside) on.emplace(m_.device());
@@ -31,9 +37,11 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     const bool pipeline = !r.beside && split_ahead(m_.pack(), m_.cut(), m_.has_drafter());
     bool staged = false;
     int windows = 0;
-    for (int t0 = 0; t0 < r.n_tokens;) {
+    gives_way_ = false;
+    int t0 = 0;
+    while (t0 < r.n_tokens) {
         // Drain a chunk already started on the first card, but never start another after a stop.
-        const bool stop = r.stop && r.stop();
+        const bool stop = read_ends(r, t0);
         if (stop && !staged) break;
         const int64_t at = r.pos + t0;
         const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
@@ -100,6 +108,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (!settled()) return {model::Status::Error, "museglimmer: the prompt failed"};
     if (m_.kv_host_vmm()) sh_->prompt.free_kv_prefetch();
     stale_ = false;
+    if (gives_way_ && t0 < r.n_tokens) r.yield->tokens = t0;
     return {};
 }
 

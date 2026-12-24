@@ -842,7 +842,7 @@ int Session::tensor_read(const model::PrefillRequest& r, int t0) {
     };
     int done = t0, chunks = 0;
     const auto run = [&] {
-        tensor_pieces(pieces, [&] { return r.stop && r.stop(); }, [&](const PromptPiece& p) {
+        tensor_pieces(pieces, [&] { return read_ends(r, done); }, [&](const PromptPiece& p) {
             hist_.insert(hist_.end(), p.tokens, p.tokens + p.rows);
             done += p.rows;
             if (r.progress) r.progress(done);
@@ -865,7 +865,7 @@ int Session::tensor_read(const model::PrefillRequest& r, int t0) {
         if (!alone) continue;
         const int before = done;
         run();
-        if (done < before + n || (r.stop && r.stop())) return done - t0;
+        if (done < before + n || read_ends(r, done)) return done - t0;
     }
     run();
     return done - t0;

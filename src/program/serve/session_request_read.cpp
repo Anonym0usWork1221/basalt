@@ -382,6 +382,8 @@ Flow SessionRequest::read_to(int64_t to) {
                                                     runtime_.o.prompt_cache);
             const bool batch_running = rt_.batch_running();
             const int alone_rows = gridded && !batch_running ? rt_.session().prefill_alone_rows() : 0;
+            // the rest in one part, which the model ends at a chunk's end once a shorter request waits (BYIELD)
+            const bool asks = gridded && !batch_running && alone_rows == 0 && rt_.session().prefill_alone_asks();
             const PromptGridSlice gs = plan_prompt_grid(
                 at, text_end, gridded, batch_running, rt_.session().prefill_window_rows(), alone_rows,
                 rt_.session().prefill_beside_rows(), one_part, rt_.session().prefill_alone_min_rows());
@@ -408,6 +410,9 @@ Flow SessionRequest::read_to(int64_t to) {
                     return end - base - read > std::max<int64_t>(chunk_rows, kWindowReadMax) && yield_requested();
                 };
                 pr.yield = &give_way;
+            } else if (asks) {
+                give_way.requested = [&](int, int) { return admission_yield_waits(); };
+                pr.yield = &give_way;
             }
             const auto start = Clock::now();
             chunk_start = start;
@@ -424,9 +429,12 @@ Flow SessionRequest::read_to(int64_t to) {
                 mark_first_phase(FirstTokenTiming::Read);
             }
             if (failed) return Flow::error;
+            pr.yield = nullptr;
             if (r.ok() && give_way.tokens > 0 && !runtime_.halted()) {
                 at = base + give_way.tokens;
-                return park_prompt(give_way.chunk_rows);
+                if (!asks) return park_prompt(give_way.chunk_rows);
+                if (yield_admission()) return Flow::quit;
+                continue;   // withdrawn meanwhile: the read goes on
             }
             if (beside && r.ok()) progress_line("PP", end);
             if (!runtime_.halted()) {
@@ -558,6 +566,13 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
 // A batch admission's read gives way to a shorter waiting request when the server asks (BYIELD <slot>): the slot keeps the
 // prompt read so far (cells and running state at `at`, a chunk boundary of the canonical grid), marked partial, and the
 // same request goes on from there when it is admitted again (request_restore.cpp), reading the same chunks it would have.
+bool SessionRequest::admission_yield_waits() {
+    const int b = runtime_.admit_slot;
+    if (!admission_can_yield(b, runtime_.bs.size(), ppl != nullptr, runtime_.o.prompt_cache)) return false;
+    std::lock_guard<std::mutex> lk(runtime_.in_mu);
+    return std::find(runtime_.in_lines.begin(), runtime_.in_lines.end(), "BYIELD " + std::to_string(b)) != runtime_.in_lines.end();
+}
+
 bool SessionRequest::yield_admission() {
     const int b = runtime_.admit_slot;
     if (!admission_can_yield(b, runtime_.bs.size(), ppl != nullptr, runtime_.o.prompt_cache)) return false;

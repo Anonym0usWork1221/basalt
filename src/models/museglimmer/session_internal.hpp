@@ -248,8 +248,10 @@ public:
     int prefill_window_rows() const override { return m_.cut().split() ? 2 * kChunk : kChunk; }
     int64_t prompt_checkpoint_rows() const override { return m_.multi_card() ? 0 : m_.flags().prompt_cache_every; }
     int prefill_beside_rows() const override { return m_.multi_card() ? std::numeric_limits<int>::max() : 1; }
-    // alone, chunks overlap across the cards: longer parts before the read looks whether a shorter request waits
-    int prefill_alone_rows() const override { return m_.multi_card() ? 4 * kChunk : kChunk; }
+    // alone, several cards read a prompt in one part, since a card runs dry at a part's end; the read asks at each chunk's
+    // end whether a shorter request waits
+    int prefill_alone_rows() const override { return m_.multi_card() ? 0 : kChunk; }
+    bool prefill_alone_asks() const override { return m_.multi_card(); }
     // the rings hold a checkpoint's cells while the session runs no more than kChunk rows past it (running_state)
     int64_t checkpoint_lag_rows() const override { return kChunk; }
     std::vector<CardKv> kv_by_card() const override;
@@ -349,6 +351,8 @@ private:
     void tensor_piece_layer(int lane);
     template <class Stop, class In> void tensor_pieces(const std::vector<PromptPiece>& pieces, const Stop& stop, const In& in);
     int tensor_read(const model::PrefillRequest& r, int t0);
+    bool read_ends(const model::PrefillRequest& r, int read);   // the server stops the read, or it gives way after `read` rows
+    bool gives_way_ = false;
     void tensor_picture(const float* rows, int n, int64_t pos0);
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
     // scratch's rows hold
