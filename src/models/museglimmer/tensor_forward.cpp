@@ -464,8 +464,9 @@ void Session::tensor_layer(int l, int rank, int rows, int64_t full_keys, bool tr
     a.act = x.act, a.act_fp16 = m_.fp16_rows();
     a.tree = p.tree;
     // The memory idles through the attention and the exchanges: they call part of the weights to come (wgemm::Ahead). Most of
-    // it is for gate and up, the longest wait for memory; the products before it hardly run faster from the L2.
-    constexpr int kAttnPicks = 8;
+    // it is for gate and up, the longest wait for memory; the products before it hardly run faster from the L2. The attention of
+    // several chats needs the L2 for its own outputs and calls little.
+    const int kAttnPicks = rows <= 16 ? 8 : 2;
     wg::Call mlp;
     mlp.fmt = wg::Format::Nvfp4;
     mlp.K = E;
