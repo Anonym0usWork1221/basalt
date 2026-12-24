@@ -151,6 +151,22 @@ void pipelined_read(model::ModelSession& s, const model::PrefillRequest& p, cons
 
 enum class Cards { One, Split, Tensor };
 
+void take_cards(model::LoadRequest& req, Cards cards) {
+    if (cards == Cards::One) return;
+    req.gpus.mode = cards == Cards::Split ? program::GpuMode::Split : program::GpuMode::Tensor;
+    if (cards == Cards::Split) req.gpus.given = {0.5, 0.5};
+    for (int i = 0; i < 2; ++i) {
+        model::GpuCards::Card c;
+        c.device = c.index = i;
+        c.label = "GPU " + std::to_string(i);
+        size_t free = 0, total = 0;
+        if (cudaSetDevice(i) != cudaSuccess || cudaMemGetInfo(&free, &total) != cudaSuccess) std::exit(1);
+        c.free = free;
+        req.gpus.cards.push_back(c);
+    }
+    if (cudaSetDevice(0) != cudaSuccess) std::exit(1);
+}
+
 void run(const std::string& pack, const char* kv, bool drafter, Cards cards, bool kv_host_vmm = false) {
     const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
     constexpr int kContext = 8192, kPrompt = 6600;   // past a window layer's ring of 4128 cells: the prompt wraps it
@@ -163,20 +179,7 @@ void run(const std::string& pack, const char* kv, bool drafter, Cards cards, boo
     req.draft = drafter;
     req.spec = drafter ? 16 : 0;
     req.prompt_cache_every = 2 * models::museglimmer::kChunk;
-    if (cards != Cards::One) {
-        req.gpus.mode = cards == Cards::Split ? program::GpuMode::Split : program::GpuMode::Tensor;
-        if (cards == Cards::Split) req.gpus.given = {0.5, 0.5};
-        for (int i = 0; i < 2; ++i) {
-            model::GpuCards::Card c;
-            c.device = c.index = i;
-            c.label = "GPU " + std::to_string(i);
-            size_t free = 0, total = 0;
-            if (cudaSetDevice(i) != cudaSuccess || cudaMemGetInfo(&free, &total) != cudaSuccess) std::exit(1);
-            c.free = free;
-            req.gpus.cards.push_back(c);
-        }
-        if (cudaSetDevice(0) != cudaSuccess) std::exit(1);
-    }
+    take_cards(req, cards);
     model::Started started;
     need(a->start(req, started), "start");
     model::ModelSession& s = *started.sessions.front();
@@ -267,6 +270,63 @@ void run(const std::string& pack, const char* kv, bool drafter, Cards cards, boo
           "a short-context graph gives the same logits after the ring wraps as a fresh window" + at_kv);
 }
 
+// Two conversations with one beginning: the second takes it out of the first one's slot, which has gone on meanwhile, and ends with
+// the cells, the rings and the tokens it has when it reads the beginning itself. The first one's slot stays as it is.
+void shared_beginning(const std::string& pack, const char* kv, bool drafter, Cards cards) {
+    const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
+    constexpr int kShared = 4500, kPrompt = 5400;   // the beginning ends inside a chunk and past the rings' window
+    model::LoadRequest req;
+    req.paths = {pack};
+    req.max_context = 8192;
+    req.sessions = 2;
+    req.kv = kv;
+    req.draft = drafter;
+    req.spec = drafter ? 16 : 0;
+    take_cards(req, cards);
+    model::Started started;
+    need(a->start(req, started), "start with two slots");
+    model::ModelSession &first = *started.sessions[0], &second = *started.sessions[1];
+    const std::string at_kv = std::string(" (") + (cards == Cards::Tensor ? "tensor, " : cards == Cards::Split ? "split, " : "") + "--kv " + kv + ")";
+    std::vector<int32_t> ids[2];
+    for (int k = 0; k < 2; ++k)
+        for (int i = 0; i < kPrompt; ++i) ids[k].push_back(token_at(i < kShared ? i : i + 1 + 6 * k));
+    const auto read = [&](model::ModelSession& s, const std::vector<int32_t>& t, int from, int to) {
+        model::PrefillRequest p;
+        p.tokens = t.data() + from, p.n_tokens = to - from, p.pos = from, p.total_tokens = kPrompt - 1 - from, p.rows_after = 0;
+        p.more = to < kPrompt - 1;
+        need(s.prefill_chunk(p), "read a part");
+    };
+    const auto cells = [&](model::ModelSession& s) {
+        std::vector<core::ConversationKv> kvs;
+        need(s.save_cells(kvs, kPrompt - 1), "read cells");
+        return kvs;
+    };
+    const auto same = [](const std::vector<core::ConversationKv>& x, const std::vector<core::ConversationKv>& y) {
+        return x.size() == y.size() && std::equal(x.begin(), x.end(), y.begin(), [](const auto& p, const auto& q) { return p.k == q.k && p.v == q.v; });
+    };
+    for (model::ModelSession* s : {&first, &second}) need(s->prepare(), "prepare"), need(s->kv_back(kPrompt + 64), "kv_back");
+    read(second, ids[1], 0, kShared), read(second, ids[1], kShared, kPrompt - 1);
+    const std::vector<uint8_t> rings = save(second, kPrompt - 1);
+    const std::vector<core::ConversationKv> own = cells(second);
+    const std::vector<int32_t> words = greedy(second, ids[1].back(), kPrompt - 1, 12);
+
+    read(first, ids[0], 0, kShared);
+    const std::vector<uint8_t> checkpoint = save(first, kShared);
+    read(first, ids[0], kShared, kPrompt - 1);
+    const std::vector<uint8_t> first_rings = save(first, kPrompt - 1);
+    const std::vector<core::ConversationKv> first_cells = cells(first);
+    const std::vector<int32_t> filler = greedy(second, 1, 0, 3);   // the second slot holds something else before
+    check(second.copies_cells() && second.can_copy_cells_from(first, kShared) && !second.can_copy_cells_from(second, kShared) &&
+              !second.can_copy_cells_from(first, 8193), "a slot takes cells from another one that has them" + at_kv);
+    need(second.copy_cells_from(first, kShared), "copy the beginning");
+    check(restore(second, checkpoint, kShared), "the first one's checkpoint goes into the second slot" + at_kv);
+    need(second.set_history(ids[1].data(), kShared), "set_history");
+    read(second, ids[1], kShared, kPrompt - 1);
+    check(save(second, kPrompt - 1) == rings && same(cells(second), own), "a copied beginning leaves the cells and rings of one that was read" + at_kv);
+    check(greedy(second, ids[1].back(), kPrompt - 1, 12) == words, "and the same tokens follow" + at_kv);
+    check(save(first, kPrompt - 1) == first_rings && same(cells(first), first_cells), "the slot it came from is as it was" + at_kv);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -294,6 +354,7 @@ int main(int argc, char** argv) {
     if (!drafter) std::printf("note: %s carries no drafter; its checks are left out\n", pack.c_str());
     for (const char* kv : {"int8", "fp16", "nvfp4"}) run(pack, kv, drafter, cards);
     if (cards != Cards::One) run(pack, "fp8", drafter, cards);
+    for (const char* kv : {"int8", "nvfp4"}) shared_beginning(pack, kv, drafter, cards);
     if (cards == Cards::Split && drafter) run(pack, "int8", false, cards);
     if (cards == Cards::One && core::vmm::host_granularity() > 0)
         for (const char* kv : {"fp16", "nvfp4"}) run(pack, kv, drafter, cards, true);

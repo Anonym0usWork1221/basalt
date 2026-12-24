@@ -261,6 +261,43 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     return {};
 }
 
+bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
+    const auto* f = dynamic_cast<const Session*>(&from);
+    return f && f != this && &f->m_ == &m_ && copies_cells() && !f->stale_ && positions >= 0 && positions <= m_.context() &&
+           std::all_of(f->pooled_.begin(), f->pooled_.end(), [&](const core::PooledKv& p) { return positions <= p.backed(); });
+}
+
+// Each card copies its own part: a position's cells of all its global layers lie side by side, so a beginning is one run from
+// the first of them on (a run a layer and half where the cells lie in host memory, each layer's alone there).
+model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
+    if (!can_copy_cells_from(from, positions)) return {model::Status::Error, "museglimmer: that slot has no such cells"};
+    auto& f = static_cast<Session&>(from);
+    if (model::Result b = kv_back(positions); !b.ok()) return b;
+    for (Session* s : {this, &f})
+        if (cudaStreamSynchronize(s->stream_) != cudaSuccess || !s->split_sync() || !s->tensor_sync())
+            return {model::Status::Error, "museglimmer: a card's stream failed"};
+    draft_reset(positions);
+    for (int card = 0; card < m_.cards() && positions > 0; ++card) {
+        const core::OnDevice on(m_.device_of(card));
+        const bool half = m_.tensor() && card == 1;
+        const std::vector<SegKv>&to = half ? tensor_caches_ : caches_, &at = half ? f.tensor_caches_ : f.caches_;
+        const cudaStream_t st = card == 0 ? stream_ : half ? sh_->tensor->stream1 : sh_->split->cards[(size_t) card].stream;
+        const auto copy = [&](void* dst, const void* src, int64_t cs) {
+            return cudaMemcpyAsync(dst, src, (size_t) (positions * cs), cudaMemcpyDefault, st) == cudaSuccess;
+        };
+        const int l1 = m_.tensor() ? g_.n_layers : m_.cut().end(card);
+        bool ok = true;
+        for (int l = m_.tensor() ? 0 : m_.cut().begin(card); l < l1 && ok; ++l) {
+            if (g_.swa[(size_t) l]) continue;
+            const SegKv &d = to[(size_t) l], &s = at[(size_t) l];
+            ok = d.cs > 0 && d.cs == s.cs && copy(d.k, s.k, d.cs) && (!m_.kv_host_vmm() || copy(d.v, s.v, d.cs));
+            if (!m_.kv_host_vmm()) break;
+        }
+        if (cudaStreamSynchronize(st) != cudaSuccess || !ok) return {model::Status::Error, "museglimmer: copying another slot's cells failed"};
+    }
+    return {};
+}
+
 // ---- the KV pool (model/adapter.hpp, core/pooled_kv.hpp)
 model::Result Session::kv_back(int64_t positions) {
     for (int c = 0; c < m_.cards(); ++c) {   // each card's layers from its own pool

@@ -238,6 +238,12 @@ public:
     size_t cells_bytes(int64_t positions) const override;
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    // the beginning two conversations share is read once: a new one takes the global cells below the other slot's checkpoint
+    // from it, and the rings from the checkpoint. idle_copy_limit() stays 0: a reply's own cells come from decode windows, and
+    // a prompt that holds the same reply would read them in chunks, with another rounding.
+    bool copies_cells() const override { return m_.sessions() > 1; }
+    bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
+    model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
     model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
