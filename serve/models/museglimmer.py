@@ -238,6 +238,19 @@ class GlimmerParser:
         self.after_calls = False
         self.started = False
 
+    def _bare_call(self, out: list) -> bool:
+        """An empty message addressed to a known tool with no required parameters: a `{}` call."""
+        tool = self.tools.get(self.recipient)
+        params = tool.get("parameters") if tool and isinstance(tool.get("parameters"), dict) else {}
+        if tool is None or params.get("required"):
+            return False
+        call = ToolCall(name=self.recipient, arguments={})
+        if self.stream_tools:
+            out.append(Event("tool_start", call=call))
+            out.append(Event("tool_args", "{}", call=call))
+        out.append(Event("tool_call", call=call))
+        return True
+
     def _args(self, out: list, piece: str) -> None:
         if piece and self.stream_tools and self.call is not None:
             out.append(Event("tool_args", piece, call=self.call))
@@ -290,8 +303,10 @@ class GlimmerParser:
                 self._close_cut(out, "")
             else:
                 self._emit_call_end(out)
-        elif not self.block_called and (text := self.space + self.buf[:i].replace(M_MESSAGE, "")):
-            out.append(Event("content", text))
+        elif not self.block_called:
+            text = self.space + self.buf[:i].replace(M_MESSAGE, "")
+            if (text.strip() or not self._bare_call(out)) and text:
+                out.append(Event("content", text))
         out += self.whole
         self.buf, self.state, self.space, self.whole = self.buf[i + n:], "header", "", []
         self._reset_call()
@@ -537,13 +552,16 @@ class GlimmerParser:
             if not more:
                 return out
 
-    def finish(self) -> list[Event]:
-        """End of generation: the message in flight ends here. A tool message whose invoke is whole is still a call; one
-        cut before that is dropped, not sent as text."""
+    def finish(self, capped: bool = False) -> list[Event]:
+        """End of generation: the message in flight ends here. A tool message whose invoke is whole is still a call, and so
+        is an empty one to a tool without required parameters, unless the token cap ended it (`capped`); one cut before
+        that is dropped, not sent as text."""
         out = self._parse()
         if self.state == "auto":
             self.state = "content"
         if self.state == "call":
+            if self.call is None and not (capped or self.block_called or (self.space + self.buf).replace(M_MESSAGE, "").strip()):
+                self._bare_call(out)
             self._close_cut(out, self.buf)
             out += self.whole
         elif self.state in ("reasoning", "content"):
@@ -630,6 +648,7 @@ class MuseGlimmer(Dialect):
     in_engine_vision = True
     vision_layers_key = "museglimmer.vision.block_count"   # the tower is stored with the text tensors (v.*)
     none_effort = True                  # thinking off renders as low, and the model still opens its reasoning message
+    capped_finish = True
     # chat_template.jinja: tools and several calls per turn, four effort levels, system messages, and every assistant
     # message's reasoning_content kept in the prompt
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,
