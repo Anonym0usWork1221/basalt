@@ -105,6 +105,13 @@ concept FusedGlue = std::is_same_v<X, float> && requires(Ops& o, int l, const fl
     { o.conv_act(Kind::Q, l, p, p, p, l, s) } -> std::convertible_to<const void*>;
 };
 
+/// The bound of the fp16 rows `Ops`' products read (window_gemm.hpp's kFp16Most), 0 when they read bf16 ones.
+template <class Ops>
+float fp16_most(const Ops& o) {
+    if constexpr (requires { o.fp16_most(); }) return o.fp16_most();
+    else return 0.0f;
+}
+
 /// The drafter's layers over a pass of S blocks (`segs`, rows r0[k] .. r0[k + 1] - 1 of block k, R rows in all) in
 /// b.x, the input embeddings on entry, the last layer's residual on return. `cells`: the attention scratch's cells.
 template <class Ops, class X>
@@ -165,7 +172,7 @@ void block_layers(Ops& ops, int n_layers, const Shape& sh, const Scratch<X>& b, 
         // every block's attention in one launch (a drafter's rows: the launch shape may differ from a lone block's)
         if constexpr (fused) {
             kernels::gqa_window_attn_segs(b.bqo, sh.n_head, sh.n_kv, sh.head_dim, gs, S, b.battn, cells, nullptr, s, true,
-                                          static_cast<uint16_t*>(ops.attn_act()));
+                                          static_cast<uint16_t*>(ops.attn_act()), fp16_most(ops));
             ops.prod(Kind::O, l, ops.attn_act(), b.tmp, R);
         } else {
             kernels::gqa_window_attn_segs(b.bqo, sh.n_head, sh.n_kv, sh.head_dim, gs, S, b.battn, cells, b.bao, s, true);

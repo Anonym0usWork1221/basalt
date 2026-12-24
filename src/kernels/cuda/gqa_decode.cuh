@@ -4,6 +4,7 @@
 
 #include "gqa_common.cuh"
 
+#include "basalt/kernels/fp16_within.cuh"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/kv_cells.cuh"
 #include "basalt/kernels/kv_fp4.cuh"
@@ -109,7 +110,7 @@ __device__ __forceinline__ int64_t row_base_from(const Range& r, int64_t p0) {
 // split that holds one of its cells; the sums and their order are those of the full loop.
 template <int HD, class SegView = DecSegs>
 __global__ void __launch_bounds__(HD) decode_merge_kernel(const float* part, int n_head, int gx, float* out, const float* gate_q,
-                                                          uint16_t* gated16, const SegView segs) {
+                                                          uint16_t* gated16, const SegView segs, float fp16_most) {
     pdl_launch_dependents();
     pdl_wait();
     const int h = blockIdx.x, row = blockIdx.y, d = threadIdx.x;   // row: of the launch, t: of its segment
@@ -132,9 +133,9 @@ __global__ void __launch_bounds__(HD) decode_merge_kernel(const float* part, int
     const float o = a / l;
     const int64_t i = ((int64_t) row * n_head + h) * HD + d;
     if (out) out[i] = o;
-    if (gated16) {   // gated by gate_q's row, or (no gate_q) the attention output alone, rounded to bf16 once
+    if (gated16) {   // gated by gate_q's row, or (no gate_q) the attention output alone, rounded once: to bf16, or to fp16 within fp16_most
         const float v = gate_q ? o / (1.0f + expf(-gate_q[((int64_t) row * n_head + h) * 2 * HD + HD + d])) : o;
-        gated16[i] = __bfloat16_as_ushort(__float2bfloat16_rn(v));
+        gated16[i] = fp16_most > 0.0f ? fp16_within(v, fp16_most) : __bfloat16_as_ushort(__float2bfloat16_rn(v));
     }
 }
 

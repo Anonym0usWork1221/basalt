@@ -144,7 +144,7 @@ void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, in
     }
     check("gqa decode attention dev");
     launch_pdl(decode_merge_kernel<256, DevDecSegs>, dim3((unsigned) n_head, (unsigned) rows), dim3(256), 0, s,
-               (const float*) scratch, n_head, gx, out, gate_q, gated16, segs);
+               (const float*) scratch, n_head, gx, out, gate_q, gated16, segs, 0.0f);
     check("gqa decode attention/merge dev");
 }
 
@@ -178,7 +178,8 @@ void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
 }
 
 void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, const GqaWindowSeg* segs, int n_seg,
-                          float* scratch, int64_t scratch_cells, float* out, void* stream, bool wide, uint16_t* out16) {
+                          float* scratch, int64_t scratch_cells, float* out, void* stream, bool wide, uint16_t* out16,
+                          float fp16_most) {
     if (n_seg < 1 || n_seg > kMaxSegs || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX ||
         (head_dim != 128 && head_dim != 256)) {
         basalt::log::error("basalt", "gqa_window_attn_segs: invalid arguments");
@@ -217,8 +218,8 @@ void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, co
         }
     }
     const cudaStream_t s = (cudaStream_t) stream;
-    if (head_dim == 128) launch_segs<128>(q, n_head, n_kv, d, scratch, n_chunks, out, s, nullptr, out16, wide);
-    else launch_segs<256>(q, n_head, n_kv, d, scratch, n_chunks, out, s, nullptr, out16, wide);
+    if (head_dim == 128) launch_segs<128>(q, n_head, n_kv, d, scratch, n_chunks, out, s, nullptr, out16, wide, fp16_most);
+    else launch_segs<256>(q, n_head, n_kv, d, scratch, n_chunks, out, s, nullptr, out16, wide, fp16_most);
 }
 
 void gqa_prompt_plan_device(int device) { plan_device.store(device, std::memory_order_relaxed); }

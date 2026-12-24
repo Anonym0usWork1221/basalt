@@ -131,6 +131,9 @@ void dyn_conv2_add(const float* x, const float* dyn, int64_t ld_dyn, const float
 /// dyn_conv2's rows as bf16 rows [T][H] in `out` (bitwise dyn_conv2 then wgemm::pack).
 void dyn_conv2_bf16(const float* x, const float* dyn, int64_t ld_dyn, const float* base, void* out, int64_t T, int64_t H,
                     int group, void* stream, const WindowSegs* segs = nullptr);
+/// dyn_conv2's rows as fp16 rows held within +-most (window_gemm.hpp's Call::fp16 and kFp16Most).
+void dyn_conv2_fp16(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float most, void* out, int64_t T, int64_t H,
+                    int group, void* stream, const WindowSegs* segs = nullptr);
 /// How candidate_path picks: temperature <= 0 the best score; above 0 a draw from softmax(score / temperature) on
 /// Philox's draft stream at (seed, pos0 + position).  q_ids / q_p (optional, device [n][top]): the candidates and the
 /// distribution the pick came from (one-hot at the best for an argmax pick), what speculative sampling keeps drafts by.

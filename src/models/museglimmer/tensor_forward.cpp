@@ -570,7 +570,7 @@ bool Session::whole_rows(int row0, int n) {
     return true;
 }
 
-// The drafts' head over `rows` packed bf16 rows on both cards, into ts.head.parts: each card's product and its rows' chunks,
+// The drafts' head over `rows` packed rows (fp16 ones with fp16_rows()) on both cards, into ts.head.parts: each card's product and its rows' chunks,
 // card 1's crossing through page-locked memory while card 0 runs its own. The rows' logits are read nowhere else.
 void Session::tensor_draft_head(const void* packed, int rows, float* logits, cudaStream_t s) {
     TensorShared& ts = *sh_->tensor;
@@ -583,6 +583,7 @@ void Session::tensor_draft_head(const void* packed, int rows, float* logits, cud
     wg::Call c;
     c.fmt = wg::Format::Nvfp4;
     c.K = g_.n_embd;
+    c.fp16 = m_.fp16_rows();
     cudaEventRecord(h.packed, s);
     cudaStreamWaitEvent(h.out, h.packed, 0);
     cudaStreamWaitEvent(h.out, h.taken, 0);   // (a pass before this one has read the page-locked rows)

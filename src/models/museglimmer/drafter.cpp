@@ -26,9 +26,9 @@ void tap_into(const DraftWeights& w, int j, const float* x, int rows, int E, voi
 
 // The context of n rows (dacc: their projected taps) into the session's rings at pos ..
 void commit_rows(const DraftWeights& w, const Geometry& g, DraftState& ds, const float* dacc, int n, int64_t pos, void* act, float* k,
-                 float* v, const int32_t* cpos, const wg::Workspace& ws, cudaStream_t s) {
-    DraftOps ops{w, g, act, nullptr, ws, s};
-    wg::norm_pack(dacc, w.hidden_norm, w.g.eps, g.n_embd, n, act, nullptr, s);
+                 float* v, const int32_t* cpos, const wg::Workspace& ws, bool fp16, cudaStream_t s) {
+    DraftOps ops{w, g, act, nullptr, ws, s, nullptr, nullptr, fp16};
+    wg::norm_pack(dacc, w.hidden_norm, w.g.eps, g.n_embd, n, act, nullptr, s, fp16);
     spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g), act, k, v, cpos, n, ds.dk.data(), ds.dv.data(), pos, ds.cells, s);
     note_commit(ds, pos, n);
 }
@@ -122,7 +122,7 @@ void Session::draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s
     if (!ds_) return;
     DraftScratch& d = x_->draft;
     upload_positions(ds_->cpos_h, d.cpos, n, pos, s);
-    commit_rows(m_.drafter(), g_, *ds_, dacc, n, pos, d.dact, d.dk, d.dv, d.cpos, x_->ws, s);
+    commit_rows(m_.drafter(), g_, *ds_, dacc, n, pos, d.dact, d.dk, d.dv, d.cpos, x_->ws, m_.fp16_rows(), s);
 }
 
 void Session::draft_reset(int64_t pos) {

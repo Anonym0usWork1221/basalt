@@ -590,7 +590,7 @@ bool ensure_decode_dyn_smem(size_t smem) {
 // n_chunks a segment's rows are the same in a launch of any segments.
 template <int HD>
 void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scratch, int n_chunks, float* out, cudaStream_t s,
-                 const float* gate_q = nullptr, uint16_t* gated16 = nullptr, bool wide = false) {
+                 const float* gate_q = nullptr, uint16_t* gated16 = nullptr, bool wide = false, float fp16_most = 0.0f) {
     check_prior("gqa decode attention");
     const float scale = 1.4426950408889634f / sqrtf((float) HD);
     const int gx = decode_splits(wide ? std::max(1, n_chunks / 4) : n_chunks);
@@ -631,7 +631,7 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
     }
     check("gqa decode attention");
     launch_pdl(decode_merge_kernel<HD, DecSegs>, dim3((unsigned) n_head, (unsigned) segs.row0[segs.n]), dim3(HD), 0, s,
-               (const float*) scratch, n_head, gx, out, gate_q, gated16, segs);
+               (const float*) scratch, n_head, gx, out, gate_q, gated16, segs, fp16_most);
     check("gqa decode attention/merge");
 }
 

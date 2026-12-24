@@ -5,6 +5,7 @@
 #include "dense_ops_common.cuh"
 
 #include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/fp16_within.cuh"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/kv_cells.cuh"
 #include "basalt/kernels/kv_fp4.cuh"
@@ -176,10 +177,10 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
 }
 
 // Mode 0: out = the convolution; 1: out += it (bitwise add_scaled after mode 0); 2: its bf16 rows into out16
-// (bitwise window_gemm's pack after mode 0)
+// (bitwise window_gemm's pack after mode 0); 3: its fp16 rows into out16, held within +-most
 template <int Mode>
 __global__ void dyn_conv2_kernel(const float* x, const float* dyn, int64_t ld_dyn, const float* __restrict__ base, float* out,
-                                 uint16_t* out16, int64_t T, int64_t H, int group, WindowSegs segs) {
+                                 uint16_t* out16, int64_t T, int64_t H, int group, WindowSegs segs, float most) {
     pdl_launch_dependents();
     pdl_wait();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -191,7 +192,8 @@ __global__ void dyn_conv2_kernel(const float* x, const float* dyn, int64_t ld_dy
     if (t > seg_first(segs, (int) t)) acc += (base[H + c] + dr[groups + c / group]) * x[i - H];
     if constexpr (Mode == 0) out[i] = acc;
     else if constexpr (Mode == 1) out[i] += acc;
-    else out16[i] = __bfloat16_as_ushort(__float2bfloat16_rn(acc));
+    else if constexpr (Mode == 2) out16[i] = __bfloat16_as_ushort(__float2bfloat16_rn(acc));
+    else out16[i] = fp16_within(acc, most);
 }
 
 }  // namespace

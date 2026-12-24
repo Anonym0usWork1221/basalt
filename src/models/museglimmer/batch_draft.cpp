@@ -70,6 +70,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     const int per = std::max(1, std::min(sh.R / B, kernels::kWindowSegsMax));
     // The layers need B rows per block, but the head and selector only need the chosen prefixes.
     // Keep them in the context projection's idle BF16 buffer across passes when they fit one window.
+    const bool fp16 = m_.fp16_rows();
     const bool combine = act.size() > (size_t) per && total <= sh.R && total <= wg::kRows;
     for (size_t a0 = 0; a0 < act.size(); a0 += (size_t) per) {
         const int S = (int) std::min<size_t>((size_t) per, act.size() - a0), R = S * B;
@@ -102,7 +103,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
                 TensorShared& ts = *sh.tensor;
                 peer = {ts.devs[1], ts.stream1, {ts.decode_link[0], ts.decode_link[1]}, ts.sh1->act, ts.sh1->act_h, ts.sh1->mlp, &ts.sh1->ws};
             }
-            DraftOps ops{w, g_, d.act, d.xn, sh.ws, s, d.act_h, &peer};
+            DraftOps ops{w, g_, d.act, d.xn, sh.ws, s, d.act_h, &peer, fp16};
             spec::dflash2::block_layers(ops, dg.layers, draft_shape(g_), sc, seg, S, r0, R, d.att_cells, s);
             // the drafts' rows: normed, the model's head (its logits as the model draws from them), the selector's projection
             const float* rows = d.x + E;
@@ -116,10 +117,12 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             }
             auto* packed = static_cast<uint16_t*>(combine ? d.dact : d.act);
             wg::norm_pack(rows, w.norm, dg.eps, E, limit - start, packed + (size_t) (start - base) * E, nullptr, s);
+            void* const to_head = fp16 ? d.hact : packed;   // (the selector's BF16 matrix reads bf16 rows)
+            if (fp16) wg::norm_pack(rows, w.norm, dg.eps, E, limit - start, static_cast<uint16_t*>(d.hact) + (size_t) (start - base) * E, nullptr, s, true);
             if (combine && end < act.size()) continue;
             const Mat& hm = m_.head();
-            if (both) tensor_draft_head(packed, Rh, sh.hraw, s);
-            else product(sh, hm, sh.hraw, hm.rows, Rh, packed, false, s);
+            if (both) tensor_draft_head(to_head, Rh, sh.hraw, s);
+            else product(sh, hm, sh.hraw, hm.rows, Rh, to_head, fp16, s);
             // the head's plain rows score the candidates, as the release's drafter was trained (its candidate logits are
             // the head's output before the model's multiplier and softcap; those leave the model's argmax as it is, but
             // the selector's walk weighs the logprobs' spread: the plain rows accept about a third more drafts); the
@@ -173,8 +176,8 @@ void Session::batch_commit(model::BatchSession* const* ss, int n, const int* row
     const DraftGeometry& dg = w.g;
     DraftScratch& d = sh_->draft;
     const int R = row0[n], E = g_.n_embd;
-    wg::norm_pack(d.dacc, w.hidden_norm, dg.eps, E, R, d.dact, nullptr, s);
-    DraftOps ops{w, g_, d.dact, nullptr, sh_->ws, s};
+    wg::norm_pack(d.dacc, w.hidden_norm, dg.eps, E, R, d.dact, nullptr, s, m_.fp16_rows());
+    DraftOps ops{w, g_, d.dact, nullptr, sh_->ws, s, nullptr, nullptr, m_.fp16_rows()};
     const spec::dflash2::Shape sh = draft_shape(g_);
     kernels::PrepSegs ps;
     ps.n = n;

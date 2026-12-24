@@ -68,7 +68,8 @@ struct DraftScratch {
     // a block (kRows rows)
     float *x = nullptr, *xn = nullptr, *dyn = nullptr, *bq = nullptr, *bk = nullptr, *bv = nullptr;
     float *bqo = nullptr, *battn = nullptr, *tmp = nullptr;
-    void *act = nullptr, *act_h = nullptr;   ///< bf16 inputs [B][max(E, qd)] and [B][ff]
+    void *act = nullptr, *act_h = nullptr;   ///< the products' inputs [B][max(E, qd)] and [B][ff], bf16 or fp16
+    void* hact = nullptr;                    ///< the drafts' rows for the head [R][E], when it takes fp16 ones and the selector bf16
     float *sel = nullptr, *lp = nullptr, *lp_scratch = nullptr;
     float* pairs = nullptr;                  ///< a block's selector dots of every candidate pair (candidate_path_pair_floats)
     int32_t *tok = nullptr, *bpos = nullptr;
@@ -131,24 +132,26 @@ struct DraftPeer {
     const kernels::wgemm::Workspace* ws = nullptr;
 };
 
-// The drafter's products on the window gemm (spec/dflash2_block.hpp's Ops): the NVFP4 projections against bf16 rows.
+// The drafter's products on the window gemm (spec/dflash2_block.hpp's Ops): the NVFP4 projections against bf16 rows, or fp16 ones.
 struct DraftOps {
     const DraftWeights& w;
     const Geometry& g;
-    void* abuf;                 // the products' bf16 rows
+    void* abuf;                 // the products' rows
     float* xn;                  // the normed fp32 rows (the convolutions read them)
     const kernels::wgemm::Workspace& ws;
     cudaStream_t s;
-    void* hbuf = nullptr;       // a block's pass: the SwiGLU's bf16 rows for the down product
+    void* hbuf = nullptr;       // a block's pass: the SwiGLU's rows for the down product
     const DraftPeer* peer = nullptr;   // [tensor] runs half of every MLP
+    bool fp16 = false;          // the rows are fp16 ones (wgemm::Call::fp16)
 
     spec::dflash2::LayerVecs layer(int l) const {
         const DraftLayer& L = w.layers[(size_t) l];
         return {L.attn_norm, L.ffn_norm, L.q_norm, L.k_norm, L.base_a, L.base_f};
     }
     int ff() const { return w.g.n_ff; }
+    float fp16_most() const { return fp16 ? kernels::wgemm::kFp16Most : 0.0f; }
     const void* norm(spec::dflash2::Kind, int, const float* x, const float* nw, int R) {
-        kernels::wgemm::norm_pack(x, nw, w.g.eps, g.n_embd, R, abuf, xn, s);
+        kernels::wgemm::norm_pack(x, nw, w.g.eps, g.n_embd, R, abuf, xn, s, fp16);
         return abuf;
     }
     // Only the down projection asks for act(): its input is already packed by SwiGLU.
@@ -157,11 +160,15 @@ struct DraftOps {
     int64_t ld_dyn() const { return 4 * (int64_t) g.n_embd / w.g.conv_group; }
     const void* conv_act(spec::dflash2::Kind, int, const float* x, const float* dyn, const float* base, int R,
                          const kernels::WindowSegs* segs) {
-        kernels::dyn_conv2_bf16(x, dyn, ld_dyn(), base, abuf, R, g.n_embd, w.g.conv_group, s, segs);
+        if (fp16) kernels::dyn_conv2_fp16(x, dyn, ld_dyn(), base, fp16_most(), abuf, R, g.n_embd, w.g.conv_group, s, segs);
+        else kernels::dyn_conv2_bf16(x, dyn, ld_dyn(), base, abuf, R, g.n_embd, w.g.conv_group, s, segs);
         return abuf;
     }
     static kernels::wgemm::Matrix mat(const Mat& m, float* y, int64_t ld) { return {m.w, m.rows, m.scale, y, ld}; }
-    void run(kernels::wgemm::Call& c, const void* a, int R) { kernels::wgemm::gemm(c, a, R, ws, s); }
+    void run(kernels::wgemm::Call& c, const void* a, int R) {
+        c.fp16 = fp16;
+        kernels::wgemm::gemm(c, a, R, ws, s);
+    }
     void prod(spec::dflash2::Kind k, int l, const void* a, float* y, int R) {
         using spec::dflash2::Kind;
         const DraftLayer& L = w.layers[(size_t) l];
@@ -189,11 +196,13 @@ struct DraftOps {
         c.n = 2;
         c.epi = kernels::wgemm::Epilogue::SwiGLU;
         c.act_out = peer->act_h;
+        c.fp16 = fp16;
         kernels::wgemm::gemm(c, peer->act, R, *peer->ws, peer->s);
         kernels::wgemm::Call d;
         d.fmt = kernels::wgemm::Format::Nvfp4;
         d.K = L.down1.K;
         d.m[0] = mat(L.down1, peer->y, E);
+        d.fp16 = fp16;
         kernels::wgemm::gemm(d, peer->act_h, R, *peer->ws, peer->s);
         tp_partial_send(peer->y, R, E, peer->link[1], peer->s);
     }
@@ -264,6 +273,7 @@ void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, int64_t B, A&& a) 
     auto i = [&](int64_t n) { return (int32_t*) a((size_t) n * 4); };
     s.dacc = f(R * E), s.dtmp = f(R * E);
     s.dact = a((size_t) R * E * 2);
+    s.hact = a((size_t) R * E * 2);
     s.dk = f(R * kd), s.dv = f(R * kd);
     s.cpos = i(R * 3);
     s.x = f(B * E), s.xn = f(B * E), s.dyn = f(B * 4 * E / d.conv_group);

@@ -128,7 +128,7 @@ void dyn_conv2(const float* x, const float* dyn, int64_t ld_dyn, const float* ba
                int group, void* stream, const WindowSegs* segs) {
     if (T <= 0) return;
     launch_pdl(dyn_conv2_kernel<0>, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base, out,
-               (uint16_t*) nullptr, T, H, group, segs ? *segs : WindowSegs{});
+               (uint16_t*) nullptr, T, H, group, segs ? *segs : WindowSegs{}, 0.0f);
     check("dyn_conv2");
 }
 
@@ -136,7 +136,7 @@ void dyn_conv2_add(const float* x, const float* dyn, int64_t ld_dyn, const float
                    int group, void* stream, const WindowSegs* segs) {
     if (T <= 0) return;
     launch_pdl(dyn_conv2_kernel<1>, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base, out,
-               (uint16_t*) nullptr, T, H, group, segs ? *segs : WindowSegs{});
+               (uint16_t*) nullptr, T, H, group, segs ? *segs : WindowSegs{}, 0.0f);
     check("dyn_conv2_add");
 }
 
@@ -144,8 +144,16 @@ void dyn_conv2_bf16(const float* x, const float* dyn, int64_t ld_dyn, const floa
                     int group, void* stream, const WindowSegs* segs) {
     if (T <= 0) return;
     launch_pdl(dyn_conv2_kernel<2>, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base,
-               (float*) nullptr, (uint16_t*) out, T, H, group, segs ? *segs : WindowSegs{});
+               (float*) nullptr, (uint16_t*) out, T, H, group, segs ? *segs : WindowSegs{}, 0.0f);
     check("dyn_conv2_bf16");
+}
+
+void dyn_conv2_fp16(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float most, void* out, int64_t T, int64_t H,
+                    int group, void* stream, const WindowSegs* segs) {
+    if (T <= 0) return;
+    launch_pdl(dyn_conv2_kernel<3>, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base,
+               (float*) nullptr, (uint16_t*) out, T, H, group, segs ? *segs : WindowSegs{}, most);
+    check("dyn_conv2_fp16");
 }
 
 }  // namespace basalt::kernels
