@@ -29,6 +29,7 @@ namespace {
 
 namespace bk = basalt::kernels;
 constexpr int HD = kHeadDim;
+constexpr int kScoreSteps = 1;   // the steps of 16 dims a score's fp16 sum runs over (a score is at most q_scale, far inside fp16's range)
 
 __device__ __forceinline__ unsigned su32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, const void* p) {
@@ -344,7 +345,7 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
         for (int r = 0; r < 4; ++r) {
             const int e = r & 1, d = ks * 16 + 2 * t + (r >> 1) * 8;
             const float2 v = *reinterpret_cast<const float2*>(a.q + ((size_t) rrow[e] * sh.n_head + rhead[e]) * HD + d);
-            qf[ks][r] = h2(v.x * kLog2e, v.y * kLog2e);
+            qf[ks][r] = h2(v.x, v.y);
         }
     float o[NT][4];
 #pragma unroll

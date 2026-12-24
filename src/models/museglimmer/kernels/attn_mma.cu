@@ -6,7 +6,7 @@
 // A block takes one chunk of one row's keys for the query heads of one key/value head: one group of 16 rows, the heads
 // first (the rest padding), its result the chunk's unnormalized output with its max and sum. Keys stream in tiles of 16
 // on a fixed grid of positions, the cache rows of the next tile loading while the current one is computed. The softmax
-// is online, in fp32, base 2. (The prompt attention is attn_prompt.cu.)
+// is online, in fp32. (The prompt attention is attn_prompt.cu.)
 #include "attn_split.cuh"
 #include "kv_fp4.cuh"
 #include "mma_fp16.cuh"
@@ -57,6 +57,7 @@ void check(const char* what) {
 }
 
 constexpr int kDecKeys = 16;               // keys a tile
+constexpr int kScoreSteps = 2;             // the steps of 16 dims a score's fp16 sum runs over (a score is at most q_scale, far inside fp16's range)
 constexpr int kDecRows4 = 4;               // small multi-row group
 constexpr int kDecRows8 = 8;               // wide multi-row group (8 warps = 256 threads)
 constexpr int HD = kHeadDim;
@@ -391,7 +392,7 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
         }
     };
 
-    // the chunk's unnormalized output, its max (natural log units) and sum (attn_split.cuh)
+    // the chunk's unnormalized output, its max and sum (attn_split.cuh)
     const auto emit = [&] {
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
@@ -400,7 +401,7 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
             const size_t at = ((size_t) rrow[e] * sh.n_head + rhead[e]) * kMaxChunks + ch;
             float* out = a.out + at * HD + 2 * t;
             if (t == 0)
-                *reinterpret_cast<float2*>(a.out + part_ml(rows, sh.n_head) + 2 * at) = make_float2(m[e] * 0.6931471805599453f, L);
+                *reinterpret_cast<float2*>(a.out + part_ml(rows, sh.n_head) + 2 * at) = make_float2(m[e], L);
 #pragma unroll
             for (int dt = 0; dt < NT; ++dt) *reinterpret_cast<float2*>(out + dt * 8) = make_float2(o[dt][2 * e], o[dt][2 * e + 1]);
         }
@@ -442,7 +443,7 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
         for (int r = 0; r < 4; ++r) {
             const int e = r & 1, d = ks * 16 + 2 * t + (r >> 1) * 8;
             const float2 v = *reinterpret_cast<const float2*>(a.q + ((size_t) rrow[e] * sh.n_head + rhead[e]) * HD + d);
-            const __half2 hi = __floats2half2_rn(v.x * kLog2e, v.y * kLog2e);
+            const __half2 hi = __floats2half2_rn(v.x, v.y);
             qf[ks][r] = rok[e] ? *reinterpret_cast<const unsigned*>(&hi) : 0u;
         }
     if (has_shared) {

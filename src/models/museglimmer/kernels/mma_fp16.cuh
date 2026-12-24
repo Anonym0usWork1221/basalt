@@ -22,10 +22,8 @@ __device__ __forceinline__ void add_fp16(float (&c)[4], const unsigned (&d)[2]) 
     }
 }
 
-constexpr int kScoreSteps = 1;   // the steps of 16 dims a score's fp16 sum runs over (a score is at most q_scale, far inside fp16's range)
-
-// ---- the running softmax, in fp32 and base 2
-constexpr float kLog2e = 1.4426950408889634f;   // a query's factor, so that its scores are in units of log2
+// ---- the running softmax, in fp32
+constexpr float kLog2e = 1.4426950408889634f;
 
 // 2^x, 0 under fp32's normal range
 __device__ __forceinline__ float exp2_ftz(float x) {
@@ -53,12 +51,12 @@ __device__ __forceinline__ void soft_tile(int e, const float (&v)[NK][2], float&
     float mx = -INFINITY, sum = 0.f;
 #pragma unroll
     for (int nt = 0; nt < NK; ++nt) mx = fmaxf(mx, fmaxf(v[nt][0], v[nt][1]));
-    const float mn = fmaxf(m, quad_max(mx)), corr = mn == -INFINITY ? 1.f : exp2_ftz(m - mn);
-    const float base = fmaxf(mn, -1e30f) + kOver;   // (finite, so that a row without keys yet has chances of 0)
+    const float mn = fmaxf(m, quad_max(mx)), corr = mn == -INFINITY ? 1.f : exp2_ftz((m - mn) * kLog2e);
+    const float base = __fmaf_rn(fmaxf(mn, -1e30f), kLog2e, kOver);   // (finite, so that a row without keys yet has chances of 0)
 #pragma unroll
     for (int nt = 0; nt < NK; ++nt)
 #pragma unroll
-        for (int c = 0; c < 2; ++c) sum += p[nt][c] = exp2_ftz(v[nt][c] - base);
+        for (int c = 0; c < 2; ++c) sum += p[nt][c] = exp2_ftz(__fmaf_rn(v[nt][c], kLog2e, -base));
     l = l * corr + sum;
     m = mn;
     if (__any_sync(0xffffffffu, corr != 1.f))   // a new largest score, which few tiles bring
