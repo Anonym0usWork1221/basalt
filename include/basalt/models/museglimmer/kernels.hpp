@@ -152,6 +152,7 @@ struct Attn {
     int64_t max_keys = 0;
     float* scratch = nullptr;            ///< attn_scratch_floats
     void* act = nullptr;                 ///< the gated output as the next product's bf16 rows (window_gemm.hpp)
+    bool act_fp16 = false;               ///< ... or its fp16 ones, held within wgemm::kFp16Most (wgemm::Call::fp16)
     const int32_t* tree = nullptr;       ///< the rows' key tables [rows][kTreeSlots] (kTreeSlots), or null
     const uint16_t* stq_suh = nullptr;   ///< optional fused STQ attn_o input Hadamard+scale (head_dim == 128)
     uint16_t* stq_hi = nullptr;          ///< StqDecodeScratch::act_hi (tile-major, stride stq_T rows)
@@ -230,12 +231,12 @@ void embed_rows_mx8(const uint8_t* table, const int32_t* tokens, int rows, int w
                     bool norm = true);
 /// x[r] += rms(y[r]) * w (the post-sublayer norm and the residual).
 void add_norm(float* x, const float* y, const float* w, float eps, int rows, int width, void* stream);
-/// add_norm, then rms(x[r]) * w_next (eps_next) as bf16 rows of window_gemm.hpp into `act`: the bits of add_norm followed
-/// by wgemm::norm_pack, in one kernel.
+/// add_norm, then rms(x[r]) * w_next (eps_next) as bf16 (`fp16`: fp16) rows of window_gemm.hpp into `act`: the bits of add_norm
+/// followed by wgemm::norm_pack, in one kernel.
 void add_norm_pack(float* x, const float* y, const float* w, float eps, const float* w_next, float eps_next, void* act, int rows,
-                   int width, void* stream);
+                   int width, void* stream, bool fp16 = false);
 /// The feed-forward's end: x = x + rms(mlp) * n_post (eps_post); with `next_w`, then the next step's input
-/// rms(x) * next_w (eps): as bf16 rows of window_gemm.hpp into `act`, or as fp32 rows into `xn`.
+/// rms(x) * next_w (eps): as bf16 rows of window_gemm.hpp into `act` (`act_fp16`: fp16 ones), or as fp32 rows into `xn`.
 struct FfnEnd {
     float* x = nullptr;
     const float* mlp = nullptr;
@@ -244,6 +245,7 @@ struct FfnEnd {
     const float* next_w = nullptr;
     void* act = nullptr;
     float* xn = nullptr;
+    bool act_fp16 = false;
 };
 void ffn_end(const FfnEnd& f, int rows, int width, void* stream);
 /// out[r][i] = cap * tanh(in[r][i] * mult / cap) for i < n: the head's rows (`ld_in` apart, its padding rows left out)

@@ -69,14 +69,16 @@ __global__ void ref_ffn_end(mg::FfnEnd f, int width) {
     const float in = 1.0f / sqrtf(ref_block_sum<kRefEnd>(ss) / (float) width + f.eps);
     for (int i = threadIdx.x; i < width; i += kRefEnd) {
         const float v = b[i] * in * f.next_w[i];
-        if (f.act) static_cast<uint16_t*>(f.act)[(size_t) r * width + i] = basalt::kernels::bf16_from_f32(v);
+        if (f.act)
+            static_cast<uint16_t*>(f.act)[(size_t) r * width + i] =
+                f.act_fp16 ? __half_as_ushort(__float2half_rn(v)) : basalt::kernels::bf16_from_f32(v);
         if (f.xn) f.xn[(size_t) r * width + i] = v;
     }
 }
 // the merge as thread 0 walking the chunks (kMaxChunks 64, chunk_len as attn_split.cuh)
 constexpr int kChunks = 64;
 __global__ void ref_merge(const float* scratch, const int32_t* pos, const float* gate, int64_t ld_gate, int n_head, int window,
-                          uint16_t* act) {
+                          uint16_t* act, bool fp16) {
     __shared__ float wt[kChunks];
     __shared__ float inv_l;
     constexpr int hd = mg::kHeadDim;
@@ -105,7 +107,8 @@ __global__ void ref_merge(const float* scratch, const int32_t* pos, const float*
         float A = 0.f;
         for (int c = 0; c < chunks; ++c) A += part[(size_t) c * hd + d] * wt[c];
         const float gt = gate[(size_t) r * ld_gate + (size_t) head * hd + d];
-        act[((size_t) r * n_head + head) * hd + d] = basalt::kernels::bf16_from_f32(A * inv_l * (1.0f / (1.0f + expf(-gt))));
+        const float o = A * inv_l * (1.0f / (1.0f + expf(-gt)));
+        act[((size_t) r * n_head + head) * hd + d] = fp16 ? __half_as_ushort(__float2half_rn(o)) : basalt::kernels::bf16_from_f32(o);
     }
 }
 
@@ -153,18 +156,20 @@ void glue(int rows, std::mt19937& g) {
     ref_add_norm<<<rows, kRef>>>(xa, dy, dw, 1e-8f, E);
     mg::add_norm(xb, dy, dw, 1e-8f, rows, E, nullptr);
     ok("add_norm", rows, xa, xb, n * 4);
-    // add_norm_pack = add_norm, then norm_pack
+    // add_norm_pack = add_norm, then norm_pack, into bf16 and into fp16 rows
     uint16_t *aa = zeros<uint16_t>(n), *ab = zeros<uint16_t>(n);
-    cudaMemcpy(xa, x0.data(), n * 4, cudaMemcpyHostToDevice);
-    cudaMemcpy(xb, x0.data(), n * 4, cudaMemcpyHostToDevice);
-    ref_add_norm<<<rows, kRef>>>(xa, dy, dw, 1e-8f, E);
-    basalt::kernels::wgemm::norm_pack(xa, dw2, 1e-5f, E, rows, aa, nullptr, nullptr);
-    mg::add_norm_pack(xb, dy, dw, 1e-8f, dw2, 1e-5f, ab, rows, E, nullptr);
-    ok("add_norm_pack x", rows, xa, xb, n * 4);
-    ok("add_norm_pack act", rows, aa, ab, n * 2);
-    // ffn_end: bf16 rows out, fp32 rows out, no next norm
+    for (const bool fp16 : {false, true}) {
+        cudaMemcpy(xa, x0.data(), n * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(xb, x0.data(), n * 4, cudaMemcpyHostToDevice);
+        ref_add_norm<<<rows, kRef>>>(xa, dy, dw, 1e-8f, E);
+        basalt::kernels::wgemm::norm_pack(xa, dw2, 1e-5f, E, rows, aa, nullptr, nullptr, fp16);
+        mg::add_norm_pack(xb, dy, dw, 1e-8f, dw2, 1e-5f, ab, rows, E, nullptr, fp16);
+        ok(fp16 ? "add_norm_pack x (fp16)" : "add_norm_pack x", rows, xa, xb, n * 4);
+        ok(fp16 ? "add_norm_pack act (fp16)" : "add_norm_pack act", rows, aa, ab, n * 2);
+    }
+    // ffn_end: bf16 rows out, fp32 rows out, no next norm, fp16 rows out
     float *na = zeros<float>(n), *nb = zeros<float>(n);
-    for (int mode = 0; mode < 3; ++mode) {
+    for (int mode = 0; mode < 4; ++mode) {
         cudaMemcpy(xa, x0.data(), n * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(xb, x0.data(), n * 4, cudaMemcpyHostToDevice);
         mg::FfnEnd fa, fb;
@@ -173,13 +178,13 @@ void glue(int rows, std::mt19937& g) {
         fa.n_post = fb.n_post = dw;
         fa.eps_post = fb.eps_post = 1e-8f;
         fa.eps = fb.eps = 1e-5f;
-        if (mode < 2) fa.next_w = fb.next_w = dw3;
-        if (mode == 0) fa.act = aa, fb.act = ab;
+        if (mode != 2) fa.next_w = fb.next_w = dw3;
+        if (mode == 0 || mode == 3) fa.act = aa, fb.act = ab, fa.act_fp16 = fb.act_fp16 = mode == 3;
         if (mode == 1) fa.xn = na, fb.xn = nb;
         ref_ffn_end<<<rows, kRefEnd, E * 4>>>(fa, E);
         mg::ffn_end(fb, rows, E, nullptr);
         ok("ffn_end x", rows, xa, xb, n * 4);
-        if (mode == 0) ok("ffn_end act", rows, aa, ab, n * 2);
+        if (mode == 0 || mode == 3) ok(mode == 0 ? "ffn_end act" : "ffn_end act (fp16)", rows, aa, ab, n * 2);
         if (mode == 1) ok("ffn_end xn", rows, na, nb, n * 4);
     }
     for (void* p : {(void*) dy, (void*) dm, (void*) dw, (void*) dw2, (void*) dw3, (void*) xa, (void*) xb, (void*) aa, (void*) ab,
@@ -221,9 +226,15 @@ void merge(int rows, int window, int pos0, mg::KvType kt, std::mt19937& g) {
     if (kt != mg::KvType::F16) a.kv.c[0].cs = a.kv.c[0].vcs = cb;
     a.max_keys = window > 0 ? window : cap;
     a.scratch = scr, a.act = ab;
-    mg::attn_decode(a, rows, nullptr);
-    ref_merge<<<rows * H, 128>>>(scr, dp, dg, H * hd, H, window, aa);
     char what[64];
+    a.act_fp16 = true;
+    mg::attn_decode(a, rows, nullptr);
+    ref_merge<<<rows * H, 128>>>(scr, dp, dg, H * hd, H, window, aa, true);
+    std::snprintf(what, sizeof what, "merge kv %d window %d pos %d (fp16)", (int) kt, window, pos0);
+    ok(what, rows, aa, ab, (size_t) rows * H * hd * 2);
+    a.act_fp16 = false;
+    mg::attn_decode(a, rows, nullptr);
+    ref_merge<<<rows * H, 128>>>(scr, dp, dg, H * hd, H, window, aa, false);
     std::snprintf(what, sizeof what, "merge kv %d window %d pos %d", (int) kt, window, pos0);
     ok(what, rows, aa, ab, (size_t) rows * H * hd * 2);
     // each row alone (a block of one row) against the call's (rows sharing a block's tiles)

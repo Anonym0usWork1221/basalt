@@ -9,7 +9,9 @@
 #include "kv_fp4.cuh"
 #include "stq_pair_common.cuh"
 #include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/fp16_within.cuh"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/window_gemm.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -239,7 +241,8 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
         stq_detail::split128_hi(v, wmax, reinterpret_cast<__half*>(a.stq_hi), a.stq_inv, 0, a.stq_r0 + r, a.stq_T,
                                 sh.n_head * hd, head, (unsigned) d);
     } else {
-        static_cast<uint16_t*>(a.act)[((size_t) r * sh.n_head + head) * hd + d] = bk::bf16_from_f32(o);
+        static_cast<uint16_t*>(a.act)[((size_t) r * sh.n_head + head) * hd + d] =
+            a.act_fp16 ? bk::fp16_within(o, bk::wgemm::kFp16Most) : bk::bf16_from_f32(o);
     }
 }
 

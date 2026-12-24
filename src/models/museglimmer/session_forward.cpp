@@ -105,7 +105,7 @@ void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
     }
 }
 
-// y [rows][m.rows], its rows `ld_y` apart, = m times the bf16 rows of `act` (window_gemm.hpp's). An 8-bit pack's matrix
+// y [rows][m.rows], its rows `ld_y` apart, = m times the rows of `act` (window_gemm.hpp's: fp16 ones, bf16 with fp16_rows() off). An 8-bit pack's matrix
 // (`ld_y` is m.rows): the rows widened to fp32 (exact), rounded to Q8_1 and multiplied on the MXFP8 decode kernel, W8A8.
 void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st) {
     if (m_.pack().mx8) {
@@ -119,6 +119,7 @@ void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int
     c.K = m.K;
     c.m[0] = {m.w, m.rows, m.scale, y, ld_y};
     c.n = 1;
+    c.fp16 = m_.fp16_rows();
     wg::gemm(c, act, rows, x.ws, st);
 }
 
@@ -139,12 +140,13 @@ void Session::adapt(const Shared& x, int l, std::initializer_list<std::pair<At, 
     if (!adapted_) return;
     std::vector<adapter::Step> steps;
     for (const auto& [at, y] : to) steps.push_back({place_of(l, at), y, ld});
-    adapter::window(*m_.adapters(), m_.device(), steps, act, adapter::Num::BF16, adapter::Num::F32, rows, x.io + 2 * x.R, x.ad_z, st);
+    adapter::window(*m_.adapters(), m_.device(), steps, act, m_.fp16_rows() ? adapter::Num::F16 : adapter::Num::BF16, adapter::Num::F32, rows,
+                    x.io + 2 * x.R, x.ad_z, st);
 }
 
 // The layers and the head over `rows` rows (tokens and positions staged): every row's final normed state into x.xn, the
 // head over the last `head` rows into `logits` ([head][V], scaled and softcapped). Every product is the release's NVFP4
-// weights against bf16 activations (A16); an 8-bit pack's are its MXFP8 weights against those rows rounded to Q8_1.
+// weights against fp16 activations (A16); an 8-bit pack's are its MXFP8 weights against those rows rounded to Q8_1.
 void Session::body(int rows, int head, float* logits, bool tree, int64_t dma_prefix) {
     Shared& x = *x_;
     const int E = g_.n_embd;
@@ -159,10 +161,10 @@ void Session::body(int rows, int head, float* logits, bool tree, int64_t dma_pre
     } else {
         embed_tokens(m_, tok, rows, x.x, stream_);
     }
-    wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
+    wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_, m_.fp16_rows());
     layers(x, 0, g_.n_layers, rows, stream_, tree, dma_prefix);
     if (head <= 0) return;
-    wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
+    wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_, m_.fp16_rows());
     const Mat& hm = m_.head();
     product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
     softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
@@ -308,7 +310,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         // on every replay. Each row still selects its own chunks from its staged position on the device.
         a.max_keys = s.window > 0 ? s.window : std::max<int64_t>(1024, m_.context());
         a.scratch = x.attn_scr;
-        a.act = x.act;
+        a.act = x.act, a.act_fp16 = m_.fp16_rows();
         a.tree = p.tree;
         if (w.stq_o.blob) {
             a.stq_suh = w.stq_o.suh();
@@ -323,7 +325,8 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         else product(x, w.o, x.tmp, E, rows, x.act, st);
         adapt(x, l, {{At::O, x.tmp}}, E, x.act, rows, st);
         // the post-attention norm and residual, then the MLP's input
-        add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
+        add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st,
+                      m_.fp16_rows());
         // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down)
         if (m_.pack().mx8) {
             mx8_mlp(x, w, rows, st);
@@ -339,7 +342,8 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             product(x, w.gate, x.gu, g_.n_ff, rows, x.act, st);
             product(x, w.up, up, g_.n_ff, rows, x.act, st);
             adapt(x, l, {{At::MlpGate, x.gu}, {At::MlpUp, up}}, g_.n_ff, x.act, rows, st);
-            bk::swiglu_bf16(x.gu, up, x.act_h, rows, g_.n_ff, g_.n_ff, st);
+            if (m_.fp16_rows()) bk::swiglu_fp16(x.gu, up, wg::kFp16Most, x.act_h, rows, g_.n_ff, g_.n_ff, st);
+            else bk::swiglu_bf16(x.gu, up, x.act_h, rows, g_.n_ff, g_.n_ff, st);
             product(x, w.down, x.mlp, E, rows, x.act_h, st);
         } else {
             wg::Call c;
@@ -350,6 +354,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             c.n = 2;
             c.epi = wg::Epilogue::SwiGLU;
             c.act_out = x.act_h;
+            c.fp16 = m_.fp16_rows();
             wg::gemm(c, x.act, rows, x.ws, st);
             if (w.stq_down.blob) stq_dense_gemm(dense_of(w.stq_down), x.act_h, true, x.mlp, E, rows, x.stq, st);
             else product(x, w.down, x.mlp, E, rows, x.act_h, st);
@@ -358,7 +363,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         FfnEnd fe;
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
         if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
-            fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
+            fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act, fe.act_fp16 = m_.fp16_rows();
         } else {
             fe.next_w = m_.output_norm(), fe.xn = x.xn;
         }
@@ -367,7 +372,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             const adapter::Step on{place_of(l, At::Stream), x.x, E};
             adapter::window(*m_.adapters(), m_.device(), {&on, 1}, x.x, adapter::Num::F32, adapter::Num::F32, rows, x.io + 2 * x.R, x.ad_z, st);
             if (fe.xn) bk::rms_norm_rows(x.x, fe.next_w, x.xn, rows, E, g_.rms_eps, st);
-            else wg::norm_pack(x.x, fe.next_w, g_.rms_eps, E, rows, x.act, nullptr, st);
+            else wg::norm_pack(x.x, fe.next_w, g_.rms_eps, E, rows, x.act, nullptr, st, m_.fp16_rows());
         }
         for (int j = 0; j < kTaps; ++j) {
             if (kTapLayers[j] != l) continue;
