@@ -4,7 +4,8 @@
 // and every slot's draft ids and confidences, must be its twin's bit for bit: the rings the batch wrote are the ones each
 // slot's own commit writes, and a block's tree does not depend on the blocks beside it in its pass. A twin's block drafted
 // alone (draft_begin) offers the same tree: its nodes marked by 2 and the chance that each is kept.
-// Needs a Muse Glimmer pack with its drafter (argument or BASALT_MUSEGLIMMER_PACK) and a GPU, --tensor two; exits 77 without them.
+// Needs a Muse Glimmer pack with its drafter (argument or BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77 without either. Pass --split
+// or --tensor after the pack to run it on two cards.
 #include "models/museglimmer/adapter.hpp"
 
 #include "basalt/kernels/logprobs.hpp"
@@ -44,10 +45,11 @@ constexpr int kSlots = 4, kDrafts = 15, kWindow = 3;
 
 int main(int argc, char** argv) {
     const char* env = std::getenv("BASALT_MUSEGLIMMER_PACK");
-    bool tensor = false;
+    bool split = false, tensor = false;
     std::string pack = env ? env : "";
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--tensor") == 0) tensor = true;
+        if (std::strcmp(argv[i], "--split") == 0) split = true;
+        else if (std::strcmp(argv[i], "--tensor") == 0) tensor = true;
         else pack = argv[i];
     }
     int devices = 0;
@@ -70,12 +72,13 @@ int main(int argc, char** argv) {
     req.sessions = 2 * kSlots;
     req.draft = true;
     req.spec = 16;
-    if (tensor) {
+    if (split || tensor) {
         if (devices < 2) {
-            std::printf("skip: --tensor needs two CUDA devices\n");
+            std::printf("skip: --split and --tensor need two CUDA devices\n");
             return 77;
         }
-        req.gpus.mode = program::GpuMode::Tensor;
+        req.gpus.mode = tensor ? program::GpuMode::Tensor : program::GpuMode::Split;
+        if (split) req.gpus.given = {0.5, 0.5};
         for (int i = 0; i < 2; ++i) {
             model::GpuCards::Card c;
             c.device = c.index = i;
