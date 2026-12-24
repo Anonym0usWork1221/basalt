@@ -582,10 +582,7 @@ int main(int argc, char** argv) {
                 const auto px = swapped_rows(h_x, rows, kWidth, 0, 63);
                 const auto p0 = swapped_rows(h_y0, rows, kWidth, 0, 63);
                 const auto p1 = swapped_rows(h_y1, rows, kWidth, 0, 63);
-                host_to_device(d_x[0], px, rows, 0, st[0], "place x0");
-                host_to_device(d_x[1], px, rows, 1, st[1], "place x1");
-                host_to_device(d_p[0], p0, rows, 0, st[0], "place p0");
-                host_to_device(d_p[1], p1, rows, 1, st[1], "place p1");
+                for (int c = 0; c < 2; ++c) host_to_device(d_x[c], px, rows, c, st[c], "place x"), host_to_device(d_p[c], c ? p1 : p0, rows, c, st[c], "place p");
                 zero_dev(d_act[0], rows, 0, st[0], "place zero act0");
                 zero_dev(d_act[1], rows, 1, st[1], "place zero act1");
                 check_cuda(cudaSetDevice(1), "dev1");
@@ -729,14 +726,8 @@ int main(int argc, char** argv) {
                 }
                 const bool x_ref_ok = x_ref.abs <= 5e-2 && x_ref.rel <= 1.5;
                 const bool x_cpu_ok = x_cpu.abs <= 1e-4 && x_cpu.rel <= 1e-2;
-                bool next_ok = true;
-                if (acts) {
-                    next_ok = n_ref.abs <= 5e-2 && n_ref.rel <= 1.5 &&
-                              n_cpu.abs <= 3e-2 && n_cpu.rel <= 2e-2;
-                } else if (mode == 2) {
-                    next_ok = n_ref.abs <= 5e-2 && n_ref.rel <= 1.5 &&
-                              n_cpu.abs <= 1e-4 && n_cpu.rel <= 1e-2;
-                }
+                const bool next_ok = !has_next || (n_ref.abs <= 5e-2 && n_ref.rel <= 1.5 && n_cpu.abs <= (acts ? 3e-2 : 1e-4) &&
+                                                   n_cpu.rel <= (acts ? 2e-2 : 1e-2));
                 const bool ok = sym && same && place && x_ref_ok && x_cpu_ok && next_ok;
                 const char* place_txt = rows == 64 ? (place ? "1" : "0") : "-";
                 const char* next_name = mode == 2 ? "xn" : fp16 ? "act (fp16)" : "act";
@@ -869,10 +860,7 @@ int main(int argc, char** argv) {
         host_to_device(d_p[0], h_y0, kMaxRows, 0, st[0], "bench p0");
         host_to_device(d_p[1], h_y1, kMaxRows, 1, st[1], "bench p1");
         host_to_device(d_act[0], h_act, kMaxRows, 0, st[0], "bench act0");
-        check_cuda(cudaSetDevice(0), "dev0");
-        check_cuda(cudaStreamSynchronize(st[0]), "sync bench0");
-        check_cuda(cudaSetDevice(1), "dev1");
-        check_cuda(cudaStreamSynchronize(st[1]), "sync bench1");
+        for (int r = 0; r < 2; ++r) check_cuda(cudaSetDevice(r), "dev"), check_cuda(cudaStreamSynchronize(st[r]), "sync bench");
 
         const auto bench_us = [&](uint32_t* err_h, int calls, int replays, auto&& launch) {
             cudaGraph_t gr[2] = {};
