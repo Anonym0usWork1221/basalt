@@ -409,7 +409,7 @@ void Session::tensor_begin(int rank, int rows) {
     Shared& x = *x_;
     const Mat& em = m_.embedding();
     embed_rows(em.w, em.scale, em.rows, x.io, rows, E, g_.rms_eps, x.x, stream_);
-    wg::norm_pack(x.x, m_.layer(0, 0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
+    wg::norm_pack(x.x, m_.layer(0, 0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_, m_.fp16_rows());
     tp_broadcast_send(x.x, x.act, rows, E, ts.decode_link[0], stream_);
 }
 
@@ -433,6 +433,7 @@ void Session::tensor_layer(int l, int rank, int rows, int64_t full_keys, bool tr
         c.K = m.K;
         c.m[0] = {m.w, m.rows, m.scale, y, E};
         c.ready = ts.ready[rank], c.ready_seq = ++ts.ready_seq[rank];
+        c.fp16 = m_.fp16_rows();
         wg::gemm(c, act, rows, x.ws, st);
         const int values = (int) (wg::early_rows(c) / 512 * 512);
         // a row's turn on the link: the early ones cross beside the product, no faster than the slower card takes them
@@ -442,7 +443,7 @@ void Session::tensor_layer(int l, int rank, int rows, int64_t full_keys, bool tr
 
     const LayerWeights& w = m_.layer(l, rank);
     const LayerShape& s = w.sh;
-    product(x, w.qgkv, x.qg, QG, rows, x.act, st);
+    product(x, w.qgkv, x.qg, QG, rows, x.act, m_.fp16_rows(), st);
     Prep p;
     p.q = x.qg, p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
     p.pos = pos;
@@ -460,7 +461,7 @@ void Session::tensor_layer(int l, int rank, int rows, int64_t full_keys, bool tr
     a.kv = p.kv;
     a.max_keys = s.window > 0 ? s.window : full_keys;
     a.scratch = x.attn_scr;
-    a.act = x.act;
+    a.act = x.act, a.act_fp16 = m_.fp16_rows();
     a.tree = p.tree;
     // The memory idles through the attention and the exchanges: they call part of the weights to come (wgemm::Ahead). Most of
     // it is for gate and up, the longest wait for memory; the products before it hardly run faster from the L2.
@@ -473,12 +474,13 @@ void Session::tensor_layer(int l, int rank, int rows, int64_t full_keys, bool tr
     mlp.n = 2;
     mlp.epi = wg::Epilogue::SwiGLU;
     mlp.act_out = x.act_h;
+    mlp.fp16 = m_.fp16_rows();
     a.ahead = wg::ahead(mlp, rows, 0, kAttnPicks);
     attn_rows(a, qd, rows, st);
 
     const TpEarly o = last(w.o, x.tmp, x.act);
     tp_allreduce_add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, link, st, o,
-                               wg::ahead(mlp, rows, kAttnPicks));
+                               wg::ahead(mlp, rows, kAttnPicks), m_.fp16_rows());
 
     wg::gemm(mlp, x.act, rows, x.ws, st);
     const TpEarly down = last(w.down, x.mlp, x.act_h);
@@ -489,10 +491,10 @@ void Session::tensor_layer(int l, int rank, int rows, int64_t full_keys, bool tr
     if (l + 1 < g_.n_layers) {
         const Mat& m = m_.layer(l + 1, rank).qgkv;
         wg::Call c;
-        c.fmt = wg::Format::Nvfp4, c.K = m.K, c.m[0] = {m.w, m.rows, m.scale, nullptr, m.rows};
+        c.fmt = wg::Format::Nvfp4, c.K = m.K, c.m[0] = {m.w, m.rows, m.scale, nullptr, m.rows}, c.fp16 = m_.fp16_rows();
         next = wg::ahead(c, rows);
         fe.next_w = m_.layer(l + 1, rank).attn_norm;
-        fe.act = x.act;
+        fe.act = x.act, fe.act_fp16 = m_.fp16_rows();
     } else if (rank == 0 || norm1) {
         fe.next_w = rank == 0 ? m_.output_norm() : ts.window.norm1;
         fe.xn = x.xn;
@@ -507,9 +509,9 @@ void Session::tensor_head(int rows, int head, float* logits) {
     if (head <= 0) return;
     Shared& x = *x_;
     const int E = g_.n_embd;
-    wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
+    wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_, m_.fp16_rows());
     const Mat& hm = m_.head();
-    product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
+    product(x, hm, x.hraw, hm.rows, head, x.act, m_.fp16_rows(), stream_);
     softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
 }
 
@@ -522,10 +524,11 @@ void Session::tensor_head_part(int rank, int rows, int head, float* logits) {
     const int E = g_.n_embd;
     const int64_t r0 = ts.window.first1, skip = r0 - (hm.rows - h1.rows), ld = rank == 0 ? r0 : h1.rows - skip;   // card 1's rows before the cut
     float* raw = rank == 0 ? x.hraw : ts.head.logits1;
-    wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, st);
+    wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, st, m_.fp16_rows());
     wg::Call c;
     c.fmt = wg::Format::Nvfp4;
     c.K = E;
+    c.fp16 = m_.fp16_rows();
     if (rank == 0) c.m[0] = {hm.w, r0, hm.scale, raw, ld, hm.w + bk::nvfp4p::scale_offset(hm.rows, hm.K)};
     else c.m[0] = {h1.w + bk::nvfp4p::scale_offset(skip, h1.K), ld, h1.scale, raw, ld,
                    h1.w + bk::nvfp4p::scale_offset(h1.rows, h1.K) + bk::nvfp4p::scale_index(skip, 0, h1.K)};

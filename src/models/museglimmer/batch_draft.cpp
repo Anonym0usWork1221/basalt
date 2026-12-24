@@ -119,7 +119,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             if (combine && end < act.size()) continue;
             const Mat& hm = m_.head();
             if (both) tensor_draft_head(packed, Rh, sh.hraw, s);
-            else product(sh, hm, sh.hraw, hm.rows, Rh, packed, s);
+            else product(sh, hm, sh.hraw, hm.rows, Rh, packed, false, s);
             // the head's plain rows score the candidates, as the release's drafter was trained (its candidate logits are
             // the head's output before the model's multiplier and softcap; those leave the model's argmax as it is, but
             // the selector's walk weighs the logprobs' spread: the plain rows accept about a third more drafts); the

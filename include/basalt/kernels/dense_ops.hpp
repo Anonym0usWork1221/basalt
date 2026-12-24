@@ -31,6 +31,8 @@ void swiglu_scaled(const float* g, const float* u, const float* sg, const float*
                    int64_t width, int64_t ld_gu, void* stream);
 /// swiglu_scaled without scales, the rows as bf16 [rows][width] (bitwise swiglu_scaled then wgemm::pack).
 void swiglu_bf16(const float* g, const float* u, void* h, int64_t rows, int64_t width, int64_t ld_gu, void* stream);
+/// The same as fp16 rows held within +-most, as a SwiGLU product with wgemm::Call::fp16 leaves them.
+void swiglu_fp16(const float* g, const float* u, float most, void* h, int64_t rows, int64_t width, int64_t ld_gu, void* stream);
 /// The SwiGLU of the packs that carry a clamp: h[i] = silu(min(g, limit)) * clamp(u, -limit, limit) (rows x width of g and
 /// u at the row stride ld_gu, h packed). A pack with no clamp for a layer leaves the model on swiglu_scaled; the clamp
 /// follows the same side of each factor as the checkpoint's own gate (the gate above, the rest below).

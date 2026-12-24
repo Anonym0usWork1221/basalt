@@ -60,30 +60,40 @@ __device__ __forceinline__ float block_sum(float v, float* red) {
     for (int i = 0; i < nw; ++i) t += red[i];
     return t;
 }
-__device__ __forceinline__ uint16_t bf16_bits(float v) { return __bfloat16_as_ushort(__float2bfloat16_rn(v)); }
+// an activation, or two, as the products take them: bf16, or fp16 (Call::fp16)
+template <bool H16> __device__ __forceinline__ uint16_t act_bits(float v) {
+    if constexpr (H16) return __half_as_ushort(__float2half_rn(v));
+    else return __bfloat16_as_ushort(__float2bfloat16_rn(v));
+}
+template <bool H16> __device__ __forceinline__ unsigned act_bits(float lo, float hi) {
+    if constexpr (H16) {
+        const __half2 h = __floats2half2_rn(lo, hi);
+        return *reinterpret_cast<const unsigned*>(&h);
+    } else {
+        const __nv_bfloat162 h = __floats2bfloat162_rn(lo, hi);
+        return *reinterpret_cast<const unsigned*>(&h);
+    }
+}
 
 // The pack kernels start their dependents at once (the products stage weights meanwhile) and wait for their inputs.
+template <bool H16>
 __global__ void __launch_bounds__(256) pack_kernel(const float* x, int64_t ld_x, int64_t K, int64_t n, uint16_t* out) {
     pdl_launch_dependents();
     pdl_wait();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const int64_t t = i / K, c = i - t * K;
-    out[i] = bf16_bits(x[t * ld_x + c]);
+    out[i] = act_bits<H16>(x[t * ld_x + c]);
 }
 
+template <bool H16>
 __global__ void __launch_bounds__(256) pack_vec4_kernel(const float4* __restrict__ x, int64_t n4, uint2* __restrict__ out) {
     pdl_launch_dependents();
     pdl_wait();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n4) return;
     const float4 v = x[i];
-    const __nv_bfloat162 a = __floats2bfloat162_rn(v.x, v.y);
-    const __nv_bfloat162 b = __floats2bfloat162_rn(v.z, v.w);
-    uint2 r;
-    r.x = *reinterpret_cast<const unsigned*>(&a);
-    r.y = *reinterpret_cast<const unsigned*>(&b);
-    out[i] = r;
+    out[i] = make_uint2(act_bits<H16>(v.x, v.y), act_bits<H16>(v.z, v.w));
 }
 
 __device__ __forceinline__ float widen(float v) { return v; }
@@ -94,6 +104,7 @@ __device__ __forceinline__ float widen(uint16_t v) { return __bfloat162float(__u
 // elements t, t + 512, ...), read back from a shared copy of the row.
 constexpr int kPackVecThreads = kPackThreads;
 constexpr int kPackVecMaxChunks = 2;   // up to 512 * 2 * 8 = 8192 elements
+template <bool H16>
 __global__ void __launch_bounds__(kPackVecThreads) norm_pack_bf16_vec8_kernel(const uint4* __restrict__ x,
                                                                               const float4* __restrict__ w, float eps,
                                                                               int64_t K, uint4* __restrict__ out,
@@ -155,16 +166,7 @@ __global__ void __launch_bounds__(kPackVecThreads) norm_pack_bf16_vec8_kernel(co
                 yr[2 * idx] = y0;
                 yr[2 * idx + 1] = y1;
             }
-            const __nv_bfloat162 c0 = __floats2bfloat162_rn(y0.x, y0.y);
-            const __nv_bfloat162 c1 = __floats2bfloat162_rn(y0.z, y0.w);
-            const __nv_bfloat162 c2 = __floats2bfloat162_rn(y1.x, y1.y);
-            const __nv_bfloat162 c3 = __floats2bfloat162_rn(y1.z, y1.w);
-            uint4 r;
-            r.x = *reinterpret_cast<const unsigned*>(&c0);
-            r.y = *reinterpret_cast<const unsigned*>(&c1);
-            r.z = *reinterpret_cast<const unsigned*>(&c2);
-            r.w = *reinterpret_cast<const unsigned*>(&c3);
-            o[idx] = r;
+            o[idx] = make_uint4(act_bits<H16>(y0.x, y0.y), act_bits<H16>(y0.z, y0.w), act_bits<H16>(y1.x, y1.y), act_bits<H16>(y1.z, y1.w));
         }
     }
 }
@@ -172,7 +174,7 @@ __global__ void __launch_bounds__(kPackVecThreads) norm_pack_bf16_vec8_kernel(co
 // A row of up to kPackHeld values a thread: its weights are read before the wait (they are constant) and its values once,
 // kept in registers for the second pass; longer rows loop.  The sums and products are rms_norm_rows' in its order.
 constexpr int kPackHeld = 16;
-template <class X, int FixedK = 0>
+template <class X, bool H16, int FixedK = 0>
 __global__ void __launch_bounds__(kPackThreads) norm_pack_kernel(const X* x, const float* __restrict__ w, float eps,
                                                                  int64_t K, uint16_t* out, float* xn) {
     static_assert(FixedK % kPackThreads == 0 && FixedK <= kPackHeld * kPackThreads);
@@ -204,7 +206,7 @@ __global__ void __launch_bounds__(kPackThreads) norm_pack_kernel(const X* x, con
             if (j < n) {
                 const float v = xv[j] * inv * wv[j];
                 if (yr) yr[tid + j * bd] = v;
-                o[tid + j * bd] = bf16_bits(v);
+                o[tid + j * bd] = act_bits<H16>(v);
             }
         return;
     }
@@ -214,7 +216,7 @@ __global__ void __launch_bounds__(kPackThreads) norm_pack_kernel(const X* x, con
     for (int64_t c = tid; c < K; c += bd) {
         const float v = widen(xr[c]) * inv * w[c];
         if (yr) yr[c] = v;
-        o[c] = bf16_bits(v);
+        o[c] = act_bits<H16>(v);
     }
 }
 
@@ -316,7 +318,7 @@ Plan plan_nvfp4(const Call& c) {
     constexpr int kLine = 128, kMaxSlices = 64;
     const bool pair = c.epi == Epilogue::SwiGLU;
     Plan p;
-    p.k = pair ? &detail::nvfp4_swiglu_wide(2, 0, c.K) : &detail::nvfp4_wide(2);
+    p.k = pair ? &detail::nvfp4_swiglu_wide(2, 0, c.K, c.fp16) : &detail::nvfp4_wide(2, c.fp16);
     int lines = 0;
     for (int i = 0; i < (pair ? 1 : c.n); ++i) lines += (int) ((c.m[i].rows + kLine - 1) / kLine);
     p.nchunks = (int) (c.K / p.k->ch);
@@ -436,7 +438,7 @@ detail::WMap code_map(const Matrix& m, int64_t K, int rs) {
 // the kernel that runs an NVFP4 call on T rows, by its 8-column tiles
 const Kernel& wide_kernel(const Call& c, int T) {
     const int nt = T > 48 ? 8 : T > 32 ? 6 : (T + 7) / 8;
-    return c.epi == Epilogue::SwiGLU ? detail::nvfp4_swiglu_wide(nt, c.m[0].rows, c.K) : detail::nvfp4_wide(nt);
+    return c.epi == Epilogue::SwiGLU ? detail::nvfp4_swiglu_wide(nt, c.m[0].rows, c.K, c.fp16) : detail::nvfp4_wide(nt, c.fp16);
 }
 
 // the workspace's rows: the call's, without the `whole` first ones of a single matrix or of each of a pair
@@ -471,40 +473,40 @@ void q8_planes(const void* blocks, int64_t rows, int64_t K, void* planes, void* 
 
 std::size_t act_bytes(int64_t K) { return (size_t) kRows * K * sizeof(uint16_t); }
 
-void pack(const float* x, int64_t ld_x, int64_t K, int T, void* act, void* stream) {
+void pack(const float* x, int64_t ld_x, int64_t K, int T, void* act, void* stream, bool fp16) {
     if (T <= 0) return;
     const int64_t n = (int64_t) T * K;
     if (ld_x == K && (K & 3) == 0 && (((uintptr_t) x | (uintptr_t) act) & 15) == 0) {
         const int64_t n4 = n >> 2;
-        launch_pdl(pack_vec4_kernel, dim3((unsigned) ((n4 + 255) / 256)), dim3(256), 0, (cudaStream_t) stream,
+        launch_pdl(fp16 ? pack_vec4_kernel<true> : pack_vec4_kernel<false>, dim3((unsigned) ((n4 + 255) / 256)), dim3(256), 0, (cudaStream_t) stream,
                    reinterpret_cast<const float4*>(x), n4, reinterpret_cast<uint2*>(act));
     } else {
-        launch_pdl(pack_kernel, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (cudaStream_t) stream, x, ld_x, K, n,
+        launch_pdl(fp16 ? pack_kernel<true> : pack_kernel<false>, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (cudaStream_t) stream, x, ld_x, K, n,
                    (uint16_t*) act);
     }
     check("window gemm: pack");
 }
 
-void norm_pack(const float* x, const float* w, float eps, int64_t K, int T, void* act, float* xn, void* stream) {
+void norm_pack(const float* x, const float* w, float eps, int64_t K, int T, void* act, float* xn, void* stream, bool fp16) {
     if (T <= 0) return;
-    launch_pdl(norm_pack_kernel<float>, dim3(T), dim3(kPackThreads), 0, (cudaStream_t) stream, x, w, eps, K, (uint16_t*) act, xn);
+    launch_pdl(fp16 ? norm_pack_kernel<float, true> : norm_pack_kernel<float, false>, dim3(T), dim3(kPackThreads), 0, (cudaStream_t) stream, x, w, eps, K, (uint16_t*) act, xn);
     check("window gemm: norm_pack");
 }
 
-void norm_pack(const uint16_t* x, const float* w, float eps, int64_t K, int T, void* act, float* xn, void* stream) {
+void norm_pack(const uint16_t* x, const float* w, float eps, int64_t K, int T, void* act, float* xn, void* stream, bool fp16) {
     if (T <= 0) return;
     // At 5120 inputs every thread can keep its ten residuals in the
     // reduction order. Skip the vector path's shared copy and reread.
     if (K == 5120) {
-        launch_pdl(norm_pack_kernel<uint16_t, 5120>, dim3(T), dim3(kPackThreads), 0, (cudaStream_t) stream, x, w, eps,
+        launch_pdl(fp16 ? norm_pack_kernel<uint16_t, true, 5120> : norm_pack_kernel<uint16_t, false, 5120>, dim3(T), dim3(kPackThreads), 0, (cudaStream_t) stream, x, w, eps,
                    K, (uint16_t*) act, xn);
     } else if ((K & 7) == 0 && K <= (int64_t) kPackVecMaxChunks * kPackVecThreads * 8 &&
         (((uintptr_t) x | (uintptr_t) w | (uintptr_t) act | (uintptr_t) xn) & 15) == 0) {
-        launch_pdl(norm_pack_bf16_vec8_kernel, dim3(T), dim3(kPackVecThreads), 0, (cudaStream_t) stream,
+        launch_pdl(fp16 ? norm_pack_bf16_vec8_kernel<true> : norm_pack_bf16_vec8_kernel<false>, dim3(T), dim3(kPackVecThreads), 0, (cudaStream_t) stream,
                    reinterpret_cast<const uint4*>(x), reinterpret_cast<const float4*>(w), eps, K,
                    reinterpret_cast<uint4*>(act), reinterpret_cast<float4*>(xn));
     } else {
-        launch_pdl(norm_pack_kernel<uint16_t>, dim3(T), dim3(kPackThreads), 0, (cudaStream_t) stream, x, w, eps, K,
+        launch_pdl(fp16 ? norm_pack_kernel<uint16_t, true> : norm_pack_kernel<uint16_t, false>, dim3(T), dim3(kPackThreads), 0, (cudaStream_t) stream, x, w, eps, K,
                    (uint16_t*) act, xn);
     }
     check("window gemm: norm_pack");
@@ -539,9 +541,9 @@ int64_t cut_rows(const Call& c, int64_t from) {
 }
 
 Ahead ahead(const Call& c, int T, int from, int to) {
-    constexpr int kMostRows = 24;
+    const int most = c.fp16 ? kRows : 24;   // wider bf16 windows wait for the tensor cores, not for memory
     Ahead a;
-    if (c.fmt != Format::Nvfp4 || c.n != (c.epi == Epilogue::SwiGLU ? 2 : 1) || c.K % 256 != 0 || T < 1 || T > kMostRows) return a;
+    if (c.fmt != Format::Nvfp4 || c.n != (c.epi == Epilogue::SwiGLU ? 2 : 1) || c.K % 256 != 0 || T < 1 || T > most) return a;
     const Plan p = plan_for(c);
     const Kernel& k = wide_kernel(c, T);
     for (int i = 0; i < c.n; ++i) {
@@ -579,6 +581,7 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
         refuse("matrices", c);
     if (c.act_out && c.epi != Epilogue::SwiGLU) refuse("bf16 rows out of a product other than SwiGLU", c);
     if (c.ready && (c.fmt != Format::Nvfp4 || c.n != 1 || c.epi != Epilogue::Store || groups > 1)) refuse("tiles marked as they come", c);
+    if (c.fp16 && c.fmt != Format::Nvfp4) refuse("fp16 rows for a format other than NVFP4", c);
     if (c.K % p.k->ch != 0) refuse("K is not a multiple of the chunk", c);
     for (int i = 0; i < c.n; ++i) {
         if (((uintptr_t) c.m[i].w & 15) != 0) refuse("unaligned matrix", c);

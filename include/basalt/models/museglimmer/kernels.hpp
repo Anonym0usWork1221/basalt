@@ -154,6 +154,7 @@ struct Attn {
     int64_t max_keys = 0;
     float* scratch = nullptr;            ///< attn_scratch_floats
     void* act = nullptr;                 ///< the gated output as the next product's bf16 rows (window_gemm.hpp)
+    bool act_fp16 = false;               ///< ... or its fp16 ones, held within wgemm::kFp16Most (wgemm::Call::fp16)
     const int32_t* tree = nullptr;       ///< the rows' key tables [rows][kTreeSlots] (kTreeSlots), or null
     const uint16_t* stq_suh = nullptr;   ///< optional fused STQ attn_o input Hadamard+scale (head_dim == 128)
     uint16_t* stq_hi = nullptr;          ///< StqDecodeScratch::act_hi (tile-major, stride stq_T rows)
@@ -236,12 +237,12 @@ void embed_rows_mx8(const uint8_t* table, const int32_t* tokens, int rows, int w
                     bool norm = true);
 /// x[r] += rms(y[r]) * w (the post-sublayer norm and the residual).
 void add_norm(float* x, const float* y, const float* w, float eps, int rows, int width, void* stream);
-/// add_norm, then rms(x[r]) * w_next (eps_next) as bf16 rows of window_gemm.hpp into `act`: the bits of add_norm followed
-/// by wgemm::norm_pack, in one kernel.
+/// add_norm, then rms(x[r]) * w_next (eps_next) as bf16 (`fp16`: fp16) rows of window_gemm.hpp into `act`: the bits of add_norm
+/// followed by wgemm::norm_pack, in one kernel.
 void add_norm_pack(float* x, const float* y, const float* w, float eps, const float* w_next, float eps_next, void* act, int rows,
-                   int width, void* stream);
+                   int width, void* stream, bool fp16 = false);
 /// The feed-forward's end: x = x + rms(mlp) * n_post (eps_post); with `next_w`, then the next step's input
-/// rms(x) * next_w (eps): as bf16 rows of window_gemm.hpp into `act`, or as fp32 rows into `xn`.
+/// rms(x) * next_w (eps): as bf16 rows of window_gemm.hpp into `act` (`act_fp16`: fp16 ones), or as fp32 rows into `xn`.
 struct FfnEnd {
     float* x = nullptr;
     const float* mlp = nullptr;
@@ -250,6 +251,7 @@ struct FfnEnd {
     const float* next_w = nullptr;
     void* act = nullptr;
     float* xn = nullptr;
+    bool act_fp16 = false;
 };
 void ffn_end(const FfnEnd& f, int rows, int width, void* stream);
 /// out[r][i] = cap * tanh(in[r][i] * mult / cap) for i < n: the head's rows (`ld_in` apart, its padding rows left out)
@@ -290,7 +292,7 @@ struct TpEarly {
     int pace_late = 0;   ///< clocks from one row's other values to the next one's, on this card's link
 };
 
-/// Rank 0's rows to rank 1: x (null: none) and the bf16 rows of the next product.
+/// Rank 0's rows to rank 1: x (null: none) and the next product's bf16 or fp16 rows.
 void tp_broadcast_send(const float* x, const void* act, int rows, int width, const TpLink& link, void* stream);
 void tp_broadcast_recv(float* x, void* act, int rows, int width, const TpLink& link, void* stream);
 /// One way only, for a sum one card needs: `y`'s rows cross packed, and the other card adds them to its own. The card that takes
@@ -301,7 +303,7 @@ void tp_partial_add(float* y, int rows, int width, const TpLink& link, void* str
 /// add_norm_pack and ffn_end over the two cards' partials, the same bits on both.
 void tp_allreduce_add_norm_pack(float* x, const float* y_local, const float* w, float eps, const float* w_next, float eps_next,
                                 void* act, int rows, int width, const TpLink& link, void* stream, const TpEarly& early = {},
-                                const basalt::kernels::wgemm::Ahead& ahead = {});
+                                const basalt::kernels::wgemm::Ahead& ahead = {}, bool fp16 = false);
 /// x += rms_norm(y0 + y1, eps) * w: y0 card 0's packed partial
 /// rows (kernels/tp_rows.hpp), y1 card 1's, both in this card's VRAM. The same bits on both.
 void tp_sum_add_norm(float* x, const uint8_t* y0, const uint8_t* y1, const float* w, float eps, int rows, int width, void* stream);

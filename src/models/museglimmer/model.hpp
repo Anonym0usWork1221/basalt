@@ -107,6 +107,9 @@ public:
     }
 
     const Pack& pack() const { return pack_; }
+    /// The decode products read fp16 rows and make their sums in fp16 (wgemm::Call::fp16): an NVFP4 pack's. A pack with STQ matrices
+    /// or MXFP8 weights keeps bf16 rows, which its other products read as well.
+    bool fp16_rows() const { return !pack_.has_stq && !pack_.mx8; }
     /// The adapters served beside the weights; null: none.
     const adapter::Bank* adapters() const { return pack_.geo.adapter_rank > 0 ? &bank_ : nullptr; }
     const float* ones() const { return ones_; }               ///< [n_embd], with an adapter on the embedding: its norm has no weight

@@ -117,7 +117,7 @@ void Session::split_main_body(int rows, bool tree, int64_t dma_prefix) {
     {
         bk::PdlScope pdl(true, true);
         embed_tokens(m_, x.io, rows, x.x, stream_);
-        wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
+        wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_, m_.fp16_rows());
         layers(x, 0, m_.cut().end(0), rows, stream_, tree, dma_prefix);
     }
     const SplitShared::Hand& h = sp.into[1];
@@ -138,9 +138,9 @@ void Session::split_head_body(int rows, int head, float* logits) {
     if (head <= 0) return;
     bk::copy_from_mapped(x.xn + (size_t) (rows - head) * E, sp.ret + (size_t) (rows - head) * E, (int64_t) head * E, stream_);
     bk::PdlScope pdl(true, true);
-    wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
+    wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_, m_.fp16_rows());
     const Mat& hm = m_.head();
-    product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
+    product(x, hm, x.hraw, hm.rows, head, x.act, m_.fp16_rows(), stream_);
     softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
 }
 

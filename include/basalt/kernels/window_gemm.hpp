@@ -33,12 +33,12 @@ void q8_planes(const void* blocks, int64_t rows, int64_t K, void* planes, void* 
 /// Bytes of a window's activations for K values per row: [16][K] bf16.
 std::size_t act_bytes(int64_t K);
 
-/// Rows 0..T-1 of x (row t at x + t * ld_x, K values) as bf16 rows in `act`.
-void pack(const float* x, int64_t ld_x, int64_t K, int T, void* act, void* stream);
+/// Rows 0..T-1 of x (row t at x + t * ld_x, K values) as bf16 rows in `act`; with `fp16` as fp16 rows, a Call::fp16 product's.
+void pack(const float* x, int64_t ld_x, int64_t K, int T, void* act, void* stream, bool fp16 = false);
 /// The RMS norm of rows 0..T-1 of x ([T][K], weights w, any offset folded) packed into `act`; with `xn` the normed fp32
 /// rows too (bitwise rms_norm_rows; the BF16 overload reads BF16 rows, a BF16 residual, widened).
-void norm_pack(const float* x, const float* w, float eps, int64_t K, int T, void* act, float* xn, void* stream);
-void norm_pack(const uint16_t* x, const float* w, float eps, int64_t K, int T, void* act, float* xn, void* stream);
+void norm_pack(const float* x, const float* w, float eps, int64_t K, int T, void* act, float* xn, void* stream, bool fp16 = false);
+void norm_pack(const uint16_t* x, const float* w, float eps, int64_t K, int T, void* act, float* xn, void* stream, bool fp16 = false);
 /// The device scratch for split-K sums (not FP8), sized with workspace_need over every call a model makes.
 struct Workspace {
     float* partial = nullptr;    // scratch for the product in flight, in the kernel's tile layout
@@ -69,6 +69,10 @@ enum class Epilogue {
 
 constexpr int kMaxMatrices = 3;
 
+/// The largest magnitude of an activation with which no sum of a Call::fp16 product can overflow: 64 products with weights of at
+/// most 6 * 448 (E2M1 times E4M3), which its kernels scale by 2^-13, stay within fp16's 65,504.
+constexpr float kFp16Most = 3118.0f;
+
 /// One call: up to three matrices of the same K and format against the same activations, one launch.
 struct Call {
     Format fmt = Format::F8;
@@ -81,6 +85,11 @@ struct Call {
     // device scope), for a kernel that takes them while the product still runs. Device memory, one word per 128 rows.
     uint32_t* ready = nullptr;
     uint32_t ready_seq = 0;
+    // NVFP4: `act` holds fp16 rows, and the sums of 64 products are made in fp16, which a GeForce card's tensor cores do at twice the
+    // rate of fp32 ones, then added up in fp32. The products are nearer the exact ones than with bf16 rows, whose activations keep 8
+    // bits, not 11 (window_gemm_fp16_parity); a row's bits are the same at every T, as ever. The rows stay within +-kFp16Most;
+    // act_out is fp16 rows then, held within it.
+    bool fp16 = false;
 };
 
 /// The device whose SM count plans every call (its K slices, so its rounding); -1 (the default): the current one.  A card

@@ -9,6 +9,7 @@
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -50,6 +51,13 @@ size_t align128(size_t n) { return (n + 127) & ~(size_t) 127; }
 double as_double(float v) { return v; }
 double as_double(double v) { return v; }
 double as_double(uint16_t v) { return bk::f32_from_bf16(v); }
+
+// a window product's rows (bf16, or fp16 with `fp16`) as fp32
+std::vector<float> widened(const std::vector<uint16_t>& act, bool fp16) {
+    std::vector<float> v(act.size());
+    for (size_t i = 0; i < v.size(); ++i) v[i] = fp16 ? __half2float(__ushort_as_half(act[i])) : bk::f32_from_bf16(act[i]);
+    return v;
+}
 
 struct Err {
     double abs = 0.0;
@@ -258,7 +266,9 @@ int beside_product(TestLinks& tl, cudaStream_t* st, std::mt19937& rng, int plan)
     static uint32_t seq = 0;
     int most_early = 0;
     wg::plan_device(plan);
-    for (const int64_t K : {(int64_t) 2048, (int64_t) 9984}) {   // the attention's output, the MLP's down
+    for (const int kind : {0, 1, 2}) {   // the attention's output, the MLP's down; it over fp16 rows, the next input in fp16 too
+        const int64_t K = kind ? 9984 : 2048;
+        const bool fp16 = kind == 2;
         uint8_t* w[2] = {};
         void* act[2] = {};
         float *y[2] = {}, *x[2] = {}, *nw[2] = {}, *next[2] = {};
@@ -276,6 +286,7 @@ int beside_product(TestLinks& tl, cudaStream_t* st, std::mt19937& rng, int plan)
             c.fmt = wg::Format::Nvfp4;
             c.K = K;
             c.m[0] = {w[r], kWidth, nullptr, y[r], kWidth};
+            c.fp16 = fp16;
             return c;
         };
         for (int r = 0; r < 2; ++r) {
@@ -303,7 +314,7 @@ int beside_product(TestLinks& tl, cudaStream_t* st, std::mt19937& rng, int plan)
             float* d_a;
             check_cuda(cudaMalloc(&d_a, h_a.size() * 4), "malloc a");
             check_cuda(cudaMemcpy(d_a, h_a.data(), h_a.size() * 4, cudaMemcpyHostToDevice), "copy a");
-            wg::pack(d_a, K, K, kMost, act[r], st[r]);
+            wg::pack(d_a, K, K, kMost, act[r], st[r], fp16);
             check_cuda(cudaStreamSynchronize(st[r]), "pack");
             cudaFree(d_a);
         }
@@ -329,7 +340,7 @@ int beside_product(TestLinks& tl, cudaStream_t* st, std::mt19937& rng, int plan)
                     wg::gemm(c, act[r], rows, ws[r], st[r]);
                     mg::TpLink link = tl.link[r];   // every other run calls weights into the L2 beside the rows
                     link.callers = t % 2 * 20, link.call_clocks = 900;
-                    mg::tp_allreduce_add_norm_pack(x[r], y[r], nw[r], 1e-6f, next[r], 1e-6f, out[r], rows, kWidth, link, st[r], e, wg::ahead(call(r), rows));
+                    mg::tp_allreduce_add_norm_pack(x[r], y[r], nw[r], 1e-6f, next[r], 1e-6f, out[r], rows, kWidth, link, st[r], e, wg::ahead(call(r), rows), fp16);
                 }
                 for (int r = 0; r < 2; ++r) {
                     check_cuda(cudaSetDevice(r), "setDevice");
@@ -345,8 +356,8 @@ int beside_product(TestLinks& tl, cudaStream_t* st, std::mt19937& rng, int plan)
                 if (!t) sym = want_x[0] == want_x[1] && want_a[0] == want_a[1] && want_x[0] != h_x;
             }
             if (!same || !sym) ++fails;
-            std::printf("%s exchange beside its product     10bit rows=%3d K=%5lld planned as card %d early values=%4d sym=%d bitwise=%d over %d runs\n",
-                        same && sym ? "ok" : "FAIL", rows, (long long) K, plan, early, sym, same, kTimes);
+            std::printf("%s exchange beside its product     10bit rows=%3d K=%5lld %s planned as card %d early values=%4d sym=%d bitwise=%d over %d runs\n",
+                        same && sym ? "ok" : "FAIL", rows, (long long) K, fp16 ? "fp16" : "bf16", plan, early, sym, same, kTimes);
         }
         for (int r = 0; r < 2; ++r) {
             cudaSetDevice(r);
@@ -524,8 +535,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 2. tp_allreduce_add_norm_pack vs add_norm_pack and the CPU reference.
-    {
+    // 2. tp_allreduce_add_norm_pack vs add_norm_pack and the CPU reference, the next input as bf16 and as fp16 rows.
+    for (const bool fp16 : {false, true}) {
         mg::TpLink links[2] = {tl.link[0], tl.link[1]};
         std::vector<float> prev_x;
         std::vector<uint16_t> prev_act;
@@ -542,13 +553,13 @@ int main(int argc, char** argv) {
             host_to_device(ref_p, h_ysum, rows, 0, st[0], "up ref p");
             zero_dev(ref_act, rows, 0, st[0], "zero ref act");
             check_cuda(cudaSetDevice(0), "dev0");
-            mg::add_norm_pack(ref_x, ref_p, d_w[0], 1e-8f, d_wn[0], 1e-5f, ref_act, rows, kWidth, st[0]);
+            mg::add_norm_pack(ref_x, ref_p, d_w[0], 1e-8f, d_wn[0], 1e-5f, ref_act, rows, kWidth, st[0], fp16);
             check_cuda(cudaSetDevice(1), "dev1");
             mg::tp_allreduce_add_norm_pack(d_x[1], d_p[1], d_w[1], 1e-8f, d_wn[1], 1e-5f, d_act[1], rows, kWidth,
-                                           links[1], st[1]);
+                                           links[1], st[1], {}, {}, fp16);
             check_cuda(cudaSetDevice(0), "dev0");
             mg::tp_allreduce_add_norm_pack(d_x[0], d_p[0], d_w[0], 1e-8f, d_wn[0], 1e-5f, d_act[0], rows, kWidth,
-                                           links[0], st[0]);
+                                           links[0], st[0], {}, {}, fp16);
             sync_both(tl.err_h);
             const std::vector<float> gx0 = device_to_host(d_x[0], rows, 0, st[0], "down x0");
             const std::vector<float> gx1 = device_to_host(d_x[1], rows, 1, st[1], "down x1");
@@ -560,8 +571,8 @@ int main(int argc, char** argv) {
             const std::vector<float> c0 = coded(h_y0, n), c1 = coded(h_y1, n);
             cpu_add_norm_pack(h_x.data(), c0.data(), c1.data(), h_w.data(), 1e-8f, h_wn.data(), 1e-5f, rows,
                               kWidth, cx, ca);
-            const Err x_ref = max_err(gx0, rx), a_ref = max_err(ga0, ra);
-            const Err x_cpu = max_err(gx0, cx), a_cpu = max_err(ga0, ca);
+            const Err x_ref = max_err(gx0, rx), a_ref = max_err(widened(ga0, fp16), widened(ra, fp16));
+            const Err x_cpu = max_err(gx0, cx), a_cpu = max_err(widened(ga0, fp16), ca);
             const bool sym = std::memcmp(gx0.data(), gx1.data(), n * sizeof(float)) == 0 &&
                              std::memcmp(ga0.data(), ga1.data(), n * sizeof(uint16_t)) == 0;
             const bool same = (prev_x.empty() || prefix_matches(gx0, prev_x)) &&
@@ -579,10 +590,10 @@ int main(int argc, char** argv) {
                 zero_dev(d_act[1], rows, 1, st[1], "place zero act1");
                 check_cuda(cudaSetDevice(1), "dev1");
                 mg::tp_allreduce_add_norm_pack(d_x[1], d_p[1], d_w[1], 1e-8f, d_wn[1], 1e-5f, d_act[1], rows, kWidth,
-                                               links[1], st[1]);
+                                               links[1], st[1], {}, {}, fp16);
                 check_cuda(cudaSetDevice(0), "dev0");
                 mg::tp_allreduce_add_norm_pack(d_x[0], d_p[0], d_w[0], 1e-8f, d_wn[0], 1e-5f, d_act[0], rows, kWidth,
-                                               links[0], st[0]);
+                                               links[0], st[0], {}, {}, fp16);
                 sync_both(tl.err_h);
                 const std::vector<float> qx = device_to_host(d_x[0], rows, 0, st[0], "down place x");
                 const std::vector<uint16_t> qa = device_to_host(d_act[0], rows, 0, st[0], "down place act");
@@ -594,9 +605,9 @@ int main(int argc, char** argv) {
             const bool a_cpu_ok = a_cpu.abs <= 3e-2 && a_cpu.rel <= 2e-2;
             const bool ok = sym && same && place && x_ref_ok && a_ref_ok && x_cpu_ok && a_cpu_ok;
             const char* place_txt = rows == 64 ? (place ? "1" : "0") : "-";
-            std::printf("%s %-28s %-4s rows=%3d sym=%d same=%d place=%s x.ref=%.2e/%.2e x.cpu=%.2e/%.2e "
+            std::printf("%s %-28s %-4s rows=%3d %s sym=%d same=%d place=%s x.ref=%.2e/%.2e x.cpu=%.2e/%.2e "
                         "act.ref=%.2e/%.2e act.cpu=%.2e/%.2e\n",
-                        ok ? "ok" : "FAIL", "tp_allreduce_add_norm_pack", "10bit", rows, (int) sym,
+                        ok ? "ok" : "FAIL", "tp_allreduce_add_norm_pack", "10bit", rows, fp16 ? "fp16" : "bf16", (int) sym,
                         (int) same, place_txt, x_ref.abs, x_ref.rel, x_cpu.abs, x_cpu.rel, a_ref.abs, a_ref.rel,
                         a_cpu.abs, a_cpu.rel);
             fails += !ok;
@@ -605,11 +616,11 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 3. tp_allreduce_ffn_end vs ffn_end and the CPU reference: no next norm, act out, xn out.
+    // 3. tp_allreduce_ffn_end vs ffn_end and the CPU reference: no next norm, act out as bf16 rows, xn out, act out as fp16 rows.
     {
         mg::TpLink links[2] = {tl.link[0], tl.link[1]};
-        for (int mode = 0; mode < 3; ++mode) {
-            const bool has_next = mode != 0;
+        for (int mode = 0; mode < 4; ++mode) {
+            const bool has_next = mode != 0, fp16 = mode == 3, acts = mode == 1 || fp16;
             std::vector<float> prev_x;
             std::vector<float> prev_xn;
             std::vector<uint16_t> prev_act;
@@ -620,7 +631,7 @@ int main(int argc, char** argv) {
                 host_to_device(d_x[1], h_x, rows, 1, st[1], "up x1");
                 host_to_device(d_p[0], h_y0, rows, 0, st[0], "up p0");
                 host_to_device(d_p[1], h_y1, rows, 1, st[1], "up p1");
-                if (mode == 1) {
+                if (acts) {
                     zero_dev(d_act[0], rows, 0, st[0], "zero act0");
                     zero_dev(d_act[1], rows, 1, st[1], "zero act1");
                     zero_dev(ref_act, rows, 0, st[0], "zero ref act");
@@ -635,14 +646,14 @@ int main(int argc, char** argv) {
                 mg::FfnEnd rfe;
                 rfe.x = ref_x, rfe.mlp = ref_p, rfe.n_post = d_npost[0], rfe.eps_post = 1e-8f, rfe.eps = 1e-5f;
                 if (has_next) rfe.next_w = d_nextw[0];
-                if (mode == 1) rfe.act = ref_act;
+                if (acts) rfe.act = ref_act, rfe.act_fp16 = fp16;
                 if (mode == 2) rfe.xn = ref_xn;
                 mg::ffn_end(rfe, rows, kWidth, st[0]);
                 mg::FfnEnd fe0, fe1;
                 fe0.x = d_x[0], fe0.mlp = d_p[0], fe0.n_post = d_npost[0], fe0.eps_post = 1e-8f, fe0.eps = 1e-5f;
                 fe1.x = d_x[1], fe1.mlp = d_p[1], fe1.n_post = d_npost[1], fe1.eps_post = 1e-8f, fe1.eps = 1e-5f;
                 if (has_next) fe0.next_w = d_nextw[0], fe1.next_w = d_nextw[1];
-                if (mode == 1) fe0.act = d_act[0], fe1.act = d_act[1];
+                if (acts) fe0.act = d_act[0], fe1.act = d_act[1], fe0.act_fp16 = fe1.act_fp16 = fp16;
                 if (mode == 2) fe0.xn = d_xn[0], fe1.xn = d_xn[1];
                 check_cuda(cudaSetDevice(1), "dev1");
                 mg::tp_allreduce_ffn_end(fe1, rows, kWidth, links[1], st[1]);
@@ -662,12 +673,12 @@ int main(int argc, char** argv) {
                 std::vector<float> gn0, gn1, rn;
                 std::vector<uint16_t> ga0, ga1, ra;
                 Err n_ref, n_cpu;
-                if (mode == 1) {
+                if (acts) {
                     ga0 = device_to_host(d_act[0], rows, 0, st[0], "down act0");
                     ga1 = device_to_host(d_act[1], rows, 1, st[1], "down act1");
                     ra = device_to_host(ref_act, rows, 0, st[0], "down ref act");
-                    n_ref = max_err(ga0, ra);
-                    n_cpu = max_err(ga0, cnext);
+                    n_ref = max_err(widened(ga0, fp16), widened(ra, fp16));
+                    n_cpu = max_err(widened(ga0, fp16), cnext);
                     sym = sym && std::memcmp(ga0.data(), ga1.data(), n * sizeof(uint16_t)) == 0;
                     same = same && (prev_act.empty() || prefix_matches(ga0, prev_act));
                 } else if (mode == 2) {
@@ -688,7 +699,7 @@ int main(int argc, char** argv) {
                     host_to_device(d_x[1], px, rows, 1, st[1], "place x1");
                     host_to_device(d_p[0], p0, rows, 0, st[0], "place p0");
                     host_to_device(d_p[1], p1, rows, 1, st[1], "place p1");
-                    if (mode == 1) {
+                    if (acts) {
                         zero_dev(d_act[0], rows, 0, st[0], "place zero act0");
                         zero_dev(d_act[1], rows, 1, st[1], "place zero act1");
                     } else if (mode == 2) {
@@ -699,7 +710,7 @@ int main(int argc, char** argv) {
                     q0.x = d_x[0], q0.mlp = d_p[0], q0.n_post = d_npost[0], q0.eps_post = 1e-8f, q0.eps = 1e-5f;
                     q1.x = d_x[1], q1.mlp = d_p[1], q1.n_post = d_npost[1], q1.eps_post = 1e-8f, q1.eps = 1e-5f;
                     if (has_next) q0.next_w = d_nextw[0], q1.next_w = d_nextw[1];
-                    if (mode == 1) q0.act = d_act[0], q1.act = d_act[1];
+                    if (acts) q0.act = d_act[0], q1.act = d_act[1], q0.act_fp16 = q1.act_fp16 = fp16;
                     if (mode == 2) q0.xn = d_xn[0], q1.xn = d_xn[1];
                     check_cuda(cudaSetDevice(1), "dev1");
                     mg::tp_allreduce_ffn_end(q1, rows, kWidth, links[1], st[1]);
@@ -708,7 +719,7 @@ int main(int argc, char** argv) {
                     sync_both(tl.err_h);
                     const std::vector<float> qx = device_to_host(d_x[0], rows, 0, st[0], "down place x");
                     place = permuted_matches(qx, gx0, rows, 0, 63);
-                    if (mode == 1) {
+                    if (acts) {
                         const std::vector<uint16_t> qa = device_to_host(d_act[0], rows, 0, st[0], "down place act");
                         place = place && permuted_matches(qa, ga0, rows, 0, 63);
                     } else if (mode == 2) {
@@ -719,7 +730,7 @@ int main(int argc, char** argv) {
                 const bool x_ref_ok = x_ref.abs <= 5e-2 && x_ref.rel <= 1.5;
                 const bool x_cpu_ok = x_cpu.abs <= 1e-4 && x_cpu.rel <= 1e-2;
                 bool next_ok = true;
-                if (mode == 1) {
+                if (acts) {
                     next_ok = n_ref.abs <= 5e-2 && n_ref.rel <= 1.5 &&
                               n_cpu.abs <= 3e-2 && n_cpu.rel <= 2e-2;
                 } else if (mode == 2) {
@@ -728,7 +739,7 @@ int main(int argc, char** argv) {
                 }
                 const bool ok = sym && same && place && x_ref_ok && x_cpu_ok && next_ok;
                 const char* place_txt = rows == 64 ? (place ? "1" : "0") : "-";
-                const char* next_name = mode == 1 ? "act" : "xn";
+                const char* next_name = mode == 2 ? "xn" : fp16 ? "act (fp16)" : "act";
                 if (mode == 0) {
                     std::printf("%s %-28s %-4s rows=%3d next=none sym=%d same=%d place=%s x.ref=%.2e/%.2e "
                                 "x.cpu=%.2e/%.2e\n",
@@ -743,7 +754,7 @@ int main(int argc, char** argv) {
                 }
                 fails += !ok;
                 prev_x = gx0;
-                if (mode == 1) prev_act = ga0;
+                if (acts) prev_act = ga0;
                 else if (mode == 2) prev_xn = gn0;
             }
         }

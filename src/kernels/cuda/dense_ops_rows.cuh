@@ -4,6 +4,7 @@
 
 #include "dense_ops_common.cuh"
 
+#include "basalt/kernels/fp16_within.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_fm.cuh"
 
@@ -89,6 +90,17 @@ __global__ void swiglu_bf16_kernel(const float* g, const float* u, uint16_t* h, 
     const int64_t r = i / width, c = i % width;
     const float gv = g[r * ld + c] * 1.0f, uv = u[r * ld + c] * 1.0f;
     h[i] = __bfloat16_as_ushort(__float2bfloat16_rn(gv / (1.0f + expf(-gv)) * uv));
+}
+
+// swiglu_bf16_kernel's values as fp16 within +-most
+__global__ void swiglu_fp16_kernel(const float* g, const float* u, float most, uint16_t* h, int64_t rows, int64_t width, int64_t ld) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * width) return;
+    const int64_t r = i / width, c = i % width;
+    const float gv = g[r * ld + c] * 1.0f, uv = u[r * ld + c] * 1.0f;
+    h[i] = fp16_within(gv / (1.0f + expf(-gv)) * uv, most);
 }
 
 __global__ void swiglu_clamped_kernel(const float* g, const float* u, float limit, float* h, int64_t rows,

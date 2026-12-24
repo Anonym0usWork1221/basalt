@@ -8,6 +8,7 @@
 #include "basalt/kernels/window_ahead.cuh"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -100,6 +101,11 @@ __device__ __forceinline__ void store_bf16x4(uint16_t* dst, int idx4, float a, f
     reinterpret_cast<uint2*>(dst)[idx4] = u;
 }
 
+__device__ __forceinline__ void store_fp16x4(uint16_t* dst, int idx4, float a, float b, float c, float d) {
+    const __half2 lo = __floats2half2_rn(a, b), hi = __floats2half2_rn(c, d);
+    reinterpret_cast<uint2*>(dst)[idx4] = make_uint2(*reinterpret_cast<const uint32_t*>(&lo), *reinterpret_cast<const uint32_t*>(&hi));
+}
+
 __device__ __forceinline__ bool wait_peer(const TpFlag* peer_flag, uint64_t gen, uint32_t* err_flag) {
     uint64_t t0 = clock64();
     while (ld_acquire_sys_u64(&peer_flag->val) < gen) {
@@ -111,7 +117,7 @@ __device__ __forceinline__ bool wait_peer(const TpFlag* peer_flag, uint64_t gen,
     return true;
 }
 
-// Rank 0 broadcasts the embedded residual x (fp32) and layer 0 attention input act (bf16) to rank 1.
+// Rank 0 broadcasts the embedded residual x (fp32) and layer 0 attention input act (its fp16 or bf16 rows) to rank 1.
 __global__ void __launch_bounds__(kTpThreads) tp_broadcast_send_kernel(const float* __restrict__ x, const uint16_t* __restrict__ act,
                                                                        int rows, int width, TpLink link) {
     bk::pdl_wait();
@@ -255,6 +261,7 @@ struct RowSum {
     float* xn = nullptr;
     TpEarly early;   // y's product may still run
     bk::wgemm::Ahead ahead;
+    bool act_fp16 = false;   // act: fp16 rows (wgemm::Call::fp16)
 };
 
 // Tile t of 128 values of every row of y is written. False when it never comes. The product still runs on this SM: the looks are
@@ -457,7 +464,8 @@ __global__ void __maxnreg__(kSumRegs) tp_sum_rows_kernel(RowSum f, int rows, int
             for (int j = 0; j < 4; ++j) {
                 const float4 v = xv[j], u = nv[j];
                 const float4 n = make_float4(v.x * in2 * u.x, v.y * in2 * u.y, v.z * in2 * u.z, v.w * in2 * u.w);
-                if (f.act) store_bf16x4(f.act + (size_t) r * width, 4 * tid + j, n.x, n.y, n.z, n.w);
+                if (f.act && f.act_fp16) store_fp16x4(f.act + (size_t) r * width, 4 * tid + j, n.x, n.y, n.z, n.w);
+                else if (f.act) store_bf16x4(f.act + (size_t) r * width, 4 * tid + j, n.x, n.y, n.z, n.w);
                 if (f.xn) reinterpret_cast<float4*>(f.xn + (size_t) r * width)[4 * tid + j] = n;
             }
         }
@@ -579,9 +587,9 @@ void tp_partial_add(float* y, int rows, int width, const TpLink& link, void* str
 
 void tp_allreduce_add_norm_pack(float* x, const float* y_local, const float* w, float eps, const float* w_next, float eps_next,
                                 void* act, int rows, int width, const TpLink& link, void* stream, const TpEarly& early,
-                                const bk::wgemm::Ahead& ahead) {
-    sum_rows("tp_allreduce_add_norm_pack", {x, y_local, w, eps, eps_next, w_next, static_cast<uint16_t*>(act), nullptr, early, ahead}, rows,
-             width, link, stream);
+                                const bk::wgemm::Ahead& ahead, bool fp16) {
+    sum_rows("tp_allreduce_add_norm_pack",
+             {x, y_local, w, eps, eps_next, w_next, static_cast<uint16_t*>(act), nullptr, early, ahead, fp16}, rows, width, link, stream);
 }
 
 void tp_sum_add_norm(float* x, const uint8_t* y0, const uint8_t* y1, const float* w, float eps, int rows, int width, void* stream) {
@@ -593,8 +601,9 @@ void tp_sum_add_norm(float* x, const uint8_t* y0, const uint8_t* y1, const float
 
 void tp_allreduce_ffn_end(const FfnEnd& f, int rows, int width, const TpLink& link, void* stream, const TpEarly& early,
                           const bk::wgemm::Ahead& ahead) {
-    sum_rows("tp_allreduce_ffn_end", {f.x, f.mlp, f.n_post, f.eps_post, f.eps, f.next_w, static_cast<uint16_t*>(f.act), f.xn, early, ahead},
-             rows, width, link, stream);
+    sum_rows("tp_allreduce_ffn_end",
+             {f.x, f.mlp, f.n_post, f.eps_post, f.eps, f.next_w, static_cast<uint16_t*>(f.act), f.xn, early, ahead, f.act_fp16}, rows, width,
+             link, stream);
 }
 
 }  // namespace basalt::models::museglimmer
