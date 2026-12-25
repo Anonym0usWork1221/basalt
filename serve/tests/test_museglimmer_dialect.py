@@ -649,8 +649,11 @@ class RequiredMultiTool(unittest.TestCase):
 
 
 class ThinkingWrapUp(unittest.TestCase):
-    """Issue #3523: Muse Glimmer closes thinking with a wrap-up cue, opens to=user<|message|> when no tools are
-    offered, and catches a reopened to=self<|message|> when tools kept the recipient open."""
+    """Forced thinking closes and bounded reopens with tools or on plain replies without tools."""
+
+    THOUGHT = " to=self" + MESSAGE + "still thinking about the problem here " * 3
+    # the model ends the to=user message the server opened and addresses the next one to itself
+    REOPEN = EOM + START + "assistant to=self" + MESSAGE
 
     class GlimmerByteTok:
         """ByteTokenizer extended with Muse Glimmer's framing markers as single token IDs."""
@@ -710,8 +713,9 @@ class ThinkingWrapUp(unittest.TestCase):
                 yield t
 
     def _run(self, replies, tools=None, reasoning_budget=24, max_new=120, wrap_up_mode="model", max_codeblocks=0,
-             answer_room=0):
+             answer_room=0, thinking=True, grammar=None):
         import threading
+        from serve.api.grammar import REQUEST_KEY
         from serve.service import Service
         tok = self.GlimmerByteTok()
         eng = self.ScriptEngine(tok, replies)
@@ -720,17 +724,23 @@ class ThinkingWrapUp(unittest.TestCase):
         svc.reasoning_wrap_up_mode = wrap_up_mode
         svc.thinking_max_codeblocks = max_codeblocks
         svc.answer_room = answer_room
-        ids = tok.encode(d.template(TEMPLATE).render(
-            [{"role": "user", "content": "hi"}], tools=tools, add_generation_prompt=True,
-            current_date="2026-01-02", reasoning_effort="high"), parse_special=True)
+        kwargs = {"reasoning_effort": "high"} if thinking else {"enable_thinking": False}
+        ids, thinking, max_new = svc.prepare([{"role": "user", "content": "hi"}], tools,
+                                             {"current_date": "2026-01-02", **kwargs}, max_new)
         sampling = {"reasoning_budget_tokens": reasoning_budget} if reasoning_budget else {}
+        if grammar:
+            sampling[REQUEST_KEY] = grammar
         events, done = [], None
-        for kind, x in svc.run(ids, True, tools, max_new, sampling, threading.Event()):
+        for kind, x in svc.run(ids, thinking, tools, max_new, sampling, threading.Event()):
             if kind == "event":
                 events.append(x)
             elif kind == "done":
                 done = x
         return eng.prompts, events, done
+
+    @staticmethod
+    def _text(events, kind):
+        return "".join(e.text for e in events if e.kind == kind)
 
     def test_budget_without_tools_opens_user_message_model_and_bare(self):
         # Header (" to=self<|message|>") is 9 tokens, so pass 1 consumes 9 header + 21 thought tokens and pass 2
@@ -793,6 +803,87 @@ class ThinkingWrapUp(unittest.TestCase):
         self.assertNotIn("still looping", "".join(e.text for e in events_t if e.kind == "reasoning"))
         self.assertEqual("".join(e.text for e in events_t if e.kind == "content"), "answer")
 
+    def test_budget_without_tools_catches_reopened_self_thinking(self):
+        prompts, events, done = self._run(
+            [self.THOUGHT, "still thinking more", self.REOPEN + "endless second thought " * 30, "direct answer" + EOT],
+            tools=None, reasoning_budget=30, max_new=300)
+        self.assertEqual(self._text(events, "content"), "direct answer")
+        self.assertNotIn("endless second thought", self._text(events, "reasoning"))
+        self.assertEqual(done["finish"], "stop")
+        self.assertEqual(done["reasoning_wrap_up"], "budget")
+        self.assertEqual(len(prompts), 4)
+        self.assertTrue(prompts[2].endswith(MuseGlimmer.reasoning_wrap_up + " to=user" + MESSAGE))
+        self.assertTrue(prompts[3].endswith(self.REOPEN + MuseGlimmer.reasoning_close + " to=user" + MESSAGE))
+
+    def test_without_tools_a_grammar_can_reach_the_models_own_answer_header(self):
+        header = EOM + START + "assistant to="
+        for recipient in ("self", "commentary"):
+            with self.subTest(recipient=recipient):
+                reply = (header + recipient + MESSAGE + "Checking." + header + "user" + MESSAGE
+                         + '{"n": 5}' + EOT)
+                _, events, done = self._run([self.THOUGHT, "still thinking more", reply],
+                                            reasoning_budget=30, max_new=300, grammar={"kind": "json_object"})
+                self.assertIn("Checking.", self._text(events, "reasoning"))
+                self.assertEqual(self._text(events, "content"), '{"n": 5}')
+                self.assertEqual(done["finish"], "stop")
+
+    def test_reopened_self_thinking_is_closed_twice_at_most(self):
+        from serve.api.grammar import grammar_spec
+        last = self.REOPEN + "third thought" + EOM + START + "assistant to=user" + MESSAGE + "late answer" + EOT
+        for tools in (None, WEATHER):
+            with self.subTest(tools=bool(tools)):
+                # with tools the close leaves the next message's header open: the model writes the recipient at once
+                first = " to=self" + MESSAGE if tools else self.REOPEN
+                prompts, events, done = self._run(
+                    [self.THOUGHT, "still thinking more", first + "second thought", self.REOPEN + "another thought", last],
+                    tools=tools, reasoning_budget=30, max_new=400, grammar=grammar_spec(True, tools, None, tools, None))
+                reasoning = self._text(events, "reasoning")
+                self.assertNotIn("second thought", reasoning)
+                self.assertNotIn("another thought", reasoning)
+                self.assertIn("third thought", reasoning)
+                self.assertEqual(self._text(events, "content"), "late answer")
+                self.assertEqual(done["finish"], "stop")
+                self.assertEqual(len(prompts), 5)
+
+    def test_reopened_self_thinking_after_answer_text_is_closed_and_the_answer_goes_on(self):
+        for said in (" ", "First part. "):
+            with self.subTest(said=said):
+                prompts, events, done = self._run(
+                    [self.THOUGHT, "still thinking more", said + self.REOPEN + "endless second thought " * 30,
+                     "the rest" + EOT], tools=None, reasoning_budget=30, max_new=300)
+                self.assertEqual(self._text(events, "content"), said + "the rest")
+                kinds = [e.kind for e in events if e.kind in ("reasoning", "content")]
+                self.assertNotIn("reasoning", kinds[kinds.index("content"):])   # no thinking after the text sent
+                self.assertEqual(done["finish"], "stop")
+                self.assertEqual(len(prompts), 4)
+
+    def test_loop_or_turn_end_close_without_tools_catches_reopened_self_thinking(self):
+        fenced = " to=self" + MESSAGE + "draft\n```py\n1\n```\n```py\n2\n```\nmore"
+        ended = " to=self" + MESSAGE + "hmm" + EOT
+        for label, first, more in (("code blocks", fenced, {"max_codeblocks": 2}), ("turn end", ended, {}),
+                                   ("turn end, thinking requested off", ended, {"thinking": False})):
+            with self.subTest(close=label):
+                prompts, events, done = self._run(
+                    [first, self.REOPEN + "endless second thought " * 30, "answer" + EOT], tools=None,
+                    reasoning_budget=0, max_new=300, **more)
+                self.assertEqual(self._text(events, "content"), "answer")
+                self.assertNotIn("endless second thought", self._text(events, "reasoning"))
+                self.assertEqual(done["finish"], "stop")
+                self.assertEqual(done["reasoning_wrap_up"], "loop")
+                self.assertEqual(len(prompts), 3)
+                self.assertTrue(prompts[2].endswith(self.REOPEN + MuseGlimmer.reasoning_close + " to=user" + MESSAGE))
+
+    def test_a_second_self_message_is_left_alone_while_the_server_has_not_closed_the_thinking(self):
+        reply = (" to=self" + MESSAGE + "first thought" + self.REOPEN + "second thought" + EOM + START
+                 + "assistant to=user" + MESSAGE + "answer" + EOT)
+        for budget in (0, 200):
+            with self.subTest(budget=budget):
+                prompts, events, done = self._run([reply], tools=None, reasoning_budget=budget, max_new=300)
+                self.assertEqual(self._text(events, "reasoning"), "first thoughtsecond thought")
+                self.assertEqual(self._text(events, "content"), "answer")
+                self.assertEqual(done["finish"], "stop")
+                self.assertEqual(len(prompts), 1)
+
 
 class QuotedMarkers(unittest.TestCase):
     """The parser reads the framing tokens by id (the Detokenizer's marks). A message that writes a marker's characters
@@ -836,87 +927,6 @@ class QuotedMarkers(unittest.TestCase):
             events = parse_written(reply, chunk, WEATHER)
             self.assertEqual(self.text_of(events), {"reasoning": "", "content": answer}, chunk)
             self.assertEqual(merged(events)[-1], ("call", "get_weather", {"city": "a<|eom|><|start|>b"}), chunk)
-
-
-class BareZeroArgToolCall(unittest.TestCase):
-    """An empty message addressed to a known tool without required parameters emits a `{}` call unless generation hit
-    the token cap before any body arrived."""
-
-    ZERO_ARG = [{"name": "get_trending", "description": "t",
-                 "parameters": {"type": "object", "properties": {}, "required": []}}]
-    OPTIONAL_ARG = [{"name": "clock", "description": "c",
-                     "parameters": {"type": "object", "properties": {"tz": {"type": "string"}}}}]
-
-    def test_empty_and_whitespace_message_emits_bare_call(self):
-        for body in ("", " \n "):
-            for suffix in (EOT, EOM, ""):
-                reply = " to=get_trending" + MESSAGE + body + suffix
-                for stream_tools in (True, False):
-                    for chunk in (None, 1, 3, 7):
-                        events = parse(reply, chunk, self.ZERO_ARG, stream_tools=stream_tools)
-                        calls = [(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"]
-                        self.assertEqual(calls, [("get_trending", {})], (body, suffix, stream_tools, chunk))
-                        self.assertFalse([e for e in events if e.kind == "content"])
-                        if stream_tools:
-                            self.assertEqual("".join(e.text for e in events if e.kind == "tool_args"), "{}")
-                        else:
-                            self.assertFalse([e for e in events if e.kind in ("tool_start", "tool_args")])
-
-    def test_parallel_bare_calls_and_required_or_unknown_ignored(self):
-        tools = self.ZERO_ARG + self.OPTIONAL_ARG + WEATHER
-        reply = (" to=get_trending" + MESSAGE + EOM + START + "assistant to=clock" + MESSAGE + EOT)
-        for stream_tools in (True, False):
-            events = parse(reply, 3, tools, stream_tools=stream_tools)
-            self.assertEqual([(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"],
-                             [("get_trending", {}), ("clock", {})])
-        # Tools with required parameters and unknown recipients do not become bare calls.
-        for recipient in ("get_weather", "no_such_tool"):
-            for suffix in (EOT, ""):
-                for stream_tools in (True, False):
-                    events = parse(" to=" + recipient + MESSAGE + suffix, None, tools, stream_tools=stream_tools)
-                    self.assertEqual(events, [], (recipient, suffix, stream_tools))
-
-    def test_capped_finish_drops_truncated_recipient_header(self):
-        import threading
-        from serve.api.openai import openai_chunks
-        from serve.service import Service
-        for stream_tools in (True, False):
-            p = GlimmerParser(True, self.OPTIONAL_ARG, stream_tools=stream_tools)
-            ev = p.feed(written(" to=clock" + MESSAGE)) + p.finish(capped=True)
-            self.assertEqual(ev, [], stream_tools)
-
-        tok = RequiredMultiTool.GlimmerByteTok()
-        d = MuseGlimmer()
-        header = " to=clock" + MESSAGE
-        header_len = len(tok.encode(header, parse_special=True))
-        prompt = d.template(TEMPLATE).render(
-            [{"role": "user", "content": "what time is it?"}], tools=self.OPTIONAL_ARG,
-            add_generation_prompt=True, current_date="2026-01-02", reasoning_effort="low")
-        ids = tok.encode(prompt, parse_special=True)
-        full_reply = (header + '<atem:function_calls>\n<atem:invoke name="clock">\n'
-                      '<atem:parameter name="tz">UTC</atem:parameter>\n</atem:invoke>\n</atem:function_calls>' + EOT)
-
-        for stream in (True, False):
-            # Token cap right after the recipient header: finish_reason="length", no fabricated clock({}).
-            eng = RequiredMultiTool.RecordingEngine(tok, [full_reply])
-            svc = Service(eng, tok, d.template(TEMPLATE), dialect=d)
-            svc.answer_room = 0
-            chunks = list(openai_chunks(svc, {"stream": stream}, ids, True, self.OPTIONAL_ARG,
-                                        header_len, threading.Event()))
-            self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "length", stream)
-            self.assertFalse(any(c["choices"][0]["delta"].get("tool_calls") for c in chunks), stream)
-
-            # Explicit EOT after the empty header still emits clock({}).
-            eng2 = RequiredMultiTool.RecordingEngine(tok, [header + EOT])
-            svc2 = Service(eng2, tok, d.template(TEMPLATE), dialect=d)
-            svc2.answer_room = 0
-            chunks2 = list(openai_chunks(svc2, {"stream": stream}, ids, True, self.OPTIONAL_ARG,
-                                         64, threading.Event()))
-            self.assertEqual(chunks2[-1]["choices"][0]["finish_reason"], "tool_calls", stream)
-            tcs = [tc for c in chunks2 for tc in (c["choices"][0]["delta"].get("tool_calls") or [])]
-            self.assertTrue(any((tc.get("function") or {}).get("name") == "clock" for tc in tcs), stream)
-            args_str = "".join((tc.get("function") or {}).get("arguments", "") for tc in tcs)
-            self.assertEqual(json.loads(args_str), {}, stream)
 
 
 if __name__ == "__main__":

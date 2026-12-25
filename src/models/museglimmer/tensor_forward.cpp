@@ -6,7 +6,7 @@
 #include "basalt/core/device.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
-#include "basalt/kernels/tp_rows.hpp"
+#include "basalt/kernels/tp_rows10.hpp"
 #include "basalt/log.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 
@@ -125,7 +125,7 @@ bool TensorShared::init_lanes(const MuseGlimmerModel& m, std::string& err) {
             event(a.packed[r]);
             for (cudaEvent_t& e : a.sent[p2p ? r : 1 - r]) event(e);   // on the card whose copy brings them in
             if (!p2p) {   // the main card also sends the embedded rows
-                const size_t row = r == 0 ? (size_t) m.geo().n_embd * sizeof(float) : bk::tp_row_bytes(m.geo().n_embd);
+                const size_t row = r == 0 ? (size_t) m.geo().n_embd * sizeof(float) : bk::tp_row10_bytes(m.geo().n_embd);
                 ok = ok && cudaStreamCreateWithFlags(&a.recv[r], cudaStreamNonBlocking) == cudaSuccess &&
                      cudaHostAlloc(&a.stage[r], (size_t) kChunk * row, cudaHostAllocPortable) == cudaSuccess;
                 for (auto& part : a.left[r])
@@ -437,7 +437,7 @@ void Session::tensor_layer(int l, int rank, int rows, int64_t full_keys, bool tr
         wg::gemm(c, act, rows, x.ws, st);
         const int values = (int) (wg::early_rows(c) / 512 * 512);
         // a row's turn on the link: the early ones cross beside the product, no faster than the slower card takes them
-        const auto turn = [](double clocks, int n) { return (int) (kTurn * clocks * (double) bk::tp_row_bytes(n)); };
+        const auto turn = [](double clocks, int n) { return (int) (kTurn * clocks * (double) bk::tp_row10_bytes(n)); };
         return TpEarly{c.ready, c.ready_seq, values, turn(std::max(ts.link_clocks[0], ts.link_clocks[1]), values), turn(ts.link_clocks[rank], E - values)};
     };
 
@@ -763,7 +763,7 @@ void Session::tensor_piece_layer(int k) {
         });
         constexpr int kTile = 256;   // tokens of a product's tile
         const int part = (n + PromptLane::kParts * kTile - 1) / (PromptLane::kParts * kTile) * kTile;
-        const size_t row = bk::tp_row_bytes(g_.n_embd);
+        const size_t row = bk::tp_row10_bytes(g_.n_embd);
         for (int r0 = 0, i = 0; r0 < n; r0 += part, ++i) {
             const int m = std::min(part, n - r0);
             each([&](int r, PromptPath& path, cudaStream_t st) { path.tensor_mlp(l, r, r0, m, st); });

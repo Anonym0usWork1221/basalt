@@ -4,7 +4,7 @@
 
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
-#include "basalt/kernels/tp_rows.cuh"
+#include "basalt/kernels/tp_rows10.cuh"
 #include "basalt/kernels/window_ahead.cuh"
 
 #include <cuda_bf16.h>
@@ -182,7 +182,7 @@ __global__ void __launch_bounds__(kTpThreads) tp_broadcast_recv_kernel(float* __
     bk::pdl_launch_dependents();
 }
 
-// A row of partial sums one way, packed (tp_rows.hpp): 16 values a thread, in 16-byte accesses over the link. The packed row lies at
+// A row of partial sums one way, packed (tp_rows10.hpp): 16 values a thread, in 16-byte accesses over the link. The packed row lies at
 // the start of its FP32 slot.
 __global__ void __launch_bounds__(kTpThreads) tp_partial_send_kernel(const float* __restrict__ y, int width, TpLink link) {
     __shared__ __align__(16) uint16_t s_scale[kTpThreads];
@@ -355,7 +355,7 @@ __global__ void __maxnreg__(kSumRegs) tp_sum_rows_kernel(RowSum f, int rows, int
     if (sends && team == 0) return;   // no early part
     if (!beside) bk::pdl_wait();
     const uint64_t gen = __nv_atomic_load_n(link.gen + r, __NV_ATOMIC_ACQUIRE, __NV_THREAD_SCOPE_DEVICE) + 1;
-    const size_t off = ((size_t) (gen & 1) * tile + r) * bk::tp_row_bytes(width);
+    const size_t off = ((size_t) (gen & 1) * tile + r) * bk::tp_row10_bytes(width);
     const int scales_at = n16 + width / 64;   // after the codes' high bits and their low ones, in 16 bytes
     uint4* tx = reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(link.tx) + off);
     const uint4* rx = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(link.rx) + off);
@@ -481,7 +481,7 @@ __global__ void __launch_bounds__(kTpThreads) tp_sum_add_norm_kernel(float* __re
                                                                      const uint8_t* __restrict__ y1, const float* __restrict__ w,
                                                                      float eps, int width) {
     const int n8 = width / 8;
-    const size_t off = (size_t) blockIdx.x * bk::tp_row_bytes(width);
+    const size_t off = (size_t) blockIdx.x * bk::tp_row10_bytes(width);
     const float4* w4 = reinterpret_cast<const float4*>(w);
     float4 wv[2 * kHeld8], yv[2 * kHeld8];
 #pragma unroll
