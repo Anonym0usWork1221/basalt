@@ -11,7 +11,8 @@ namespace basalt::models::museglimmer {
 // so a prompt's rows take the same arithmetic in one call, one call a piece, or calls cut past a chunk's first window
 // (the server's turn checkpoint). A piece read beside batch windows (r.beside, on a worker thread)
 // runs on the prompt path's stream, paced, or (a decode window's rows) on the side scratch launched direct: it shares
-// no scratch, stream or graph with the windows. A prompt-path piece that ends a drafter ring's cells or more before
+// no scratch, stream or graph with the windows. Pictures (r.images) take their tokens' places in a piece, which then runs
+// the prompt path whatever its rows. A prompt-path piece that ends a drafter ring's cells or more before
 // the read's stop (the call's last token, and the rows the request says follow it) passes the drafter by: no block
 // reaches its rows (draft_reaches), so its taps and its commit are left out and the rings start again after it. One
 // that ends before that stop gives no logits and no state but its keys and values, the rows after it being read before
@@ -42,6 +43,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     int windows = 0;
     gives_way_ = false;
     const int grid = prompt_grid(g_, m_.flags().prompt_cache_every);
+    if (r.n_images > 0) m_.encoder().release();   // the prompt path's buffers back, should a request read rows without images_done
+    std::vector<PromptPath::PictureRows> pics;    // the piece's
     int t0 = 0;
     while (t0 < r.n_tokens) {
         // Drain a chunk already started on the first card, but never start another after a stop.
@@ -63,7 +66,13 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             head_rows_ = 0;     // no logits for these rows
             continue;
         }
-        if ((at + n - 1) % grid >= kRows) {   // the prompt path
+        pics.clear();
+        for (int i = 0; i < r.n_images; ++i) {
+            const model::PrefillImageSpan& s = r.images[i];
+            const int64_t a = std::max(s.pos, at), b = std::min(s.pos + s.n_rows, at + n);
+            if (a < b) pics.push_back({(int) (a - at), (int) (b - a), s.rows + (size_t) (a - s.pos) * g_.n_embd});
+        }
+        if ((at + n - 1) % grid >= kRows || !pics.empty()) {   // the prompt path
             const bool drafted = ds_ && draft_reaches(*ds_, at, n, end);
             const bool kv_only = at + n < end;
             const int left = r.n_tokens - t0 - n;
@@ -72,7 +81,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 if (m_.cut().split())
                     split_prompt(r.tokens + t0, nullptr, n, at, drafted, kv_only, staged, next,
                                  next > 0 && ds_ && draft_reaches(*ds_, at + n, next, end), at + n + next < end);
-                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, drafted, kv_only, adapter_);
+                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, drafted, kv_only, adapter_, pics);
                 staged = next > 0;
                 if (drafted) sh_->prompt.draft_commit(*ds_, n, at, ps, staged);
                 else if (ds_) note_skip(*ds_, at, n);
@@ -86,6 +95,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
             if (cudaStreamSynchronize(ps) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
+            for (const PromptPath::PictureRows& p : pics) std::fill_n(hist_.end() - n + p.at, p.n, g_.image_token);
             head_rows_ = 0;     // no logits for these rows
         } else if (r.beside) {   // the side scratch, launched direct (a graph holds the scratch it was captured on)
             if (!sh_->side) return {model::Status::Error, "museglimmer: a chunk beside the windows of a start without them"};
