@@ -161,7 +161,7 @@ public:
             bool ok = buf(cd.x, C * 4 * n) && buf(cd.kv_dev, P * 5 * n) && buf(cd.cur, P * n) && buf(cd.normed, C * n) &&
                       buf(cd.coef_a, C * kHcCoef) && buf(cd.coef_f[0], C * kHcCoef) && buf(cd.coef_f[1], C * kHcCoef) &&
                       buf(cd.hc_ws, hc_mixes_workspace_floats(cap_)) && buf(cd.rlogits, P * (size_t) g_.n_expert) &&
-                      buf(cd.rw, P * 8) && buf(cd.ids, P * 8) && buf(cd.gate32, (size_t) g_.n_expert * n) &&
+                      buf(cd.rw, P * 8) && buf(cd.ids, P * 8) &&
                       buf(cd.q8, q8) && buf(cd.rows_all, P * (cols ? cols : 1));
             if (ok) {
                 cd.x2 = cd.kv_dev;
@@ -790,18 +790,11 @@ private:
                 const float* bias = embd ? wf(il, "exp_probs_b_vl.bias") : nullptr;
                 if (!bias) bias = wf(il, "exp_probs_b.bias");
                 const float* nx = cd.normed + (size_t) r1 * n;
-                if (Tf >= 256 && n % 32 == 0) {
-                    const DevTensor& gate = *m_.tensor(il, "ffn_gate_inp.weight");
-                    if (gate.type == 30) kernels::router_widen((const uint16_t*) gate.ptr, cd.gate32, (int64_t) g_.n_expert * (int64_t) n, st);
-                    kernels::f32_rows_dot(nx, gate.type == 30 ? cd.gate32 : (const float*) gate.ptr, cd.rlogits, Tf, g_.n_expert, (int64_t) n, st);
-                    router_select(cd.rlogits, bias, Tf, ra, cd.ids, cd.rw, st);
-                } else {
-                    route_rows(*m_.tensor(il, "ffn_gate_inp.weight"), nx, bias, Tf, ra, cd.rlogits, cd.ids, cd.rw, st);
-                }
+                route_tokens(m_, il, nx, bias, Tf, ra, cd.rlogits, cd.ids, cd.rw, st, Tf >= 256 && n % 32 == 0);
                 if (cd.ffn) {
                     if (!cd.ffn->prepare_routed(il, Tf, cd.ids, st, nx, err, cd.rw)) return fail(err);
                     for (int far = 1; far <= cd.ffn->votes_far() && (Tf >= 256 || (cd.ffn->votes_far() > 1 && Tf >= 48)) && n % 32 == 0 && il + far < n_run && m_.card_of(il + far) == card && !embd; ++far)
-                        cd.ffn->votes(il + far, far, Tf, nx, cd.rlogits, cd.gate32, st);   // lab
+                        cd.ffn->votes(il + far, far, Tf, nx, cd.rlogits, st);   // lab
                     if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);
                     if (!cd.ffn->routed(il, Tf, nx, cd.ids, cd.rw, cd.moe, st, err)) return fail(err);
                 } else {

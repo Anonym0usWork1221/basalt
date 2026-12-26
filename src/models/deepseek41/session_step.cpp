@@ -196,7 +196,7 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
             DS_CUDA(cudaEventRecord(row_ev_[0], row_st_));
         }
     }
-    route_rows(*m_.tensor(il, "ffn_gate_inp.weight"), normed_, wf(il, "exp_probs_b.bias"), T, ra, rlogits_, ids_, rw_, st);
+    route_tokens(m_, il, normed_, wf(il, "exp_probs_b.bias"), T, ra, rlogits_, ids_, rw_, st);
     if (float* to = ops_->logits_out()) copy_words(rlogits_, to, T * g_.n_expert, st);   // lab: ahead of the ids
     const bool learns = lossy_ && lossy_->learning();   // lab
     const bool chosen = learns && lossy_->route_tail_skip() > 0 && ra.prior == 0.0f && T * g_.n_used <= kernels::kRouteTailSkipMax;   // the wishes are the router's own ids

@@ -67,8 +67,9 @@ constexpr int kMxfp4 = 39;
 
 }  // namespace
 
-uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
+uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t, bool exact_bf16_router) {
     if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") return 0;
+    if (t.type == 0 && exact_bf16_router && is_router_weight(name)) return t.bytes / 2;
     return t.bytes;
 }
 
@@ -134,17 +135,11 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         d.type = t.type;
         d.bytes = t.bytes;
         d.shape = t.shape;
-        // a router gate whose F32 values are all BF16 ones goes to the card as BF16: half the room, half the reading, the same bits
-        std::vector<uint16_t> narrow;
-        if (t.type == 0 && name.find("ffn_gate_inp.weight") != std::string::npos && t.bytes % 8 == 0 && std::getenv("LAB_WIDE_GATE") == nullptr) {
-            std::vector<uint32_t> wide((size_t) (t.bytes / 4));
-            if (platform::pread_all(embd_fd_, wide.data(), t.bytes, t.offset) &&
-                std::all_of(wide.begin(), wide.end(), [](uint32_t v) { return (v & 0xffffu) == 0; })) {
-                narrow.resize(wide.size());
-                std::transform(wide.begin(), wide.end(), narrow.begin(), [](uint32_t v) { return (uint16_t) (v >> 16); });
-                d.type = 30;
-                d.bytes = t.bytes / 2;
-            }
+        // Keep BF16 routers natively in BF16 and narrow verified exact-BF16 F32 routers via Bf16High.
+        const bool narrow_router = t.type == 0 && router_bf16_.count(name) != 0;
+        if (narrow_router) {
+            d.type = 30;
+            d.bytes = t.bytes / 2;
         }
         // the card of a split runs the tensor's layer (the global tensors and the head ride with the head card)
         const int tl = model::pack_json::tensor_layer(name);
@@ -154,22 +149,13 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
             err = "out of device memory loading " + name;
             return false;
         }
-        if (!narrow.empty()) {
-            if (cudaMemcpy(d.ptr, narrow.data(), d.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
-                err = "copying " + name + " to the GPU failed";
-                return false;
-            }
-            total += d.bytes;
-            dev_.emplace(name, std::move(d));
-            continue;
-        }
         core::LoadItem it;
         it.file = dense_file;
         it.off = t.offset;
         it.bytes = t.bytes;
         it.dev = d.ptr;
         it.device = d.device;
-        it.conv = core::Conv::Copy;
+        it.conv = narrow_router ? core::Conv::Bf16High : core::Conv::Copy;
         plan.add(it);
         total += d.bytes;
         dev_.emplace(name, std::move(d));
@@ -675,6 +661,15 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     embd_fd_ = platform::open_fd_utf8(pack_.gguf_path);
     experts_fd_ = platform::open_fd_utf8(pack_.experts_range.path);
     if (embd_fd_ < 0 || experts_fd_ < 0) return {model::Status::Error, "deepseek41: cannot open " + (embd_fd_ < 0 ? pack_.gguf_path : pack_.experts_range.path)};
+    router_bf16_.clear();
+    for (const auto& [name, t] : pack_.tensors) {
+        if (t.type == 0 && is_router_weight(name)) {
+            bool exact = false;
+            if (!f32_range_is_bf16(embd_fd_, t.offset, t.bytes, exact, err))
+                return {model::Status::Error, "deepseek41: " + name + ": " + err};
+            if (exact) router_bf16_.insert(name);
+        }
+    }
     CacheFormat fmt = CacheFormat::Fp8;
     if (!req.kv.empty() && !ctxp::cache_format(req.kv, fmt)) return {model::Status::Error, "deepseek41: --kv " + req.kv + ": fp8 or fp16"};
     set_cache_format(fmt);

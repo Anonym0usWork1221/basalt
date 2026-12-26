@@ -304,7 +304,7 @@ int PrefillFfnImpl::votes_far() const {
     return n;
 }
 
-void PrefillFfnImpl::votes(int il, int ahead, int T, const float* x, float* logits, float* gate32, void* stream) {
+void PrefillFfnImpl::votes(int il, int ahead, int T, const float* x, float* logits, void* stream) {
     if (ahead == 1) votes_layer_ = -1;
     if (!tier_ || !((prompt_votes_most() > 0 && next_most() >= 0) || early_up_most() > 0) || ahead < 1 || ahead > kVotesFar) return;
     core::OnDevice here(device_);
@@ -321,8 +321,8 @@ void PrefillFfnImpl::votes(int il, int ahead, int T, const float* x, float* logi
     const DevTensor *gate = m_.tensor(il, "ffn_gate_inp.weight"), *bias = m_.tensor(il, "exp_probs_b.bias");
     if (gate == nullptr || bias == nullptr) return;
     if (ahead > 1) votes_take(ahead);   // what stands in its place goes before it is written over
-    if (gate->type == 30) kernels::router_widen((const uint16_t*) gate->ptr, gate32, (int64_t) E * (int64_t) g_.n_embd, stream);
-    kernels::f32_rows_dot(x, gate->type == 30 ? gate32 : (const float*) gate->ptr, logits, T, E, (int64_t) g_.n_embd, stream);
+    if (gate->type == 30) kernels::f32_rows_dot(x, (const uint16_t*) gate->ptr, logits, T, E, (int64_t) g_.n_embd, stream);
+    else kernels::f32_rows_dot(x, (const float*) gate->ptr, logits, T, E, (int64_t) g_.n_embd, stream);
     votes_seqs_[ahead - 1] = ++votes_seq_, votes_layers_[ahead - 1] = il;
     prompt_votes(logits, (const float*) bias->ptr, T, E, g_.n_used, prompt_power(), votes_dev_, votes_ + (size_t) (ahead - 1) * (size_t) (E + 1), votes_seq_, stream);
     if (ahead == 1) votes_layer_ = il;

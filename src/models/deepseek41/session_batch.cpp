@@ -373,7 +373,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
             ra.held = lossy_->held_tabs(il - m_.tier_lo(card_));   // its tier knows its layers from 0
             ra.prior = lossy_->route_prior();
         }
-        route_rows(*m_.tensor(il, "ffn_gate_inp.weight"), normed_, wf(il, "exp_probs_b.bias"), R, ra, rlogits_, ids_, rw_, st);
+        route_tokens(m_, il, normed_, wf(il, "exp_probs_b.bias"), R, ra, rlogits_, ids_, rw_, st);
         if (lossy_ && lossy_->route_tail_skip() > 0)
             kernels::route_tail_skip(ids_, rw_, ra.held, R * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
                                      lossy_->route_counts(), st, lossy_->learning() && ra.prior == 0.0f ? ops_->wants_out() : nullptr);   // lab: what the loader reads, as in a lone window

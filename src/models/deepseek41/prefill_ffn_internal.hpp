@@ -387,7 +387,7 @@ private:
     };
     Fresh fresh_[8];                            // [layer % 8]
     int votes_far() const override;
-    void votes(int il, int ahead, int T, const float* x, float* logits, float* gate32, void* stream) override;
+    void votes(int il, int ahead, int T, const float* x, float* logits, void* stream) override;
     void votes_take(int il);
     void guess(int il);
     bool next_open();
