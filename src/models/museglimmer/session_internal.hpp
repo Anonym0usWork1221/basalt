@@ -83,7 +83,7 @@ struct Shared {
     float* mx_gu = nullptr;                                              // the MLP's gate and up rows [2][R][n_ff]
     wg::Workspace ws;                                                    // the products' split-K sums
     StqDecodeScratch stq;                                                // dense STQ decode scratch (when pack.has_stq)
-    float* attn_scr = nullptr;
+    float* attn_scr = nullptr;                                           // on one card also hraw and draft.battn (lay_shared)
     float* hraw = nullptr;                                               // raw head rows, reused by the drafter
     float* blog = nullptr;                                               // a batch's logits [R][V], also wide lone-slot head rows
     float* blp = nullptr;                                                // shared logprob scratch for wide lone-slot windows (> kRows)
@@ -192,6 +192,9 @@ public:
     // caches) while a request's pictures are read; images_done gives it back
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
+    model::Result encode_images(const std::vector<std::vector<uint8_t>>& files,
+                                const std::function<bool(size_t, model::ImageEncoding&&)>& done) override;
+    bool batches_images() const override { return true; }
     void images_done() override;
     model::Result encode_video(const std::string& path, double fps, int max_frames,
                                const std::function<bool(const std::vector<float>& rows, int n)>& group, int& groups,
@@ -294,6 +297,9 @@ public:
 
 private:
     model::Result lend_encoder();   // session_prompt.cpp: the encoder's room from the prompt path's buffers
+    model::Result encode_large_image_pair(const std::vector<uint8_t>& first_file, const std::vector<uint8_t>& second_file,
+                                          int first_patches, int second_patches,
+                                          model::ImageEncoding& first, model::ImageEncoding& second);
     void clear_graphs();
     void evict_graphs(uint64_t keep_bucket);
     static model::Result stale() {
@@ -371,7 +377,7 @@ private:
     int64_t mirrored_ = 0;   ///< [0, mirrored_) agrees with the ordinary cache
     void split_head_body(int rows, int head, float* logits);
     void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, bool taps, bool kv_only,
-                      bool staged = false, int next = 0, bool next_taps = true, bool next_kv_only = false);
+                      bool staged = false, int next = 0, bool next_taps = false);
     bool split_sync() const;
     // [tensor] tensor_forward.cpp: two-card tensor parallelism
     bool tensor_init(std::string& err);

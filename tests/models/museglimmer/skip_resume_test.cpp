@@ -1,18 +1,18 @@
-// tests/models/museglimmer/skip_resume_test.cpp - a read stopped right after a prompt chunk that passed the drafter by
+// tests/models/museglimmer/skip_resume_test.cpp - a read stopped right after prompt chunks that passed the drafter by
 // (note_skip), then resumed by a read that stops sooner than the first one would have, against one session that reads the
-// same final prompt whole. Both then decode greedily with their own drafter (path windows on a split, a tree on one
-// card) and must give the same token ids; their draft acceptance may differ. The stop is asked for after chunk 0; a split
-// that reads a chunk ahead (split_ahead) finishes the one its first card has begun, so the read ends after chunk 1 there.
-// The resumed read's stop is put at the ring boundary of the last chunk read and one row either side: that chunk (its end
-// at E) passes the drafter by when E plus the rings' cells is at most the read's stop (draft_reaches), so at the boundary
-// B = E + cells the whole read skips it too, one row before B the whole read drafts it while the resumed one cannot, and
-// one row after B both skip it.
+// same final prompt whole, then one chunk a call, which passes nothing by. All three then decode greedily with their own
+// drafter and must give the same token ids and the same drafts: the first block after the stop reads only rows above the
+// last chunk the stopped read took. That read ends after chunk 0, or after chunk 1 on a split whose main card had started
+// that chunk already (split_ahead). The resumed read's stop is put at the ring boundary of its last chunk and one row
+// either side: a chunk passes the drafter by when its end plus the rings' cells is at most the read's stop
+// (draft_reaches), so at the boundary B = that end + cells the whole read skips it too, one row before B the whole read
+// drafts it while the resumed one cannot, and one row after B both skip it.
 // Needs a Muse Glimmer pack with its drafter (argument or BASALT_MUSEGLIMMER_PACK) and a GPU (two for the split); a
 // token file (comma-separated ids, data/bench/museglimmer/prefill.ids) as the second argument gives the prompt real text,
-// else it is pseudo-random. Exits 77 without a pack or GPU.
+// else it is pseudo-random. The third argument is the KV type (nvfp4), the fourth the split's first layer on the second
+// card (36). Exits 77 without a pack or GPU.
 #include "models/museglimmer/adapter.hpp"
 #include "models/museglimmer/drafter.hpp"
-#include "models/museglimmer/model.hpp"
 #include "models/museglimmer/pack.hpp"
 
 #include "basalt/model/multi_gpu.hpp"
@@ -20,6 +20,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -51,7 +52,7 @@ constexpr int kChunk = models::museglimmer::kChunk;
 constexpr int kDrafts = 15;
 
 struct Decoded {
-    std::vector<int32_t> ids;
+    std::vector<int32_t> ids, drafts;
     long offered = 0, accepted = 0;
 };
 
@@ -84,6 +85,7 @@ Decoded spec_greedy(model::ModelSession& s, int32_t first, int64_t pos, int want
         else
             while (k < n && ids[k] == row[k]) ++k;
         for (int i = 0; i <= k; ++i) d.ids.push_back(row[i]);
+        d.drafts.insert(d.drafts.end(), ids, ids + n);
         d.offered += n;
         d.accepted += k;
         pos += k + 1;
@@ -117,9 +119,9 @@ int main(int argc, char** argv) {
         return 77;
     }
     const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
+    const std::string kv = argc > 3 ? argv[3] : "nvfp4";
+    const int cut = argc > 4 ? std::atoi(argv[4]) : 36;
     int64_t cells = 0;
-    int read_end = kChunk;   // where the stopped read ends
-    constexpr int kCut = 36;   // the benchmark's cut (main card first): layers 0-35, then 36-51
     {
         models::museglimmer::Pack pk;
         std::string perr;
@@ -128,30 +130,33 @@ int main(int argc, char** argv) {
             return 1;
         }
         cells = models::museglimmer::draft_ring_cells(pk.geo.draft);
-        models::museglimmer::CardCut cut;
-        cut.n_layers = pk.geo.n_layers;
-        cut.first = {0, kCut};
-        cut.devices = {0, 1};
-        if (devices >= 2 && models::museglimmer::split_ahead(pk, cut, true)) read_end = 2 * kChunk;
     }
     {
         program::CommonOptions o;
         o.model = pack;
+        o.kv = kv;
+        if (const auto code = a->finish_flags(o)) return *code;
+        if (cut < 1) {
+            std::fprintf(stderr, "the split's cut is a layer from 1 up\n");
+            return 2;
+        }
         if (a->planned_spec(o) == 0) {
             std::printf("skip: %s carries no drafter\n", pack.c_str());
             return 77;
         }
     }
-    const int64_t B = read_end + cells;        // the ring boundary of the last chunk read for the read's stop
     const int64_t first_stop = 3 * kChunk + cells;   // the stopped read's own stop: chunks 0, 1 and 2 pass the drafter by
     const int tokens = 256;
-    const int stops[3] = {(int) B - 1, (int) B, (int) B + 1};
 
     std::vector<int32_t> p;
     if (argc > 2) {
         std::ifstream f(argv[2]);
-        std::string tok;
-        while (std::getline(f, tok, ',')) p.push_back((int32_t) std::stol(tok));
+        std::stringstream all;
+        all << f.rdbuf();
+        std::string ids = all.str();
+        std::replace(ids.begin(), ids.end(), ',', ' ');
+        std::istringstream in(ids);
+        for (int32_t t; in >> t;) p.push_back(t);
     }
     const bool text = (int64_t) p.size() > first_stop + 1;
     if (!text) {
@@ -162,11 +167,10 @@ int main(int argc, char** argv) {
             t = 1000 + (int32_t) ((x >> 8) % 30000);
         }
     }
-    std::printf("drafter ring: %lld cells; the stopped read ends at %d; ring boundary B = %lld; first read's stop %lld; prompt %s\n",
-                (long long) cells, read_end, (long long) B, (long long) first_stop, text ? argv[2] : "pseudo-random");
+    std::printf("drafter ring: %lld cells; chunks of %d; first read's stop %lld; kv %s; prompt %s\n", (long long) cells, kChunk,
+                (long long) first_stop, kv.c_str(), text ? argv[2] : "pseudo-random");
 
     for (int c = 0; c < 3; ++c) {
-        const int64_t stop = stops[c];
         // a fresh start a case: two sessions of a 30B split leave the main card little room for more
         model::LoadRequest req;
         req.paths = {pack};
@@ -174,10 +178,10 @@ int main(int argc, char** argv) {
         req.sessions = 2;
         req.draft = true;
         req.spec = 16;
-        req.kv = "nvfp4";
+        req.kv = kv;
         if (devices >= 2) {
             req.gpus.mode = program::GpuMode::Split;
-            req.gpus.diag_cut = kCut;
+            req.gpus.diag_cut = cut;
             for (int dv = 0; dv < 2; ++dv) {
                 model::GpuCards::Card k;
                 k.device = dv;
@@ -194,29 +198,37 @@ int main(int argc, char** argv) {
         model::Started started;
         need(a->start(req, started), "start");
         check(started.sessions.size() == 2, "two sessions start");
-        std::printf("cards: %s\n", devices >= 2 ? "two, split at layer 36" : "one");
+        if (devices >= 2) std::printf("cards: two, split at layer %d\n", cut);
+        else std::printf("cards: one\n");
         model::ModelSession& resumed = *started.sessions[0];
         model::ModelSession& whole = *started.sessions[1];
         need(resumed.prepare(), "prepare");
         need(whole.prepare(), "prepare");
-        // the first read, stopped after its first progress report: its chunks passed the drafter by
+        // the first read, stopped after its first progress report: the chunks read by then passed the drafter by
         int reached = 0;
         need(read(resumed, p, 0, first_stop, [&] { return reached > 0; }, &reached), "stopped read");
-        const char* edge = stop < B ? "B - 1" : stop == B ? "B" : "B + 1";
+        const auto& m = static_cast<const models::museglimmer::MuseGlimmerModel&>(*started.model);
+        const bool ended = reached == (models::museglimmer::split_ahead(m.pack(), m.cut(), m.has_drafter()) ? 2 : 1) * kChunk;
+        check(ended, "the first read stopped after the chunks it had started (" + std::to_string(reached) + ")");
+        if (!ended) continue;
+        const int64_t B = reached + cells;   // the ring boundary of the last chunk read for the read's stop
+        const int64_t stop = B - 1 + c;
+        const char* edge = c == 0 ? "B - 1" : c == 1 ? "B" : "B + 1";
         std::printf("--- stop %lld (%s): the first read stopped at %d of %lld; its last chunk in the whole read: %s\n", (long long) stop,
-                    edge, reached, (long long) first_stop, stop < B ? "drafted (its end + cells > stop)" : "skipped");
-        check(reached == read_end, "the first read stopped at " + std::to_string(read_end) + " (" + std::to_string(reached) + ")");
+                    edge, reached, (long long) first_stop, c == 0 ? "drafted" : "skipped");
         // resumed: the rest up to the new, sooner stop; whole: the same final prompt in one read
         need(read(resumed, p, reached, stop), "resumed read");
         need(read(whole, p, 0, stop), "whole read");
         const Decoded dr = spec_greedy(resumed, p[(size_t) stop], stop, tokens);
         const Decoded dw = spec_greedy(whole, p[(size_t) stop], stop, tokens);
-        int same = 0;
-        while (same < tokens && dr.ids[(size_t) same] == dw.ids[(size_t) same]) ++same;
-        std::printf("    resumed: drafts accepted %ld of %ld | whole: %ld of %ld | first ids %d %d %d %d | identical prefix %d of %d\n",
-                    dr.accepted, dr.offered, dw.accepted, dw.offered, dr.ids[0], dr.ids[1], dr.ids[2], dr.ids[3], same, tokens);
-        check(dr.ids == dw.ids, "stop " + std::to_string(stop) + " (" + edge + "): the resumed read's " + std::to_string(tokens) +
-                                    " greedy ids are the whole read's");
+        for (int64_t at = 0; at < stop; at += kChunk) need(read(whole, p, at, std::min<int64_t>(at + kChunk, stop)), "chunk read");
+        const Decoded dc = spec_greedy(whole, p[(size_t) stop], stop, tokens);   // no chunk passed the drafter by
+        const std::string where = "stop " + std::to_string(stop) + " (" + edge + "): ";
+        std::printf("    drafts accepted: resumed %ld of %ld, whole %ld of %ld, chunk by chunk %ld of %ld | first ids %d %d %d %d\n",
+                    dr.accepted, dr.offered, dw.accepted, dw.offered, dc.accepted, dc.offered, dr.ids[0], dr.ids[1], dr.ids[2], dr.ids[3]);
+        check(dr.ids == dc.ids && dw.ids == dc.ids, where + std::to_string(tokens) + " greedy ids, the same in all three");
+        check(dr.drafts == dc.drafts, where + "the resumed read's drafts are the chunk by chunk read's");
+        check(dw.drafts == dc.drafts, where + "the whole read's drafts are the chunk by chunk read's");
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
