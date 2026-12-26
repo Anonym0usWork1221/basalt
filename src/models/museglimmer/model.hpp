@@ -29,17 +29,28 @@ namespace basalt::models::museglimmer {
 
 constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
-constexpr int kChunk = 2048;
+constexpr int kChunk = 4096;
+constexpr int kCheckpointGrid = 2048;
+/// An interval that cuts a full chunk in half keeps the smaller grid throughout the read.
+constexpr int prompt_grid(int64_t interval) {
+    return interval % kChunk ? kCheckpointGrid : kChunk;
+}
+/// The most rows of a start's prompt chunks, which its buffers and rings are sized for. Tensor mode reads two chunks at a
+/// time, so each card holds two sets of buffers: it stays on the smaller grid.
+inline int chunk_rows(const Geometry& g) { return g.tensor ? kCheckpointGrid : kChunk; }
+inline int prompt_grid(const Geometry& g, int64_t interval) { return g.tensor ? kCheckpointGrid : prompt_grid(interval); }
 
-/// A lone active DFlash session on an NVFP4 pack can use a full batch of target rows to check a lookup proposal.
-/// The neural block and the attention scratch keep their own widths. With several slots configured, wide lone-slot
-/// windows write their head rows into Shared::blog so each slot's pooled logits stay at kRows.
+/// A lone active DFlash session can check a lookup proposal in more target rows than its neural block has: a full batch on
+/// an NVFP4 pack, two blocks on an STQ pack, whose products and decode scratch grow with the rows. The neural block and the
+/// attention scratch keep their own widths. With several slots configured, an NVFP4 pack's wide lone-slot windows write
+/// their head rows into Shared::blog so each slot's pooled logits stay at kRows.
 constexpr int kLookupRows = kBatchRows;
 inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool split) {
     if (split && (req.sessions > 1 || req.gpus.cards.size() != 2 || req.gpus.diag_same || req.gpus.cards[0].device == req.gpus.cards[1].device))
         return kRows;
-    const bool nvfp4 = !pack.has_stq && !pack.mx8;   // an STQ or 8-bit pack keeps the block width
-    return req.draft && req.spec == kRows && pack.geo.draft.block == kRows && nvfp4 ? kLookupRows : kRows;
+    if (!req.draft || req.spec != kRows || pack.geo.draft.block != kRows || pack.mx8) return kRows;   // an 8-bit pack keeps the block width
+    if (pack.has_stq) return split || req.sessions > 1 ? kRows : 2 * kRows;   // an STQ pack is wider only for one slot on one card
+    return kLookupRows;
 }
 /// Rows held in each session's own pooled logits buffer: a multi-slot start routes wide lone-slot windows through
 /// Shared::blog, keeping every slot's fixed pool region at kRows.
@@ -88,7 +99,7 @@ inline bool split_ahead(const Pack& pack, const CardCut& cut, bool draft) {
     if (!draft) return true;
     int taps = 0;
     for (int l : kTapLayers) taps += l >= cut.begin(1);
-    return (taps - 1) * kChunk <= pack.geo.n_embd;
+    return (taps - 1) * chunk_rows(pack.geo) <= pack.geo.n_embd;
 }
 
 /// An NVFP4 matrix [rows][K] in planes (kernels/nvfp4_planes.hpp) and its device FP32 tensor scale; in an 8-bit pack an
@@ -136,13 +147,14 @@ inline StqDenseMat dense_of(const StqMat& m) {
     return {m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.rate_n, m.window};
 }
 
-/// One device slab holds a layer's five NVFP4 projection matrices at 4 KiB offsets, avoiding per-matrix 2 MiB rounding.
+/// One device slab holds a layer's five projection matrices (NVFP4 and/or STQ_PAIR1) at 4 KiB offsets, avoiding
+/// per-matrix 2 MiB rounding.
 struct LayerSlab {
     uint64_t off_qgkv = 0, off_o = 0, off_gate = 0, off_up = 0, off_down = 0, slab_bytes = 0;
 };
 
-LayerSlab make_layer_slab(const Geometry& g);
-bool layer_nvfp4_packable(const Pack& pack, int l);
+/// Whether layer `l`'s five projections (NVFP4 and/or STQ_PAIR1) can be packed into one device slab, and its layout.
+bool make_layer_slab(const Pack& pack, int l, LayerSlab& out);
 /// Whether a layer's gate, up and down are not all STQ or all NVFP4: an adapted MLP runs them as one format's products.
 bool mlp_formats_mixed(const Pack& pack);
 /// Each layer's device weight bytes after slab packing, shared by single-card planning and split accounting.
@@ -295,6 +307,8 @@ private:
     bool mat_host_mapped(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
     bool mat_into_dev(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, void* dev_dst, Mat& m,
                       std::string& err);
+    bool proj_mat_into_dev(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, void* dev_dst,
+                           uint64_t dst_cap, Mat& nv, StqMat& stq, std::string& err);
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
     // drafter_load.cpp
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
@@ -396,7 +410,7 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
                       bool text_split = false);
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
 /// a tile's cells never wrap.
-inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
+inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + chunk_rows(g) + 95) / 96 * 96; }
 /// A cell of a window layer (`window`) or a global one under --kv `kv`.
 inline uint64_t cell_bytes(const Geometry& g, KvType kv, bool window, int n_kv_override = 0) {
     return (uint64_t) kv_cell_bytes(layer_kv(kv, window), n_kv_override > 0 ? n_kv_override : g.n_kv, g.hd);

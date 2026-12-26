@@ -127,7 +127,7 @@ bool TensorShared::init_lanes(const MuseGlimmerModel& m, std::string& err) {
             if (!p2p) {   // the main card also sends the embedded rows
                 const size_t row = r == 0 ? (size_t) m.geo().n_embd * sizeof(float) : bk::tp_row10_bytes(m.geo().n_embd);
                 ok = ok && cudaStreamCreateWithFlags(&a.recv[r], cudaStreamNonBlocking) == cudaSuccess &&
-                     cudaHostAlloc(&a.stage[r], (size_t) kChunk * row, cudaHostAllocPortable) == cudaSuccess;
+                     cudaHostAlloc(&a.stage[r], (size_t) chunk_rows(m.geo()) * row, cudaHostAllocPortable) == cudaSuccess;
                 for (auto& part : a.left[r])
                     for (cudaEvent_t& e : part) event(e);
             }
@@ -247,7 +247,7 @@ bool TensorShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
             return false;
         }
         sh1 = std::make_unique<Shared>();
-        if (!sh1->init(m, rows, false, err, false) || !sh1->prompt.init(m, err)) {
+        if (!sh1->init(m, rows, Shared::Role::Later, err) || !sh1->prompt.init(m, err)) {
             err = "CUDA" + std::to_string(devs[1]) + ": " + err;
             return false;
         }
@@ -702,7 +702,7 @@ void Session::tensor_enter(int k, const PromptPiece& piece) {
     PromptLane& a = ts.lanes[k];
     PromptPiece& p = a.piece = piece;
     p.layer = 0;
-    p.drafted = p.drafted && ds_ && p.tokens;
+    p.drafted = p.drafted && ds_;   // a picture's rows are the drafter's context too
     if (k == 0) a.path[0] = &sh_->prompt, a.stream[0] = stream_;
     {
         const core::OnDevice on(ts.devs[0]);
@@ -837,6 +837,7 @@ int Session::tensor_read(const model::PrefillRequest& r, int t0) {
     TensorShared& ts = *sh_->tensor;
     if (cudaStreamSynchronize(stream_) != cudaSuccess || !ts.sync()) throw std::runtime_error("a card's stream failed before the prompt");
     const bool alone = r.beside || r.between;
+    const int grid = prompt_grid(g_, m_.flags().prompt_cache_every);
     const int64_t end = r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0);
     std::vector<PromptPiece> pieces;
     const auto add = [&](int t, int n) {
@@ -857,8 +858,8 @@ int Session::tensor_read(const model::PrefillRequest& r, int t0) {
     for (int t = t0; t < r.n_tokens;) {
         const auto rows_at = [&](int from) {   // of the chunk from there on; 0: decode windows read it, or there is none
             const int64_t at = r.pos + from;
-            const int n = (int) std::min<int64_t>(r.n_tokens - from, (at / kChunk + 1) * kChunk - at);
-            return n > 0 && (at + n - 1) % kChunk >= kRows ? n : 0;
+            const int n = (int) std::min<int64_t>(r.n_tokens - from, (at / grid + 1) * grid - at);
+            return n > 0 && (at + n - 1) % grid >= kRows ? n : 0;
         };
         const int n = rows_at(t);
         if (n == 0) break;
@@ -879,7 +880,7 @@ int Session::tensor_read(const model::PrefillRequest& r, int t0) {
 // A picture's rows, at most a chunk of them, read as a prompt's are.
 void Session::tensor_picture(const float* rows, int n, int64_t pos0) {
     std::vector<PromptPiece> pieces(1);
-    pieces[0].picture = rows, pieces[0].rows = n, pieces[0].pos0 = pos0;
+    pieces[0].picture = rows, pieces[0].rows = n, pieces[0].pos0 = pos0, pieces[0].drafted = ds_ != nullptr;
     tensor_pieces(pieces, [] { return false; }, [](const PromptPiece&) {});
 }
 

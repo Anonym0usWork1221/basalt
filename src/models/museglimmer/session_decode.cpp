@@ -277,7 +277,10 @@ void Session::batch_take(const model::BatchView& v, int i) {
         hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
         hist_.insert(hist_.end(), r.tokens, r.tokens + r.n_tokens);
     }
-    if (ds_ && !no_context(v) && !static_cast<Session*>(v.ss[0])->trees_) note_commit(*ds_, r.pos, r.n_tokens);   // batch_commit wrote them
+    if (ds_) {
+        if (no_context(v)) draft_reset(r.pos + r.n_tokens);   // a rewind can put these missing rows inside the old ring
+        else if (!static_cast<Session*>(v.ss[0])->trees_) note_commit(*ds_, r.pos, r.n_tokens);   // batch_commit wrote them
+    }
     head_rows_ = h;
     head_logits_ = logits_;
     head_logits1_ = logits1_;

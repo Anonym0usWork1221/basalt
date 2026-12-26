@@ -41,8 +41,33 @@ void need(const model::Result& e, const char* what) {
     }
 }
 
+// A picture's rows are the next draft's context as text is, so the draft after one may not depend on what an earlier chunk
+// left in the scratch: the text in front of the picture, then text that the picture replaces.
+void check_picture(model::ModelSession& s, int n_embd) {
+    constexpr int kText = 64, kPicture = 64;
+    int32_t text[kText], ids[2][16] = {};
+    for (int i = 0; i < kText; ++i) text[i] = 1000 + i * 37;
+    std::vector<float> picture((size_t) kPicture * n_embd);
+    for (size_t i = 0; i < picture.size(); ++i) picture[i] = (float) ((int) (i % 17) - 8) / 4;
+    float conf[2][16] = {};
+    int n[2] = {};
+    for (int k = 0; k < 2; ++k) {
+        model::PrefillRequest p;
+        p.tokens = text, p.n_tokens = p.total_tokens = kText;
+        need(s.prefill_chunk(p), "text before the picture");
+        p.pos = kText;
+        if (k == 1) need(s.prefill_chunk(p), "text the picture replaces");
+        need(s.prefill_embeddings(picture.data(), kPicture, kText, {}, {}), "picture");
+        need(s.draft_begin(text[0], kText + kPicture, 15), "draft after the picture");
+        need(s.draft_end(ids[k], conf[k], 15, n[k], {}), "draft_end after the picture");
+    }
+    check(n[0] == 15 && n[1] == 15 && std::memcmp(ids[0], ids[1], sizeof ids[0]) == 0 &&
+          std::memcmp(conf[0], conf[1], sizeof conf[0]) == 0, "the draft after a picture comes from the picture's own rows");
+}
+
 // With the same causal prefix each row must have exactly the same logits in either width, across the attention groups.
-void check_lookup(model::ModelAdapter& adapter, model::LoadRequest req) {
+// `widest`: 64 rows on an NVFP4 pack, 32 on an STQ one.
+void check_lookup(model::ModelAdapter& adapter, model::LoadRequest req, int widest) {
     req.sessions = 1;
     req.kv = "int8";
     model::Started solo;
@@ -55,9 +80,9 @@ void check_lookup(model::ModelAdapter& adapter, model::LoadRequest req) {
         check(s.window_limit(pos) == limit, "backing a neural block leaves the lookup decision unchanged");
     }
     check(s.draft_on_admission(), "the solo session can seed its first slot window");
-    check(s.max_lookup_window() == 64 && s.max_window() == 16, "solo lookup leaves the neural block unchanged");
+    check(s.max_lookup_window() == widest && s.max_window() == 16, "solo lookup leaves the neural block unchanged");
     check(!s.skip_draft_for_series(16) && !s.skip_draft_for_series(31) && s.skip_draft_for_series(32) &&
-          !s.skip_draft_for_series(63) && s.skip_draft_for_series(64),
+          !s.skip_draft_for_series(63) && s.skip_draft_for_series(64) == (widest == 64),
           "only a full wide series can replace a draft pass");
     const int vocab = solo.model->desc().n_vocab;
     std::vector<float> ref((size_t) vocab * 64), row(vocab);
@@ -72,7 +97,8 @@ void check_lookup(model::ModelAdapter& adapter, model::LoadRequest req) {
         read(pos, 16);
         for (int i = 0; i < 16; ++i) need(s.copy_logits(i, ref.data() + (size_t) (pos + i) * vocab), "copy block logits");
     }
-    for (int n : {17, 31, 32, 33, 48, 63, 64, 64}) {
+    for (int n : {17, 31, 32, 32, 33, 48, 63, 64, 64}) {
+        if (n > widest) break;
         read(0, n);
         bool exact = true;
         for (int i = 0; i < n; ++i) {
@@ -81,6 +107,7 @@ void check_lookup(model::ModelAdapter& adapter, model::LoadRequest req) {
         }
         check(exact, "every logit matches the regular blocks at lookup width " + std::to_string(n));
     }
+    check_picture(s, solo.model->desc().n_embd);
 }
 
 // Multi-slot starts reuse Shared::blog for lone-slot wide windows, cap concurrent rounds to 16 rows per slot, and keep
@@ -378,10 +405,14 @@ int main(int argc, char** argv) {
     }
     const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
     bool own_rounding = false;   // an STQ or 8-bit pack: its own rounding, not the reference drafts' NVFP4
+    int widest = 64;             // the lookup rows of a lone session; an 8-bit pack has only its block's 16
     {
         models::museglimmer::Pack pk;
         std::string perr;
-        if (models::museglimmer::open_pack(pack, pk, perr)) own_rounding = pk.has_stq || pk.mx8;
+        if (models::museglimmer::open_pack(pack, pk, perr)) {
+            own_rounding = pk.has_stq || pk.mx8;
+            widest = pk.mx8 ? 16 : pk.has_stq ? 32 : 64;
+        }
     }
     {
         program::CommonOptions o;
@@ -414,8 +445,8 @@ int main(int argc, char** argv) {
         }
         if (cudaSetDevice(0) != cudaSuccess) return 1;
     }
-    if (!own_rounding) {
-        check_lookup(*a, req);
+    if (widest > 16) check_lookup(*a, req, widest);
+    if (widest == 64) {
         check_multi_slot_lookup(*a, req);
         check_batch_trees(*a, req);
     }
@@ -490,6 +521,14 @@ int main(int argc, char** argv) {
     check(marked, "a lone block offers 15 tree nodes, each marked by 2 and its chance, the likeliest first");
     check(tn[0] > 0 && tids[0][0] == (own_rounding ? ids[0][0] : want_ids[0]), "the tree's first node is the path's first draft");
     check(tn[1] == tn[0] && std::memcmp(tids[0], tids[1], sizeof tids[0]) == 0, "the same anchor drafts the same tree bit for bit");
+    // A picture has no logits of its own, but its rows are context for the next draft, just like prompt tokens.
+    constexpr int rows = 32;
+    std::vector<float> picture((size_t) rows * started.model->desc().n_embd);
+    for (size_t i = 0; i < picture.size(); ++i) picture[i] = (float) ((int) (i % 17) - 8) / 4;
+    need(ss[0]->prefill_embeddings(picture.data(), rows, 5, {}), "picture");
+    need(ss[0]->draft_begin(next[0], 5 + rows, 15), "draft after picture");
+    need(ss[0]->draft_end(tids[0], tconf[0], 15, tn[0], {}), "draft_end after picture");
+    check(tn[0] == 15, "the drafter can start immediately after a picture");
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }

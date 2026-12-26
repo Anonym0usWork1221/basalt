@@ -74,7 +74,7 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
   which idles through the attention and, on two cards, through their exchanges: these kernels meanwhile call every other
   chunk of the MLP's weights (and of the next layer's first projection) into the L2, as much as it keeps, and the
   product reads the chunks between them from memory while it computes these. That moves reads, not results.
-- **Prompt:** chunks of up to 2,048 positions, each ending at a multiple of 2,048 (a piece that ends within its chunk's
+- **Prompt:** chunks of up to 4,096 positions, ending on a 4,096-token grid (a piece that ends within its chunk's
   first 16 rows runs as a decode window), so a prompt's rows get the same arithmetic in one call or in parts, unless a
   part ends within a chunk's first 16 rows. Every product runs W4A4 on the FP4 tensor cores: the MLP's activations
   rounded to NVFP4 with the release's static input scales (the SwiGLU and its rounding in one kernel), the attention
@@ -98,7 +98,7 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
 ## Memory
 
 Weights 14.6 GiB on the main card (26.8 GiB for an 8-bit pack). Each slot's caches: the 39 window layers keep rings of
-4,096 positions (the window and a chunk; 156 MiB with fp16 keys and values), and the 13 global layers grow with
+6,144 positions (the window and a chunk, 234 MiB with fp16 keys and values), and the 13 global layers grow with
 `--max-context`, up to 1,048,576:
 
 | `--kv` | per position (13 global layers) | a cell (a layer's keys, or values, at one position) |
@@ -118,14 +118,14 @@ quantized) and a tree window's kept path. A conversation on disk belongs to the 
 or another cut of the layers its rings would lie in another order, so it is not used there and the prompt is read again.
 
 For late corrections to a long tool result, `--late-edit-checkpoint` (off by default) saves the last complete
-2,048-token chunk boundary before the turn when it is still in the sliding rings. The boundary must cover at least
-8,192 new tokens and lie at most 2,048 tokens behind the completed read. The extra save copies the window state
+4,096-token chunk boundary before the turn when it is still in the sliding rings. The boundary must cover at least
+8,192 new tokens and lie at most 4,096 tokens behind the completed read. The extra save copies the window state
 and prefix IDs using spare checkpoint capacity. It adds no prompt stop. An edit can reuse it only when the
 whole saved prefix matches. The ordinary turn and root checkpoints have priority.
 
 This applies to single-slot text on one card with `--kv-resident host`, prompt caching enabled and no RAM or
 disk conversation tier. Automatic KV placement keeps the normal checkpoint schedule.
-A nonzero `--prompt-cache-every` takes precedence. At 2,048 that interval can stop the
+A nonzero `--prompt-cache-every` takes precedence. Intervals that fall between full chunks use a 2,048-token grid. At 2,048 that interval can stop the
 read up to four times and covers earlier edits, but skips boundaries within 1,024 tokens of the turn.
 For example, with a turn at position 66,558, the single late save can keep 65,536 and the interval ends at 63,488.
 
@@ -157,11 +157,11 @@ five layers that read the target's hidden rows at layers 1, 13, 25, 37 and 49 an
 so greedy output is the target's token for token. With the NVFP4 pack, a lone active request at `--spec 16` can check up to 32 rows of
 repeated text or up to 64 rows of a series in one pass: on one card or on two in tensor mode, including on `--max-running > 1` servers
 when no other slot is active (multi-slot rounds keep the 16-row per-slot window), and with one slot on a two-card split when both cards
-have room for the wider windows at the same layer cut. These copies stay within the KV pages a regular 16-row block would need on each
-card. On a split, a partial series leaves the choice between a repeated passage and the neural drafts to the usual policy. When a whole
-series window matches and the series fills another window, the engine skips the intervening DFlash pass. The target checks every
-proposal. A greedy copy is that wide from its start; a sampled one, or one under a grammar, keeps the regular window until a whole
-window came out as proposed.
+have room for the wider windows at the same layer cut. An STQ pack on one card with one slot checks up to 32 rows of either. These copies
+stay within the KV pages a regular 16-row block would need on each card. On a split, a partial series leaves the choice between a
+repeated passage and the neural drafts to the usual policy. When a whole series window matches and the series fills another window, the
+engine skips the intervening DFlash pass. The target checks every proposal. A greedy copy is that wide from its start; a sampled one, or
+one under a grammar, keeps the regular window until a whole window came out as proposed.
 
 ## Images and video
 
@@ -199,10 +199,13 @@ at the end of a reply. Rewinding discards the copy from the first rewritten posi
 The release NVFP4 pack runs tensor with `--gpu 0,1 --gpu-mode tensor` on exactly two cards; STQ-Trellis and 8-bit packs
 and `--kv-resident host` run on one card or with `--gpu-mode split` only. The shard is 50/50 (an explicit `--gpu-share` is refused):
 each card holds half the attention heads, KV heads and MLP width, and half of every layer's KV cache; the norms, input scales
-and the attention's output projection are whole on both cards. The embedding, head, final norm and drafter stay on the main card, but for half of the drafter's MLPs
-and of the head it scores its candidates with, which the second card holds and runs (0.86 GiB); the image encoder runs on the
-main card. Decode windows run both cards with their partial sums combined through mapped page-locked memory, and prompt chunks run
-both cards over the sharded W4A4 projections. Weights stay the pack's NVFP4, and decode stays A16. It takes the same `--kv`
+and the attention's output projection are whole on both. The embedding, head, final norm and drafter stay on the main card, but
+for half of the drafter's MLPs and of the head it scores its candidates with, which the second card holds and runs (0.86 GiB);
+the image encoder runs on the main card. Decode windows run both cards (the drafter's tree is verified over both halves) and
+prompt chunks run two at a time over the sharded W4A4 projections. They stay at 2,048 positions (and the rings at 4,096): with two
+sets of buffers on each card, 4,096 took 1.3 GiB from the KV pool and read prompts no faster. Partial sums cross as 10-bit codes with a BF16
+scale per 32 values, a prompt's attention as NVFP4 rows: straight into the other card's memory when CUDA peer access works both
+ways, through page-locked memory otherwise. Weights stay the pack's NVFP4, and decode stays A16. It takes the same `--kv`
 values (`fp16`, `int8`, `fp8` and
 `nvfp4`); the halves' partial sums meet with a different rounding, so it is not bitwise against one card. The sharded
 projections need NVFP4 tile boundaries: the heads, KV heads and MLP width must divide in half, and `n_embd`, the local query

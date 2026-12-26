@@ -41,11 +41,10 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     };
     std::vector<Block> act;
     int total = 0;
+    for (int i = 0; i < count; ++i) ss[i]->ds_->clear_offer();
     for (int i = 0; i < count; ++i) {
         Session& x = *ss[i];
         DraftState& ds = *x.ds_;
-        ds.pending = 0;
-        ds.tree_ready = false;
         if (n[i] < 1 || pos[i] < 1 || pos[i] - 1 < ds.from || pos[i] > ds.end || m_.context() - pos[i] < B) continue;
         const int room = (int) std::min<int64_t>(std::min(x.max_window(), kTreeNodes), m_.context() - pos[i]);
         const int nodes = x.history_len_ == 0 ? room : 0;
@@ -56,6 +55,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         // A batch needs only the requested places. A solo block scores all of them.
         const int drafts = std::min({B - 1, room - 1, lone ? B - 1 : n[i]});
         act.push_back({i, drafts, total, nodes});
+        note_written(ds, pos[i] + B);   // the block's own keys go into the ring
         total += drafts;
     }
     if (act.empty()) return {};
@@ -154,8 +154,6 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
                 cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) depth * 4, cudaMemcpyDeviceToHost, s);
                 cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) depth * 4, cudaMemcpyDeviceToHost, s);
             }
-            ds.pending = b.nodes > 0 ? b.nodes - 1 : b.drafts;
-            ds.tree_ready = b.nodes > 0;
         }
     }
     cudaEventRecord(sh.draft_done, s);
@@ -163,6 +161,11 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     for (size_t a = 1; a < act.size(); ++a) cudaStreamWaitEvent(ss[act[a].slot]->stream_, sh.draft_done, 0);
     std::string err;
     if (!check(err)) return {model::Status::Error, "museglimmer: the drafter: " + err};
+    for (const Block& b : act) {
+        DraftState& ds = *ss[b.slot]->ds_;
+        ds.pending = b.nodes > 0 ? b.nodes - 1 : b.drafts;
+        ds.tree_ready = b.nodes > 0;
+    }
     return {};
 }
 
