@@ -321,6 +321,12 @@ target_include_directories(idle_expiry_test PRIVATE src/program/serve)
 target_link_libraries(idle_expiry_test PRIVATE warnings)
 basalt_cpu_test(NAME idle_expiry_test COMMAND idle_expiry_test)
 set_tests_properties(idle_expiry_test PROPERTIES TIMEOUT 60)
+# idle-conversation ordering for KV pool yields: idle_yield_policy.hpp (CPU only)
+add_executable(idle_yield_policy_test tests/program/idle_yield_policy_test.cpp)
+target_include_directories(idle_yield_policy_test PRIVATE src/program/serve)
+target_link_libraries(idle_yield_policy_test PRIVATE warnings)
+basalt_cpu_test(NAME idle_yield_policy_test COMMAND idle_yield_policy_test)
+set_tests_properties(idle_yield_policy_test PROPERTIES TIMEOUT 60)
 # the stay-awake guard's sync decisions: release on SLEEP, re-acquire on WAKE, the no-op and refused paths
 # (stay_awake_sync.hpp over recording steps, CPU only)
 add_executable(stay_awake_sync_test tests/program/stay_awake_sync_test.cpp)
@@ -353,6 +359,11 @@ target_include_directories(multi_gpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/in
 target_link_libraries(multi_gpu_test PRIVATE warnings)
 basalt_cpu_test(NAME multi_gpu_test COMMAND multi_gpu_test)
 set_tests_properties(multi_gpu_test PROPERTIES TIMEOUT 60)
+add_executable(image_pair_test tests/model/image_pair_test.cpp)
+target_include_directories(image_pair_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(image_pair_test PRIVATE warnings)
+basalt_cpu_test(NAME image_pair_test COMMAND image_pair_test)
+set_tests_properties(image_pair_test PROPERTIES TIMEOUT 60)
 
 add_executable(stage_tuner_test tests/model/stage_tuner_test.cpp src/model/stage_tuner.cpp)
 target_include_directories(stage_tuner_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -364,6 +375,13 @@ target_include_directories(gpu_check_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/in
 target_link_libraries(gpu_check_test PRIVATE warnings)
 basalt_cpu_test(NAME gpu_check_test COMMAND gpu_check_test)
 set_tests_properties(gpu_check_test PROPERTIES TIMEOUT 60)
+# Tensor mode's slot and expert budget on one card (CPU only)
+add_executable(tensor_slot_budget_test tests/model/tensor_slot_budget_test.cpp)
+target_include_directories(tensor_slot_budget_test PRIVATE src/models/qwen4exp/load include)
+target_link_libraries(tensor_slot_budget_test PRIVATE warnings)
+basalt_cpu_test(NAME tensor_slot_budget_test COMMAND tensor_slot_budget_test)
+set_tests_properties(tensor_slot_budget_test PROPERTIES TIMEOUT 60)
+
 # --gpu-plan's memory section: the largest-context search, the verdict and the JSON (CPU only)
 add_executable(memory_plan_test tests/model/memory_plan_test.cpp)
 target_include_directories(memory_plan_test PRIVATE src/models/qwen4exp/load)
@@ -548,6 +566,13 @@ target_link_libraries(sfx_sync_task_test PRIVATE Threads::Threads warnings)
 basalt_embed_manifest(sfx_sync_task_test)
 basalt_cpu_test(NAME sfx_sync_task_test COMMAND sfx_sync_task_test)
 set_tests_properties(sfx_sync_task_test PROPERTIES TIMEOUT 60)
+# preemptive idle-slot eviction before cold prefill while preserving warm grace (CPU only)
+add_executable(preempt_idle_evict_test tests/program/preempt_idle_evict_test.cpp)
+target_include_directories(preempt_idle_evict_test PRIVATE src/program/serve include ${CMAKE_BINARY_DIR}/generated)
+target_link_libraries(preempt_idle_evict_test PRIVATE serve_shared warnings)
+basalt_embed_manifest(preempt_idle_evict_test)
+basalt_cpu_test(NAME preempt_idle_evict_test COMMAND preempt_idle_evict_test)
+set_tests_properties(preempt_idle_evict_test PROPERTIES TIMEOUT 60)
 set_tests_properties(protocol_lines_test PROPERTIES TIMEOUT 60)
 add_executable(auto_plan_test tests/program/auto_plan_test.cpp)
 target_link_libraries(auto_plan_test PRIVATE engine_session warnings)
@@ -565,6 +590,7 @@ add_executable(grammar_tests
   tests/program/grammar_guard_drafts_test.cpp
   tests/program/grammar_guard_calls_test.cpp
   tests/program/grammar_guard_replies_test.cpp
+  tests/program/grammar_guard_keys_test.cpp
   tests/program/grammar_schema_test.cpp
   tests/program/grammar_schema_forms_test.cpp
   tests/program/grammar_schema_pattern_test.cpp

@@ -34,13 +34,13 @@
 
 #include <array>
 #include <atomic>
-#include <thread>
 #include <cmath>
 #include <cstdint>
 #include <chrono>
 #include <functional>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace basalt::core {
@@ -269,11 +269,7 @@ public:
     void heat_plan_card(int layer, std::vector<int32_t>& in, std::vector<int32_t>& out) const;
     uint8_t* heat_take_card(int layer, int in, int out);
     /// lab (LAB_COLDEST): the expert that leaves memory for a new one: the coldest of card and RAM together, among those `free` allows. One that both hold leaves RAM first (twice).
-    struct Coldest {
-        int expert = -1;
-        bool on_card = false, twice = false;
-        float heat = 0.0f;
-    };
+    struct Coldest { int expert = -1; bool on_card = false, twice = false; float heat = 0.0f; };
     Coldest heat_coldest(int layer, const std::vector<uint8_t>& free, bool card_only) const;
     /// lab: `in` (in RAM) and `out` (on the card) change places: out's bytes go from `slot` to `place`, then in's into `slot`. False: not possible.
     bool heat_swap(int layer, int in, int out, uint8_t*& slot, uint8_t*& place);
@@ -598,6 +594,8 @@ private:
     /// The bytes of `layer`'s RAM places: the ones that hold experts, or with the free ones.
     uint64_t held_bytes(int layer) const;
     uint64_t ram_span(int layer) const;
+    /// The bytes of the RAM tier that the OS has already taken from its free RAM: host VMM is committed as it is backed.
+    uint64_t committed_ram() const;
     /// A free RAM place of `layer` for a home of `bytes` leaving a card, or -1; take_place reserves it.
     int32_t free_place(int layer, uint64_t bytes) const;
     int32_t take_place(int layer, uint64_t bytes);
@@ -770,6 +768,10 @@ private:
     int64_t cap_per_layer_ = -1;            ///< --expert-cache or the diagnostic's slots per layer, -1 when neither
 
     std::vector<core::RamAllocation> ram_allocations_;
+    uint8_t* ram_range_ = nullptr;          ///< the addresses reserved for all of them, under host VMM
+    uint64_t ram_range_bytes_ = 0;
+    std::thread ram_backing_;               ///< backs ram_allocations_ beside the start's reads, until land_ram()
+    std::atomic<bool> ram_backing_stop_{false};
     std::vector<core::RamPin> ram_pins_;    ///< [layer] what each span's pin got
     std::vector<uint8_t*> ram_;             ///< [layer] its pinned RAM places
     /// [layer] where each RAM place starts, and the end: a v8 layer with nothing in the file, and every layer of a

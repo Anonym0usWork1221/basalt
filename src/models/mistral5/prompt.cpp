@@ -34,8 +34,6 @@ constexpr uint64_t kBlasWorkspace = 32ull << 20;
 
 constexpr int kTypeMxfp4 = 39;
 constexpr uint64_t kMiB = 1ull << 20;
-constexpr uint64_t kStageRoom = 32 * kMiB;   // beside the staging's own bytes: its zeroed page and the allocation's granule
-constexpr uint64_t kMargin = 256 * kMiB;   // beside the path's own bytes: the products' launch scratch
 
 // A chunk's own bytes in a pass beside chunk 0: its streams and its rows.
 uint64_t pass_row_bytes(const Geometry& g) { return (uint64_t) kStreams * g.n_embd * 4 + 2 * 4; }
@@ -193,6 +191,13 @@ uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context) {
 
 uint64_t PromptPath::work_bytes(int rows) const { return buffer_bytes(m_.geo(), m_.context(), rows); }
 
+uint64_t PromptPath::layout_savings(int rows) const {
+    const Geometry& g = m_.geo();
+    const uint64_t budget = prompt_work_bytes(g, rows, m_.context(), false) + input_bytes(g, rows, false);
+    const uint64_t used = prompt_work_bytes(g, rows, m_.context(), true) + input_bytes(g, rows, true);
+    return budget > used ? budget - used : 0;
+}
+
 void* PromptBuffers::take(size_t bytes, bool& ok) {
     if (!ok) return nullptr;
     const size_t n = (std::max<size_t>(bytes, 16) + 255) & ~size_t(255);
@@ -241,8 +246,10 @@ cudaError_t PromptPath::alloc_all() {
     // writing the update use xa beyond the scan output (attention has finished reading xa).
     const int64_t width = std::max<int64_t>(g.n_embd, (int64_t) g.n_head * g.head_dim);
     const size_t half = (size_t) R * g.n_embd * sizeof(uint16_t);
-    if (ok && w_->latn == w_->xr && 2 * g.gdp.out_cols() <= g.n_embd && mx::act_bytes(R, width) <= half &&
-        input_bytes(g, R, true) <= 2 * half) {
+    own_scan_bufs_ = false;
+    inp_alias_ = ok && w_->latn == w_->xr && 2 * g.gdp.out_cols() <= g.n_embd && mx::act_bytes(R, width) <= half &&
+                 input_bytes(g, R, true) <= 2 * half;
+    if (inp_alias_) {
         route_act_ = reinterpret_cast<uint16_t*>(w_->routed);
         act_ = reinterpret_cast<uint16_t*>(w_->upd);
         out_act_ = reinterpret_cast<uint16_t*>(w_->xa) + R * g.n_embd;
@@ -293,6 +300,8 @@ void PromptPath::free_all() {
     pass_io_.clear();
     tail_streams_ = nullptr, tail_io_ = nullptr, tail_rows_ = 0;   // (the buffers are in bufs_)
     hold_ = false;
+    inp_alias_ = false;
+    own_scan_bufs_ = false;
 }
 
 int PromptPath::pass_limit() const { return kPassChunks; }
@@ -360,11 +369,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     boundary_ = m_.vram_loan() ? tier->mapped_base() : -1;
     banks_ = boundary_ >= 0 ? 1 : 2;
     uint64_t own = work_bytes(rows_) + kMargin;
-    const auto savings = [&] {
-        const uint64_t budget = prompt_work_bytes(g, rows_, m_.context(), false) + input_bytes(g, rows_, false);
-        const uint64_t used = prompt_work_bytes(g, rows_, m_.context(), true) + input_bytes(g, rows_, true);
-        return budget > used ? budget - used : 0;
-    };
+    const auto savings = [&] { return layout_savings(rows_); };
     // An external loan unmaps whole segments. Only the ordinary scratch loan can retain displaced copies.
     const int staged_layers = boundary_ >= 0 ? 0 : (tier->peers().empty() ? 4 : 2);
     const bool direct_staging = boundary_ < 0 && std::any_of(direct_.begin(), direct_.end(), [](char d) { return d != 0; });
@@ -530,7 +535,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     }
     bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(L, g.clamp);
-    const uint64_t untouched = protect ? loan : bufs_.left;
+    uint64_t untouched = 0;
+    if (!alloc_scan_fork(protect, protect ? loan : bufs_.left, kMargin, untouched, err)) return false;
     int reused = 0, ready = 0;
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
@@ -933,10 +939,15 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     mx::run(dn, st);
 }
 
-void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
-    const Geometry& g = m_.geo();
-    const int NE = g.n_expert, LT = g.n_latent;
+void PromptPath::quantize_latent(const float* lat, int rows, cudaStream_t st) {
+    const int LT = m_.geo().n_latent;
     mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
+}
+
+void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st, bool lat_ready) {
+    const Geometry& g = m_.geo();
+    const int NE = g.n_expert;
+    if (!lat_ready) quantize_latent(lat, rows, st);
     if (staging_) cudaStreamWaitEvent(st, copied_[l % banks_], 0);
     const bool colmajor_dn = m_.tier() && m_.tier()->sparse_down();
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
