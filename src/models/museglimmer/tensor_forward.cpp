@@ -602,7 +602,7 @@ void Session::tensor_prompt(const int32_t* tokens, const float* pic, int n, int6
     constexpr int kTile = 256;   // tokens of a product's tile
     const int part = (n + PromptLane::kParts * kTile - 1) / (PromptLane::kParts * kTile) * kTile;
     const size_t row = bk::tp_row10_bytes(E);
-    drafted = drafted && ds_ && tokens;
+    drafted = drafted && ds_;   // a picture's rows are the drafter's context too
     for (int l = 0; l < g_.n_layers; ++l) {
         const bool ends = kv_only && l + 1 == g_.n_layers && !(drafted && tap_after(l));   // the layer's rows have no reader
         for (int r = 0; r < kTensorCards; ++r) {
