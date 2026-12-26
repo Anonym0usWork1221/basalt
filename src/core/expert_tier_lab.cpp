@@ -36,6 +36,20 @@ std::string ExpertTier::lab_where(int l, int e, const uint8_t* bytes, bool on_ca
     return s + (differ == 0 ? ", bytes as in the file" : ", " + std::to_string(differ) + " of " + std::to_string(n) + " bytes differ, from " + std::to_string(first) + " to " + std::to_string(last));
 }
 
+// What the reads ahead of a layer (or behind the decode) need: the places they land in, the counts they go by and a queue of their own.
+bool ExpertTier::open_later(std::string& err) {
+    static const char* const lab_later = [] { const char* v = std::getenv("LAB_LATER"); return v != nullptr ? v : "12"; }();   // experts read ahead at once
+    const char* v = looks_ahead() ? lab_later : std::getenv("LAB_LEARN");
+    if (v == nullptr || direct_vram_ssd_ || (!looks_ahead() && s_.route_tail_skip <= 0 && s_.route_prior <= 0.0f)) return true;
+    if (looks_ahead()) named_.assign((size_t) n_layers_ * n_expert_, 0);
+    const char* d = std::getenv("LAB_LEARN_DEPTH");   // pieces of 1 MB in flight
+    for (int i = 0; i < std::atoi(v) + (looks_ahead() ? learn_beside() : 0) && i < 64; ++i) later_.push_back(std::make_unique<Later>());
+    if (lab_hot() > 0 && learn_beside() > 0) hot_.assign((size_t) n_layers_ * n_expert_, 0.0f), hot_at_.assign(hot_.size(), 0), wished_.assign(hot_.size(), 0);
+    if (lab_rule() == 1 && !hot_.empty()) sq_.assign(hot_.size(), {}), sq_at_.assign(hot_.size(), 0);
+    later_reads_ = std::make_unique<core::LabQueueReads>();
+    return later_.empty() || later_reads_->open(s_.path, s_.fd, d ? std::atoi(d) : 4, err);
+}
+
 void ExpertTier::check_held(int n) {
     settle();
     static std::mt19937_64 rng(1);
