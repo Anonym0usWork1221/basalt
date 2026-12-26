@@ -69,6 +69,7 @@ ExpertTier::~ExpertTier() {
     if (fetch_ev_) cudaEventDestroy(fetch_ev_);
     close_fetch_scratch();
     close_direct_staging();
+    close_promo_stage();
     if (gap_ev_) cudaEventDestroy(gap_ev_);
     if (bulk_ev_) cudaEventDestroy(bulk_ev_);
     if (copy_stream_) cudaStreamDestroy(copy_stream_);

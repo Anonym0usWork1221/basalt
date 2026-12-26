@@ -56,6 +56,7 @@ struct ExpertTierSpec {
     /// block of layers, dealt by model::PeerHooks.
     model::GpuCards gpus;
     int diag_tier_ram = -1, diag_tier_vram = -1;   ///< fixed experts per layer (-1: sized from free memory)
+    int diag_tier_pin_layers = -1;               ///< pin only layers [0, N) in tests (-1: all layers)
     bool diag_tier_frozen = false;
     int vram_reserve_mib = 0, peer_reserve_mib = 600;
     /// The bytes of a KV floor (--kv-pool full|N) held on the main card before the tier is sized, and of one conversation of

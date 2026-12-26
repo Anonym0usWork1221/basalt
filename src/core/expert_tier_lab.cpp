@@ -36,6 +36,17 @@ std::string ExpertTier::lab_where(int l, int e, const uint8_t* bytes, bool on_ca
     return s + (differ == 0 ? ", bytes as in the file" : ", " + std::to_string(differ) + " of " + std::to_string(n) + " bytes differ, from " + std::to_string(first) + " to " + std::to_string(last));
 }
 
+void ExpertTier::touch(int layer, const int32_t* ids, int k) {
+    for (int i = 0; i < k; ++i)
+        if (ids[i] >= 0 && ids[i] < n_expert_) stamp_[(size_t) layer * n_expert_ + ids[i]] = tick_;
+}
+
+bool ExpertTier::warm(int layer, int expert, int list) {
+    if (res_[(size_t) layer * n_expert_ + expert] >= 0 || !pinned(layer, expert)) return false;
+    pool_->warm_expert(fmt_[(size_t) layer], blob_of(layer, expert), list);
+    return true;
+}
+
 // What the reads ahead of a layer (or behind the decode) need: the places they land in, the counts they go by and a queue of their own.
 bool ExpertTier::open_later(std::string& err) {
     static const char* const lab_later = [] { const char* v = std::getenv("LAB_LATER"); return v != nullptr ? v : "12"; }();   // experts read ahead at once
