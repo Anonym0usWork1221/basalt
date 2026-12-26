@@ -51,7 +51,7 @@ bool ExpertTier::warm(int layer, int expert, int list) {
 bool ExpertTier::open_later(std::string& err) {
     static const char* const lab_later = [] { const char* v = std::getenv("LAB_LATER"); return v != nullptr ? v : "12"; }();   // experts read ahead at once
     const char* v = looks_ahead() ? lab_later : std::getenv("LAB_LEARN");
-    if (v == nullptr || direct_vram_ssd_ || (!looks_ahead() && s_.route_tail_skip <= 0 && s_.route_prior <= 0.0f)) return true;
+    if (v == nullptr || direct_vram_ssd_ || visit_reads_ || (!looks_ahead() && s_.route_tail_skip <= 0 && s_.route_prior <= 0.0f)) return true;   // (visits: the layers' RAM places are the other thread's then)
     if (looks_ahead()) named_.assign((size_t) n_layers_ * n_expert_, 0);
     const char* d = std::getenv("LAB_LEARN_DEPTH");   // pieces of 1 MB in flight
     for (int i = 0; i < std::atoi(v) + (looks_ahead() ? learn_beside() : 0) && i < 64; ++i) later_.push_back(std::make_unique<Later>());
@@ -93,7 +93,7 @@ void ExpertTier::check_held(int n) {
 
 void ExpertTier::pool_open() {
     static const bool on = [] { const char* v = std::getenv("LAB_POOL"); return v != nullptr && v[0] == '1'; }();
-    if (!on || span_ > 0 || homes_.file == 0 || homes_.main > 0 || cover_ <= 0 || !peers_.empty() || any_per_expert()) return;
+    if (!on || visit_reads_ || span_ > 0 || homes_.file == 0 || homes_.main > 0 || cover_ <= 0 || !peers_.empty() || any_per_expert()) return;
     for (int l = 0; l < n_layers_; ++l)
         if (!cuda_pinned(l) || exact_places(l)) return;
     span_ = cover_ + 1;
@@ -124,7 +124,8 @@ int32_t ExpertTier::take_place(int layer, const int32_t* busy, int n_busy, bool 
     int64_t v = -1;
     if (span_ == 0 && !guests_.empty()) (void) cudaStreamSynchronize(guest_stream_);   // a copy to a guest place may still read the victim's
     if (span_ == 0) {
-        const int e = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, busy, n_busy, keep_twice ? nullptr : &res_[base]);
+        const int e = visit_reads_ ? core::policy::pick_victim(&ram_idx_[base], &visited_[base], n_expert_, busy, n_busy)   // by its last visit alone: an expert on the card gets none
+                                   : core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, busy, n_busy, keep_twice ? nullptr : &res_[base]);
         if (e >= 0) v = (int64_t) base + e;
     } else {
         size_t held[2 * kMaxPending + kMaxK * kMaxWindow + 64];   // sources of copies on their way to the card, and the experts in use now
@@ -246,6 +247,19 @@ int ExpertTier::guests_moving() const {
     int n = 0;
     for (const Guest& g : guests_) n += g.layer >= 0 && cudaEventQuery(g.in) != cudaSuccess;
     return n;
+}
+
+// After the tier's last report: ends this file's threads and frees what the card may still read or write, once it is done with it.
+void ExpertTier::lab_close() {
+    aside_stop();
+    save_order();
+    guests_close();
+    if (bulk_ev_ != nullptr || addr_dev_ != nullptr || counts_pin_ != nullptr) (void) cudaDeviceSynchronize();
+    if (bulk_ev_) cudaEventDestroy(bulk_ev_);
+    cudaFree(addr_dev_);
+    cudaFreeHost(addr_pin_);
+    cudaFreeHost(counts_pin_);
+    bulk_ev_ = nullptr, addr_dev_ = nullptr, addr_pin_ = counts_pin_ = nullptr;
 }
 
 const uint8_t* ExpertTier::guest_at(int layer, int e, bool keep) {
@@ -522,6 +536,20 @@ void ExpertTier::heat_stamp(int layer) {
         return x != y ? x < y : a < b;
     });
     for (int32_t e : held) stamp_[base + e] = ++tick_;
+}
+
+// Nobody else sets the state of a read that was sent ahead (LabQueueReads has its own): when none of `reading` is ready and the first
+// one still out is such a read, it is waited for here, and next_landed finds it done.
+void ExpertTier::early_land(const bool* reading, int k) {
+    int first = -1;
+    for (int i = 0; i < k; ++i) {
+        if (!reading[i]) continue;
+        if (read_states_[read_index_[i]].load(std::memory_order_acquire) != FileReads::State::Pending) return;
+        if (first < 0) first = read_index_[i];
+    }
+    if (first < kMaxK - n_early_) return;   // none is left, or it is a read of this batch
+    const bool ok = later_reads_->wait(&early_[first]->job);
+    read_states_[first].store(ok ? FileReads::State::Ready : FileReads::State::Failed, std::memory_order_release);
 }
 
 void ExpertTier::later_land(bool wait) {

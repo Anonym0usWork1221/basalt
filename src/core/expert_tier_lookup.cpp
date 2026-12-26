@@ -186,8 +186,8 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
     const uint64_t now = ++tick_;
     lk.k = k;
-    if (reads_.is_open() && !direct_vram_ssd_ && !read_misses(layer, ids, k, lk.reading, err)) return false;
-    if (direct_vram_ssd_) std::fill(lk.reading, lk.reading + k, false);
+    if (reads_.is_open() && !direct_vram_ssd_ && !visit_reads_ && !read_misses(layer, ids, k, lk.reading, err)) return false;
+    if (direct_vram_ssd_ || visit_reads_) std::fill(lk.reading, lk.reading + k, false);
     int n_main_hits = 0, n_peer_hits = 0;
     for (int i = 0; i < k; ++i) {
         const int e = ids[i];
@@ -233,7 +233,9 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
             lk.host[i] = blob_of(layer, e);
             lk.again[i] = s_.admit_uses > 0 ? core::policy::count_use(uses_[idx], s_.admit_uses)
                                             : core::policy::repeat_miss(last_miss_[idx], token_, core::policy::kPromoteWindow);
-            ++(core::policy::file_lookup(pinned(layer, e), lk.reading[i]) ? file_hits_ : ram_hits_);
+            const bool file = visit_reads_ ? std::exchange(from_file_[idx], (uint8_t) 0) != 0
+                                           : core::policy::file_lookup(pinned(layer, e), lk.reading[i]);
+            ++(file ? file_hits_ : ram_hits_);
             last_miss_[idx] = token_ + 1;
             ++cpu_;
         }
@@ -348,7 +350,7 @@ bool ExpertTier::all_on_main() const {
 }
 
 bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err) {
-    if (!await_reads(err)) return false;
+    if (!finish_reads(err)) return false;
     const size_t base = (size_t) layer * n_expert_;
     read_layer_ = layer;
     if (!looks_ahead())
@@ -413,7 +415,23 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
     return true;
 }
 
-bool ExpertTier::await_reads(std::string& err) {
+bool ExpertTier::visit(int layer, const int32_t* ids, int k, bool* reading, std::string& err) {
+    const size_t base = (size_t) layer * n_expert_;
+    ++visits_;
+    for (int i = 0; i < k; ++i) visited_[base + (size_t) ids[i]] = visits_;
+    if (!read_misses(layer, ids, k, reading, err)) return false;
+    for (int i = 0; i < k; ++i)
+        if (core::policy::file_lookup(pinned(layer, ids[i]), reading[i])) from_file_[base + (size_t) ids[i]] = 1;
+    return true;
+}
+
+int ExpertTier::next_landed(bool* reading, bool* landed, int k, std::string& err) {
+    early_land(reading, k);   // lab
+    const int n = reads_.next_landed(read_states_, read_index_, reading, landed, k);
+    return (n > 0 || finish_reads(err)) ? n : -1;
+}
+
+bool ExpertTier::finish_reads(std::string& err) {
     bool early_ok = true;
     for (int j = 0; j < n_early_; ++j) {   // read early and asked for by the last lookup
         const int at = kMaxK - 1 - j;
@@ -447,56 +465,21 @@ bool ExpertTier::await_reads(std::string& err) {
 
 bool ExpertTier::run_reading_cpu(int layer, const float* x, const Lookup& lk, const int* start, const int* tok,
                                  const int* row, float* rows, std::string& err) {
-    bool dispatched[kMaxK] = {};
+    bool left[kMaxK];
+    std::copy(lk.reading, lk.reading + lk.k, left);
     Lookup sub = lk;
     auto& lab = lab::Clock::get();
     auto lap = lab::Clock::C::now();
-    for (;;) {
-        const FileReads::ReadState* first_pending = nullptr;
-        bool any_ready = false;
-        for (int i = 0; i < lk.k; ++i) {
-            sub.reading[i] = false;
-            if (!lk.reading[i] || dispatched[i]) continue;
-            const auto& state = read_states_[read_index_[i]];
-            switch (state.load(std::memory_order_acquire)) {
-                case FileReads::State::Pending:
-                    if (!first_pending) first_pending = &state;
-                    break;
-                case FileReads::State::Ready:
-                    sub.reading[i] = true;
-                    any_ready = true;
-                    break;
-                case FileReads::State::Failed:
-                    (void) await_reads(err);
-                    return false;
-            }
-        }
-        if (!any_ready && first_pending >= &read_states_[kMaxK - n_early_] && n_early_ > 0) {   // only early reads are left
-            const auto at = (int) (first_pending - read_states_);
-            const bool ok = later_reads_->wait(&early_[at]->job);
-            read_states_[at].store(ok ? FileReads::State::Ready : FileReads::State::Failed, std::memory_order_release);
-            lab.lap(lab::kReadWait, lap);
-            continue;
-        }
-        if (!any_ready) {
-            if (!first_pending) break;
-            if (!reads_.wait_one(*first_pending, err)) {
-                (void) await_reads(err);
-                return false;
-            }
-            lab.lap(lab::kReadWait, lap);
-            continue;
-        }
-        for (int i = 0; i < lk.k; ++i)
-            if (sub.reading[i]) dispatched[i] = true;
+    int n;
+    while ((n = next_landed(left, sub.reading, lk.k, err)) > 0) {
+        lab.lap(lab::kReadWait, lap);
         if (start) start_cpu_rows(layer, x, sub, start, tok, row, rows, /*reading=*/true);
         else start_cpu(layer, x, sub, rows, /*reading=*/true);
         finish_cpu();
         lab.lap(lab::kReadCpu, lap);
     }
-    const bool all = await_reads(err);
     lab.lap(lab::kReadWait, lap);
-    return all;
+    return n == 0;
 }
 
 int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes, uint64_t recent_span) const {

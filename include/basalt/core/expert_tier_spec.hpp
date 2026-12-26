@@ -116,6 +116,10 @@ struct ExpertTierSpec {
     /// The main card keeps its homes whatever room RAM has: for a model whose prompts stage the RAM experts on the card
     /// and never borrow its slots. False: where RAM is roomy the card holds copies only, which a long prompt borrows.
     bool keep_homes = false;
+    /// On one card with memory of its own, without the RAM to keep the whole file cached, the thread that computes a layer's
+    /// CPU share has the layer's file experts read (ExpertTier::visit): for a model whose lookups come after the window that
+    /// needs them. False: a lookup reads them.
+    bool visit_reads = false;
     /// Copies-only beside a second card: also hold in RAM the experts the second card homes that the card's copy slots
     /// take, within the free RAM the start saw, so every copy slot fills from RAM and a lend or a take-back restores it
     /// from RAM. False: only the experts no card homes are in RAM, and the copy slots past them stay empty. Needs

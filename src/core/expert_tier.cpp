@@ -42,20 +42,17 @@ ExpertTier::ExpertTier(ExpertTierSpec spec) : s_(std::move(spec)) {}
 
 ExpertTier::~ExpertTier() {
     const core::OnDevice on(device_);
-    aside_stop();   // lab
     if (ram_backing_.joinable()) {   // a start that failed before land_ram()
         ram_backing_stop_ = true;
         ram_backing_.join();
     }
     drain_direct_pending();
     std::string read_err;
-    await_reads(read_err);   // the reads write into the RAM tier or staging ring freed below
-    later_land(true);
+    finish_reads(read_err), later_land(true);   // the reads write into the RAM tier or staging ring freed below
     wait_stage_all();
     if (file_.data() != nullptr) platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped
     report("final");
-    save_order();
-    guests_close();
+    lab_close();
     if (copy_stream_) issue(-1, kAllPieces);
     if (!peer_moves_.empty()) {   // every card: an idle card's sync is cheap, a skipped one leaves a copy in flight
         std::string e;
@@ -71,7 +68,6 @@ ExpertTier::~ExpertTier() {
     close_direct_staging();
     close_promo_stage();
     if (gap_ev_) cudaEventDestroy(gap_ev_);
-    if (bulk_ev_) cudaEventDestroy(bulk_ev_);
     if (copy_stream_) cudaStreamDestroy(copy_stream_);
     if (out_stream_) cudaStreamDestroy(out_stream_);
     if (fetch_stream_) cudaStreamDestroy(fetch_stream_);
@@ -85,11 +81,8 @@ ExpertTier::~ExpertTier() {
     if (held_ev_) {
         cudaEventSynchronize(held_ev_);
         cudaEventDestroy(held_ev_);
-        if (addr_dev_) cudaFree(addr_dev_);
-        if (addr_pin_) cudaFreeHost(addr_pin_);
     }
     cudaFree(held_dev_);
-    if (counts_pin_ != nullptr) cudaFreeHost(counts_pin_);
     cudaFreeHost(held_pin_);
     cudaFree(route_counts_);
     cudaFree(zero_row_);
@@ -704,9 +697,16 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
         const bool refill_around_cache = !ram_given && (split_stage() || !peers_.empty());
         if (!reads_.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/!refill_around_cache)) return false;
         if (!direct_vram_ssd_) uses_.assign((size_t) n_layers_ * n_expert_, 0);
+        // Where RAM keeps the whole file cached (land_ram), the pool computes a file expert straight from the mapping: a visit
+        // would only read it again.
+        visit_reads_ = s_.visit_reads && peers_.empty() && !p.unified &&
+                       !should_keep_page_cache(s_.range.size(), est_ram_bytes - deduct);
+        if (visit_reads_) {
+            visited_.assign((size_t) n_layers_ * n_expert_, 0);
+            from_file_.assign((size_t) n_layers_ * n_expert_, 0);
+        }
         if (!open_later(err)) return false;   // lab
     }
-    if (lab_rule() == 2 && span_ > 0 && hot_.empty()) hot_.assign((size_t) n_layers_ * n_expert_, 0.0f), hot_at_.assign(hot_.size(), 0), wished_.assign(hot_.size(), 0);
     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);
     if (!s_.shared_pool) {
         uint64_t resident_bytes = 0;
