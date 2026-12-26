@@ -119,6 +119,17 @@ Relative RMS error of a product in double precision, random blocks and activatio
 Tiles against MMQ in the engine, two cards, pinned tiers, the 64 tokens behind each of eight prompts of 600 to 15,300 tokens: mean
 KL 5.7e-3. Another pinned placement moves MMQ's own rows as far (5.7e-3 over four of the prompts).
 
+Against BF16 (1214 UD-IQ1_M, 100 chunks, `--gpu-mode peer`, the same placement: second card 44, RAM 340, 23 copies on the main
+card), the tiles move the score within noise:
+
+| Main card's IQ1 experts | PPL ratio | KLD mean | Top-1 |
+|---|---:|---:|---:|
+| MMQ | 1.2381 | 0.40035 | 80.33% |
+| Tiles | 1.2374 | 0.39913 | 80.30% |
+
+Paired by chunk, the KLD difference is -0.00122 (95% CI -0.00323 to +0.00079), top-1 -0.03 points (-0.24 to +0.19) and the PPL
+ratio -0.0007 (-0.0049 to +0.0035).
+
 ### Prompt skip
 
 Past layer 20, a row reads only its own 127-position window and layer 20's compressed rows. A row more than 2,668 positions from the
