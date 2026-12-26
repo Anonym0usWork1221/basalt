@@ -6,7 +6,7 @@
 // A block takes one chunk of one row's keys for the query heads of one key/value head: one group of 16 rows, the heads
 // first (the rest padding), its result the chunk's unnormalized output with its max and sum. Keys stream in tiles of 16
 // on a fixed grid of positions, the cache rows of the next tile loading while the current one is computed. The softmax
-// is online, in fp32. (The prompt attention is attn_prompt.cu.)
+// is online, in fp32. (The prompt attention is attn_prompt_fp16.cu, over int8 cells attn_prompt.cu.)
 #include "attn_split.cuh"
 #include "kv_fp4.cuh"
 #include "mma_fp16.cuh"

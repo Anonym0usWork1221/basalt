@@ -525,7 +525,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
                 a.stage_state_bytes = mx8 ? mx::act_bytes(cap(), F) : fp4d::act_bytes(cap(), F);
             }
         }
-        attn_prompt(a, rows, st);
+        prompt_attention(a, rows, st);
         if (used_prefetch) start_prefetch(next_global(l + 1));
         if (mx8) {
             mx::quantize_tokens(att_, rows, qd, qd, mxa_, st);
@@ -641,7 +641,7 @@ void PromptPath::tensor_attn(int l, int rank, int rows, int64_t pos0, const int3
         a.stage_v = mlp_;
         a.stage_bytes = stage_bytes_;
     }
-    attn_prompt(a, rows, st);
+    prompt_attention(a, rows, st);
     cudaEventRecord(read, st);
     fp4d::quantize(att_, rows, qd, qd, outbox(true), reinterpret_cast<float*>(outbox(true) + fp4d::act_bytes(rows, qd)), st);
 }

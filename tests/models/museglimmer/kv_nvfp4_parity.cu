@@ -23,6 +23,7 @@
 #include <vector>
 
 namespace mg = basalt::models::museglimmer;
+#define attn_prompt prompt_attention   // as the engine calls it: each cell format on the kernel it has there (kernels.hpp), main's later tests too
 
 namespace {
 

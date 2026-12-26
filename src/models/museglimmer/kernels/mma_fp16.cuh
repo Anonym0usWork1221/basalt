@@ -1,4 +1,4 @@
-// src/models/museglimmer/kernels/mma_fp16.cuh - what the attention kernels (attn_mma.cu, attn_prompt.cu) share: tensor core products
+// src/models/museglimmer/kernels/mma_fp16.cuh - what the attention kernels (attn_mma.cu, attn_prompt_fp16.cu) share: tensor core products
 // whose sums run in fp16 over a few steps, which a GeForce card does at twice the rate of fp32 ones, and are then added up in fp32,
 // and the running softmax over the tiles of keys.
 #pragma once

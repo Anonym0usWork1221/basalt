@@ -234,6 +234,15 @@ struct AttnPrompt {
     bool prefetched = false;            ///< the host prefix and tail are together in a packed device cache
 };
 void attn_prompt(const AttnPrompt& a, int rows, void* stream);
+/// attn_prompt with its first sums in fp16, 16 dims of a score and a tile's keys of an output, added up in fp32
+/// (attn_prompt_fp16.cu): a GeForce card's tensor cores make those at twice the rate. Its bits are not attn_prompt's.
+void attn_prompt_fp16(const AttnPrompt& a, int rows, void* stream);
+/// The one place that chooses between the two: int8 cells run on attn_prompt, all others on attn_prompt_fp16. A cell
+/// format keeps to one of them however it is read (inline, expanded, in slabs, from the host's RAM), so a row's bits do
+/// not depend on that.
+inline void prompt_attention(const AttnPrompt& a, int rows, void* stream) {
+    (a.kv_type == KvType::I8 ? attn_prompt : attn_prompt_fp16)(a, rows, stream);
+}
 
 // ---- glue -------------------------------------------------------------------------------------------------------------
 
