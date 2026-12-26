@@ -10,6 +10,7 @@
 // or --tensor after the pack to run it on two cards.
 #include "models/museglimmer/adapter.hpp"
 
+#include "basalt/core/start_refusal.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/program/options.hpp"
@@ -94,6 +95,7 @@ int main(int argc, char** argv) {
     model::Started started;
     need(a->start(req, started), "start");
     check((int) started.sessions.size() == 2 * kSlots, "eight slots start");
+    if (g_failures) return 1;
     // slot i and its twin kSlots + i hold the same prompt; the prompts differ in length and in tokens
     const std::vector<std::vector<int32_t>> prompts = {
         {954, 7963, 323, 11698, 373}, {954, 7963, 323, 6996, 373, 310}, {26, 589, 3168, 373}, {702, 1574, 954, 6996, 323, 290, 6996}};
@@ -108,7 +110,15 @@ int main(int argc, char** argv) {
         need(s[(size_t) i]->kv_back(256), "kv_back");
         model::DecodeRequest r;
         r.tokens = p.data(), r.n_tokens = (int) p.size(), r.pos = 0, r.next_token = &next[i];
+        if (i >= kSlots && !split) {
+            // The twin reads all but the last token on the side scratch. Its taps must reach the same draft ring.
+            model::PrefillRequest prefix;
+            prefix.tokens = p.data(), prefix.n_tokens = prefix.total_tokens = r.n_tokens - 1, prefix.pos = 0, prefix.beside = true;
+            need(s[(size_t) i]->prefill_chunk(prefix), "side prefill");
+            r.tokens = p.data() + prefix.n_tokens, r.pos = prefix.n_tokens, r.n_tokens = 1;
+        }
         need(s[(size_t) i]->decode_window(r), "prompt");
+        if (i >= kSlots) check(next[i] == next[i - kSlots], "the twins pick the same token after the prompt");
         pos[i] = (int64_t) p.size();
     }
     // a window of three rows each: the pick and two fixed tokens; the first four together, their twins alone
@@ -164,7 +174,7 @@ int main(int argc, char** argv) {
                   "slot " + std::to_string(i) + "'s " + std::to_string(k) + " drafts beside seven blocks are those beside three, bit for bit");
         }
     }
-    // each twin alone: the solo window's tree
+    // each twin alone: the solo window's tree on one card, a split or in tensor mode
     for (int i = kSlots; i < 2 * kSlots; ++i) {
         int32_t tids[16] = {};
         float tconf[16] = {};
@@ -173,8 +183,8 @@ int main(int argc, char** argv) {
         need(s[(size_t) i]->draft_end(tids, tconf, kDrafts, tn, {}), "draft_end");
         bool marked = tn == kDrafts;
         for (int k = 0; k < tn; ++k) marked = marked && tconf[k] == 2.0f;
-        check(marked && tids[0] == ids[i][0],
-              "slot " + std::to_string(i) + " alone offers a tree of " + std::to_string(kDrafts) + " marked nodes led by its path's first draft");
+        check(marked && tids[0] == ids[i][0], "slot " + std::to_string(i) + " alone offers " + std::to_string(kDrafts) +
+                                              " marked nodes of a tree led by its path's first draft");
     }
     // Fill all 64 rows, then vary the offsets and mix in a sampled request. Even with one greedy draw over
     // the whole head each slot must retain its own last row for a logprob query and a later redraw.
@@ -265,6 +275,74 @@ int main(int argc, char** argv) {
         step(0), step(kSlots);
         check(next[0] == next[kSlots], "and so is its next token");
     }
+    // Test a partial trim even on a card without space for the larger batch.
+    int32_t offer[16] = {323}, picks[16] = {};
+    int offered = 0;
+    auto make_offer = [&] {
+        model::DecodeRequest prefix;
+        prefix.tokens = prompts[0].data(), prefix.n_tokens = (int) prompts[0].size();
+        need(s[1]->decode_window(prefix), "prefix before a solo offer");
+        need(s[1]->draft_begin(offer[0], prefix.n_tokens, kDrafts), "solo offer");
+        need(s[1]->draft_end(offer + 1, conf[1], kDrafts, offered, {}), "take the solo offer");
+        check(offered == kDrafts, "the solo offer fills a window");
+    };
+    auto no_tree = [&](int64_t at, const char* label) {
+        int accepted = -1;
+        model::DecodeRequest old;
+        old.tokens = offer, old.n_tokens = offered + 1, old.pos = at;
+        old.tree_accepted = &accepted, old.row_tokens = picks;
+        need(s[1]->decode_window(old), "reuse the previously offered tokens");
+        check(accepted == -1, label);
+    };
+    {
+        const int64_t cut = (int64_t) prompts[0].size() - 1;
+        make_offer();
+        s[1]->kv_trim(cut);
+        no_tree(cut, "a partial trim invalidates a later tree");
+        make_offer();
+        model::PrefillRequest q;
+        q.tokens = prompts[0].data(), q.n_tokens = q.total_tokens = (int) prompts[0].size();
+        q.stop = [] { return true; };
+        need(s[1]->prefill_chunk(q), "interrupt a replacement prompt before its first row");
+        no_tree(0, "an interrupted replacement invalidates the previous tree");
+    }
+
+    // Keep the additional one-row test on one card, separate from the eight-slot split's memory budget.
+    if (split) return g_failures ? 1 : 0;
+    s.clear();
+    started.sessions.clear();
+    started.model.reset();
+    req.sessions = 16;
+    const auto large = a->start(req, started);
+    if (!large.ok() && (large.status == model::Status::Refused || core::settings_refused().load())) {
+        std::printf("skip: one-row round refused: %s\n", large.message.c_str());
+        return g_failures ? 1 : 0;
+    }
+    need(large, "start for the one-row round");
+    for (auto& session : started.sessions) s.push_back(session.get());
+    bool enough = (int) s.size() == req.sessions;
+    for (int i = 0; enough && i < req.sessions; ++i) {
+        const auto result = s[i]->kv_back(32);
+        if (result.status == model::Status::Refused) enough = false;
+        else need(result, "back the other anchors");
+    }
+    if (!enough) {
+        std::printf("skip: insufficient KV space for the one-row round\n");
+        return g_failures ? 1 : 0;
+    }
+    // A round with no draft context replaces rows without projecting them.
+    model::DecodeRequest text;
+    text.tokens = prompts[0].data(), text.n_tokens = (int) prompts[0].size();
+    need(s[0]->decode_window(text), "seed the ring before the skipped row");
+    make_offer();
+    std::vector<model::DecodeRequest> anchors((size_t) req.sessions);
+    for (auto& r : anchors) r.tokens = prompts[1].data(), r.n_tokens = 1;
+    need(s[0]->decode_batch(s.data(), anchors.data(), req.sessions), "rewind with one anchor per slot");
+    int after = -1;
+    need(s[0]->draft_begin(323, 1, kDrafts), "draft after a skipped row");
+    need(s[0]->draft_end(ids[0], conf[0], kDrafts, after, {}), "finish after a skipped row");
+    check(after == 0, "a skipped row invalidates the previous ring");
+    no_tree(1, "a skipped row invalidates the previous tree");
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }
