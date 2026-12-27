@@ -182,7 +182,9 @@ void pipelined_read(model::ModelSession& s, const model::PrefillRequest& p, cons
     give_way.requested = [&](int, int) { return ++asked == 2; };   // asked once more after a yes, it would say no
     q.yield = &give_way;
     need(s.prefill_chunk(q), "a read gives way");
-    check(give_way.tokens >= 2 * kChunk && give_way.tokens < p.n_tokens && give_way.tokens % kChunk == 0, "it gives way at a chunk's end");
+    if (p.n_tokens > 2 * kChunk)
+        check(give_way.tokens >= 2 * kChunk && give_way.tokens < p.n_tokens && give_way.tokens % kChunk == 0, "it gives way at a chunk's end");
+    else check(give_way.tokens == 0, "a read of two chunks is asked only once, so it reads to the end");
     q = p;
     q.pos = give_way.tokens, q.tokens += give_way.tokens, q.n_tokens -= give_way.tokens;
     need(s.prefill_chunk(q), "it goes on later");
