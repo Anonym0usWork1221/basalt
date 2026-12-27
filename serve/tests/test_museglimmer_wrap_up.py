@@ -241,12 +241,14 @@ class ThinkingWrapUp(unittest.TestCase):
         self.assertTrue(prompts[1].endswith("directly." + EOM + START + "assistant to=user" + MESSAGE))
         self.assertEqual((self._text(events, "content"), done["finish"]), ("final answer", "stop"))
 
-    def test_with_tools_the_model_names_the_recipient_behind_its_closed_thinking(self):
-        call = (" to=get_weather" + MESSAGE + "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n"
-                "<atem:parameter name=\"city\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls>" + EOT)
+    def test_with_tools_an_update_is_opened_and_a_call_may_follow(self):
+        call = ("On it." + EOM + START + "assistant to=get_weather" + MESSAGE + "<atem:function_calls>\n"
+                "<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n</atem:invoke>\n"
+                "</atem:function_calls>" + EOT)
         prompts, events, done = self._run([self.SAID_NOTHING, call], tools=WEATHER, reasoning_budget=0, max_new=300)
         self.assertEqual(len(prompts), 2)
-        self.assertTrue(prompts[1].endswith("directly." + EOM + START + "assistant to"))
+        self.assertTrue(prompts[1].endswith("directly." + EOM + START + "assistant to=commentary" + MESSAGE))
+        self.assertEqual(self._text(events, "content"), "On it.")
         self.assertIn(("call", "get_weather", {"city": "Paris"}), merged(events))
 
     def test_an_answer_whose_header_names_the_role_twice_is_not_lost(self):
@@ -254,6 +256,13 @@ class ThinkingWrapUp(unittest.TestCase):
         for tools in (None, WEATHER):
             _, events, done = self._run([text], tools=tools, reasoning_budget=0, max_new=300)
             self.assertEqual((self._text(events, "content"), done["finish"]), ("The whole answer.", "stop"))
+
+    def test_a_header_without_its_mark_leaves_no_role_in_the_answer(self):
+        for head in ("", "assistant", "=self>\n", "assistant\n"):
+            for body in ("**Install it** first.", "Steps: " + "one more step, " * 60 + "done."):
+                text = " to=self" + MESSAGE + "Short." + EOM + START + "assistant" + head + body + EOT
+                _, events, done = self._run([text], tools=WEATHER, reasoning_budget=0, max_new=2000)
+                self.assertEqual((self._text(events, "content"), done["finish"]), (body, "stop"))
 
     def test_a_turn_is_opened_again_once_and_never_behind_an_answer(self):
         prompts, events, _ = self._run([self.SAID_NOTHING, EOT], tools=WEATHER, reasoning_budget=0, max_new=300)

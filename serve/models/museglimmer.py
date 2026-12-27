@@ -87,6 +87,8 @@ _SUPPORTED_EMPTY_SCHEMA_URIS = frozenset({
     "http://json-schema.org/draft/2020-12/schema",
     "https://json-schema.org/draft/2020-12/schema",
 })
+_ROLE_WORDS = re.compile(rf"\s*(?:{ROLE})+(?:=\w+>)?\s*")      # a header without its message mark: "assistantassistant", "assistant=self>"
+_BEGUN_HEADER = re.compile(rf"\s*(?:{ROLE})*\s*(?:t|to|to=\S*)?\s*$")
 _EXPLICIT_TO_HEADER = re.compile(rf"(?:{ROLE}\s+)?to=({_IDENT}(?:\.{_IDENT})*)(?:{_CONSTRAIN}{_IDENT})?")
 # A header without `<|eom|><|start|>assistant` before it (Meta's framing makes `<|start|>assistant` optional).
 _BARE_HEADER = re.compile(rf"\s?(?<![A-Za-z0-9_])to={_RECIPIENT}(?:{_CONSTRAIN}{_IDENT})?{M_MESSAGE}")
@@ -297,6 +299,10 @@ class GlimmerParser:
         self.buf = ""
         return MESSAGE + EOM + START + ROLE
 
+    def silent(self) -> bool:
+        """Whether the turn stands between two messages with no text in hand: a header, or nothing."""
+        return self.state == "header" and not _BEGUN_HEADER.sub("", self.buf.replace(M_START, ""), count=1)
+
     def _reset_call(self) -> None:
         self.sub = "between"
         self.call = None
@@ -398,6 +404,7 @@ class GlimmerParser:
             # a header that cannot be one (an end, or too long): the text is the answer's
             stray = min((i for i in (b.find(M_EOM), b.find(M_EOT)) if i >= 0), default=-1)
             if stray >= 0 or len(b) > 512:
+                self.buf = _ROLE_WORDS.sub("", b, count=1)      # the role belongs to the framing
                 self.state, self.recipient = "content", "user"
                 return True
             return False
@@ -675,6 +682,7 @@ class GlimmerParser:
             text = self.buf
             if text.startswith(M_START):
                 text = text[1:]
+            text = _ROLE_WORDS.sub("", text, count=1)
             if text.strip() and not text.strip().startswith(("to=", ROLE)):
                 out.append(Event("content", _unmark(text)))
         self.buf = ""
@@ -777,6 +785,7 @@ class MuseGlimmer(Dialect):
     marked_controls = FRAMING
     late_system = True                  # the template writes a system turn wherever the conversation holds one
     answer_lead = ""
+    update_lead = " to=commentary" + MESSAGE
     call_newlines = 0
     image_pad = IMAGE_PAD
     image_start = ""

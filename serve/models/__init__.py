@@ -28,6 +28,7 @@ class Dialect:
     def answer_lead_for(self, tools) -> str:
         """What opens the answer after a forced thinking close (`answer_lead` by default; may vary with `tools`)."""
         return self.answer_lead
+    update_lead = ""                        # opens a message to the user that a call may follow (the model said nothing yet)
     reasoning_ban = ""                      # token text banned via logit_bias after a forced close so thinking cannot reopen
     forced_call_ends_reply = False          # a named tool_choice ends the reply after its one call
     nothink_lead = ""                       # text between a no-thinking prompt and a forced call's opening

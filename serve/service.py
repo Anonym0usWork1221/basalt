@@ -389,7 +389,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                                      and not detok.pending()
                                                      and (parser.state == "reasoning"
                                                           # its thinking message is closed, and nothing was said after it
-                                                          or (parser.state == "header" and thinking_n and not answered
+                                                          or (getattr(parser, "silent", lambda: False)() and thinking_n and not answered
                                                               and not force and not thinking_closed))))):
                                         n -= 1              # the end token is not part of the reply
                                         ended_thinking = True
