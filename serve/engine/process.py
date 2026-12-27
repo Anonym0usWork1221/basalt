@@ -126,6 +126,20 @@ ENGINE_SILENCE_S = 300.0
 # for good (the engine sits idle, so no watchdog fires). Generous: a cold model load is not a hang. A process that
 # says nothing for this long is ended, and the next request starts it again.
 ENGINE_READY_S = 900.0
+
+
+def share_oom_protection(pid, proc="/proc") -> bool:
+    """The engine names itself the first victim when the machine runs out of memory. A server that was started with a negative
+    oom_score_adj (docker's --oom-score-adj, systemd's OOMScoreAdjust) is meant to stay, and is of no use without its engine:
+    the engine gets the server's value then."""
+    try:
+        own = int(Path(proc, "self", "oom_score_adj").read_text())
+        if own >= 0:
+            return False
+        Path(proc, str(pid), "oom_score_adj").write_text(str(own))
+        return True
+    except (OSError, ValueError):
+        return False
 QUIT_S = 20.0            # an engine's time to end after QUIT
 QUIT_DISK_S = 300.0      # ... with a disk tier: it writes the conversations it holds first
 
@@ -322,6 +336,8 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
                 return ""
             if relay_auto_flags(line):
                 continue
+            if line.startswith("INFO ") and not self.info:
+                share_oom_protection(self.proc.pid)
             if line.startswith("INFO "):
                 self.info.update(info_facts(line))
                 kv_rooms.extend(info_kv_rooms(line))
