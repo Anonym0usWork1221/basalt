@@ -403,7 +403,7 @@ class GlimmerParser:
             return False
         head = _unmark(b[:at]).strip()
         m_explicit = _EXPLICIT_TO_HEADER.fullmatch(head)
-        if head.startswith(ROLE):
+        while head.startswith(ROLE):            # now and then the model writes its role twice
             head = head[len(ROLE):].strip()
         recipient = head[3:].split(_CONSTRAIN, 1)[0].strip() if head.startswith("to=") else head
         self.buf = b[at + 1:]
