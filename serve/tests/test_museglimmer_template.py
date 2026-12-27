@@ -52,6 +52,57 @@ class DateLine(unittest.TestCase):
         self.assertEqual(self.render(), HF.replace("2026-01-02", datetime.now().strftime("%Y-%m-%d")))
 
 
+class RepeatedResults(unittest.TestCase):
+    """The same call with the same result, again and again: from the third time on the prompt ends with a line that says so."""
+
+    LINE = "Repeating it does not help."
+
+    def chat(self, *turns, start="go"):
+        out = [{"role": "user", "content": start}]
+        for i, (command, result) in enumerate(turns):
+            out.append({"role": "assistant", "content": None, "tool_calls": [
+                {"id": f"c{i}", "type": "function", "function": {"name": "Bash", "arguments": '{"command": "%s"}' % command}}]})
+            out.append({"role": "tool", "content": result})
+        return out
+
+    def render(self, messages, **kwargs):
+        return MuseGlimmer().template(TEMPLATE).render(messages, current_date="2026-01-02", **kwargs)
+
+    def test_one_line_stands_at_the_end_from_the_third_equal_result_on(self):
+        for n in range(1, 9):
+            text = self.render(self.chat(*[("make", "error 2")] * n))
+            self.assertEqual(text.count(self.LINE), int(n >= 3))
+            if n >= 3:
+                self.assertIn(f"The last call of Bash was made {n} times and gave the same result", text)
+                self.assertGreater(text.index(self.LINE), text.rindex("error 2"))
+
+    def test_other_calls_in_between_do_not_hide_the_loop(self):
+        text = self.render(self.chat(("make", "error 2"), ("ls", "a"), ("make", "error 2"), ("ls", "b"), ("make", "error 2")))
+        self.assertEqual(text.count(self.LINE), 1)
+
+    def test_the_line_goes_when_the_model_moves_on(self):
+        self.assertNotIn(self.LINE, self.render(self.chat(*[("make", "error 2")] * 5, ("ls", "a"))))
+
+    def test_another_result_another_command_or_two_repeats_stay_as_they_are(self):
+        for turns in ([("make", "error 2")] * 2, [("poll", f"{i} %") for i in range(4)], [(f"ls {i}", "") for i in range(5)]):
+            self.assertNotIn(self.LINE, self.render(self.chat(*turns)))
+
+    def test_results_that_differ_in_their_numbers_only_count_from_the_fifth_on(self):
+        for n in range(1, 8):
+            text = self.render(self.chat(*[("test", f"1 failed in 0.{i}s") for i in range(n)]))
+            self.assertEqual(text.count("nearly the same result"), int(n >= 5))
+
+    def test_the_user_writing_again_starts_the_count_anew(self):
+        messages = self.chat(*[("make", "error 2")] * 2) + self.chat(*[("make", "error 2")] * 2, start="again")
+        self.assertNotIn(self.LINE, self.render(messages))
+
+    def test_the_chat_itself_is_written_as_without_the_line(self):
+        messages = self.chat(*[("make", "error 2")] * 6)
+        self.assertTrue(self.render(messages).startswith(self.render(messages, add_generation_prompt=False)))
+        self.assertNotIn(self.LINE, self.render(messages, add_generation_prompt=False))
+        self.assertEqual(len(messages), 13)
+
+
 class SessionDate(unittest.TestCase):
     def test_only_glimmer_reports_a_session_date(self):
         self.assertIsNone(Dialect().session_date())
