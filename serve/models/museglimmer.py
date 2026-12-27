@@ -674,11 +674,25 @@ def video_text(times: list[float], rows: int) -> str:
     return VID_START + VID_SEP.join(f"Time: {t:.1f}s" + VIDEO_PAD * rows for t in times) + VID_END
 
 
+REPEATS_NOTED = 3    # from this many equal results of one call on, the prompt ends with a line that says so
+ALIKE_NOTED = 5      # the same for results that differ in their numbers only (a time, a process id); more, for a call that waits on progress
+
+
+def _repeat_notice(name: str, count: int, same: str) -> dict:
+    return {"role": "system", "content": (
+        f"The last call of {name} was made {count} times and gave {same} result every time. Repeating it does not help. "
+        "Do something different now, or tell the user what is blocking you.")}
+
+
 class _Renderer:
     """The pack's template, with the template's own `bos_token`, transformers' `strftime_now` (the template writes the day's
     date with it unless the render names `current_date`), each tool result named after its call (the server
     orders a turn's results by their calls and drops the ids, so the n-th result of a run answers the turn's n-th call),
-    and each call's arguments as an object (the template has no JSON parser)."""
+    and each call's arguments as an object (the template has no JSON parser).
+
+    The model copies a long run of equal failed calls instead of leaving it. So a prompt that ends with the result of a
+    call that gave the same one REPEATS_NOTED times since the user last wrote (ALIKE_NOTED, if its numbers differ) gets
+    one system line behind it. It stands at the end only: a line behind every such result is copied like the rest."""
 
     def __init__(self, source: str):
         self.inner = frontend.ChatTemplate(source)
@@ -686,8 +700,23 @@ class _Renderer:
 
     def render(self, messages, tools=None, add_generation_prompt=True, **kwargs):
         out, calls, n = [], [], 0
+        seen: dict[tuple, int] = {}
+        notice = None                      # what the last turn's results call for
         for m in messages:
+            if m.get("role") != "tool":
+                notice = None
             if m.get("role") == "tool":
+                if n < len(calls):
+                    fn = calls[n].get("function") or {}
+                    call = json.dumps([fn.get("name"), fn.get("arguments")], sort_keys=True, default=str)
+                    result = json.dumps(m.get("content"), sort_keys=True, default=str)
+                    alike = re.sub(r"\d+", "#", result)
+                    for key in ((call, result), (call, alike, "#")):
+                        seen[key] = seen.get(key, 0) + 1
+                    if seen[call, result] >= REPEATS_NOTED:
+                        notice = _repeat_notice(fn.get("name"), seen[call, result], "the same")
+                    elif seen[call, alike, "#"] >= ALIKE_NOTED:
+                        notice = _repeat_notice(fn.get("name"), seen[call, alike, "#"], "nearly the same")
                 if not m.get("name") and n < len(calls):
                     name = (calls[n].get("function") or {}).get("name")
                     if name:
@@ -708,7 +737,11 @@ class _Renderer:
                 m = dict(m, tool_calls=calls)
             else:
                 calls, n = [], 0
+                if m.get("role") == "user":
+                    seen = {}
             out.append(m)
+        if notice is not None and add_generation_prompt:
+            out.append(notice)
         kwargs.setdefault("strftime_now", lambda fmt: datetime.now().strftime(fmt))
         return self.inner.render(out, tools=tools, add_generation_prompt=add_generation_prompt, bos_token=BOS, **kwargs)
 

@@ -240,6 +240,10 @@ With tools offered, a call drafted after prose in a `to=self` message stays plai
 `</atem:function_calls>`, the guard rules out `<` as the next nonblank character. The message can still end, and the
 answer can quote a call.
 
+The model copies a long run of equal failed calls instead of leaving it. So when a prompt ends with the result of a call that
+gave the same one three times since the user last wrote (five times, if its numbers differ), one system line behind it says so.
+It is gone as soon as another call follows.
+
 A JSON response format holds the answer's message: the model reasons before it as always, with tools offered it may call one
 instead, and an update it writes first is returned with the reasoning, so the content is the JSON value alone.
 
