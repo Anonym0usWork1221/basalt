@@ -268,7 +268,7 @@ bool Runtime::batch_round() {
                 const int b = slots_in[(size_t) i];
                 const BSlot& sl = bs[(size_t) b];
                 const auto& sp = slot_sampling[(size_t) b];
-                if (!(sp.greedy || sp.temperature <= 0.0f)) any_sampled = true;
+                if (!(sp.greedy || sp.temperature <= 0.0f) && !slot_session(b).draws_by_index()) any_sampled = true;
                 const int own_lim = slot_session(b).window_limit(sl.p);
                 const int lim = (int) std::min<int64_t>(
                     {(int64_t) sl.n_dr, (int64_t) most - 1, std::max<int64_t>(0, slot_context(b) - sl.p - 1),

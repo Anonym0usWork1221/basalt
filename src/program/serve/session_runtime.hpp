@@ -351,7 +351,7 @@ public:
         if (rt_.sfx && ppl == nullptr && n_draft_ >= 4 && n_draft_ < max_window() - 1) {
             double joint = 1.0;
             for (int i = 0; i < n_draft_; ++i) joint *= (double) conf_[(size_t) i];
-            const bool sampled_req = !(req_sp.greedy || req_temperature <= 0.0f);
+            const bool sampled_req = !(req_sp.greedy || req_temperature <= 0.0f) && !rt_.session().draws_by_index();
             const bool allow_tail = !sampled_req ||
                                     rt_.policy->window(conf_.data(), n_draft_neural_, /*causal=*/true) >=
                                         std::min(n_draft_neural_ + 1, rt_.policy->max_t());

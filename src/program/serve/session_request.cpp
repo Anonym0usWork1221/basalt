@@ -37,7 +37,7 @@ void SessionRequest::decode_stats_begin() {
 int SessionRequest::draft_window() {
     if (n_draft_ > 0 && conf_[0] > 1.5f)
         return (int) std::max<int64_t>(1, std::min<int64_t>(n_draft_ + 1, most_rows()));
-    const bool sampled_req = !(req_sp.greedy || req_temperature <= 0.0f);
+    const bool sampled_req = !(req_sp.greedy || req_temperature <= 0.0f) && !rt_.session().draws_by_index();
     const int T = sampled_req ? rt_.policy->window_with_tail(conf_.data(), n_draft_neural_, n_draft_)
                               : rt_.policy->window(conf_.data(), n_draft_);
     return (int) std::max<int64_t>(1, std::min<int64_t>(T, most_rows()));
@@ -71,7 +71,7 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     const int most = rows(copy_cap), series_rows = rows(series_cap);
     if (most < 2) return;
     const bool greedy = req_sp.greedy || req_temperature <= 0.0f;
-    const bool sampled_req = !greedy;
+    const bool sampled_req = !greedy && !rt_.session().draws_by_index();
     if (series_rows > neural) {
         const bool fields = runtime_.req_imgs.empty() && req_logprobs < 0 && !script_guard.on && !req_bias_present;
         const int series = runtime_.series_window(*rt_.sfx, (size_t) produced_n, series_rows, sbuf_.data(),

@@ -187,6 +187,7 @@ protected:
     bool batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) override;
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override;
     bool batch_end(std::optional<cudaError_t> synced) override;
+    bool draws_by_index() const override { return true; }
 public:
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;

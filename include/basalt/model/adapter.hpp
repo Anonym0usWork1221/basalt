@@ -316,6 +316,10 @@ public:
     /// False: the draft policies price a window's rows by a fixed model, not by the wall-clock time rounds took, so the window
     /// widths a request runs (and with them everything counted in windows) do not vary with timing. True: measured.
     virtual bool timed_windows() const { return true; }
+    /// True: a sampled token is drawn from its row's logits, the seed and the token's index alone, and a draft is kept when it is that
+    /// token. No choice of drafts can bias such a draw, so the policies plan a sampled request's rows as a greedy one's. False: a
+    /// draft may be weighed against its own chance (DecodeRequest::drawn_drafts), and each row is chosen by the drafts before it only.
+    virtual bool draws_by_index() const { return false; }
     /// True: the engine shapes this model's rounds by what they measured (serve's batch_plan.hpp). When routed_experts() is
     /// non-zero, DraftCost prices each draft row against a fitted single-window cost model (superseding group splitting and
     /// whole-round draft switching); otherwise GroupPolicy cuts rounds into groups and SpecPolicy toggles drafts per round.
