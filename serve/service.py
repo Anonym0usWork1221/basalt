@@ -293,6 +293,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                         drained = False                 # the pass ran to the engine's DONE
                         resumed = False                 # stopped for answer now, but not at a point to close: go on
                         ended_thinking = False          # the turn ended inside the thinking
+                        said_nothing = False            # ... or behind it, before a message was opened
                         opens = False                   # the thinking is over: write the forced call's opening
                         forced_answer_lead = None       # overrides answer_lead_for(tools) when reopened thinking is closed
                         has_more = getattr(self.engine, "has_buffered_token", None)
@@ -385,9 +386,14 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                     if (not closed_early
                                             and (can_close_thinking(parser, detok)
                                                  or (self.dialect.closes_message_for_call
-                                                     and parser.state == "reasoning" and not detok.pending()))):
+                                                     and not detok.pending()
+                                                     and (parser.state == "reasoning"
+                                                          # its thinking message is closed, and nothing was said after it
+                                                          or (parser.state == "header" and thinking_n and not answered
+                                                              and not force and not thinking_closed))))):
                                         n -= 1              # the end token is not part of the reply
                                         ended_thinking = True
+                                        said_nothing = parser.state == "header"
                                         break
                                     if (force and not detok.pending()
                                             and ((self.dialect.thinks_in_blocks and not parser.buf
@@ -757,7 +763,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                         if has_grammar:
                             if resumed or quoted:
                                 gprompt0 = gprompt0 if gprompt0 is not None else base_len
-                            elif opens or forced_here:
+                            elif opens or forced_here or said_nothing:
                                 gprompt0 = base_len + len(seg) + close_n
                                 if self.dialect.closes_message_for_call and isinstance((sampling or {}).get(GRAMMAR_KEY), dict):
                                     sampling = {**(sampling or {}), GRAMMAR_KEY: dict(sampling[GRAMMAR_KEY], think=False)}

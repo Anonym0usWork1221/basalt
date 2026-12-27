@@ -146,7 +146,16 @@ class ServiceThink:
         force, `stop` "stop" or "room" when the continuation leaves no room to answer, else None."""
         close_n = 0
         lead = self.dialect.answer_lead if answer_lead is None else answer_lead
-        if ended_thinking:
+        if ended_thinking and self.dialect.closes_message_for_call and parser.state == "header":
+            # the thinking message is closed already: only the next message's opening is missing. The address is begun
+            # for the model (behind the bare role it would end the turn again), and the grammar reads it with the rest
+            close_ids = self.tok.encode(parser.message_prefix(), parse_special=True)
+            close_n = len(close_ids)
+            extra = close_ids + self.tok.encode(lead or " to", parse_special=True)
+            if room_left - len(extra) < 1:
+                return extra, close_n, force, "stop"
+            print("[server] the model ended after its thinking with nothing said, opening the answer", flush=True)
+        elif ended_thinking:
             if (self.dialect.thinks_in_blocks or self.dialect.closes_message_for_call) and force:
                 close_ids = self.tok.encode(self.dialect.reasoning_close, parse_special=True)
                 close_n = len(close_ids)

@@ -233,6 +233,35 @@ class ThinkingWrapUp(unittest.TestCase):
                 self.assertEqual(len(prompts), 3)
                 self.assertTrue(prompts[2].endswith(self.REOPEN + MuseGlimmer.reasoning_close + " to=user" + MESSAGE))
 
+    SAID_NOTHING = " to=self" + MESSAGE + "Let me address this directly." + EOM + EOT
+
+    def test_a_turn_that_ends_behind_its_closed_thinking_goes_on_to_the_answer(self):
+        prompts, events, done = self._run([self.SAID_NOTHING, "final answer" + EOT], reasoning_budget=0, max_new=200)
+        self.assertEqual(len(prompts), 2)
+        self.assertTrue(prompts[1].endswith("directly." + EOM + START + "assistant to=user" + MESSAGE))
+        self.assertEqual((self._text(events, "content"), done["finish"]), ("final answer", "stop"))
+
+    def test_with_tools_the_model_names_the_recipient_behind_its_closed_thinking(self):
+        call = (" to=get_weather" + MESSAGE + "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n"
+                "<atem:parameter name=\"city\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls>" + EOT)
+        prompts, events, done = self._run([self.SAID_NOTHING, call], tools=WEATHER, reasoning_budget=0, max_new=300)
+        self.assertEqual(len(prompts), 2)
+        self.assertTrue(prompts[1].endswith("directly." + EOM + START + "assistant to"))
+        self.assertIn(("call", "get_weather", {"city": "Paris"}), merged(events))
+
+    def test_an_answer_whose_header_names_the_role_twice_is_not_lost(self):
+        text = " to=self" + MESSAGE + "Short." + EOM + START + "assistantassistant to=user" + MESSAGE + "The whole answer." + EOT
+        for tools in (None, WEATHER):
+            _, events, done = self._run([text], tools=tools, reasoning_budget=0, max_new=300)
+            self.assertEqual((self._text(events, "content"), done["finish"]), ("The whole answer.", "stop"))
+
+    def test_a_turn_is_opened_again_once_and_never_behind_an_answer(self):
+        prompts, events, _ = self._run([self.SAID_NOTHING, EOT], tools=WEATHER, reasoning_budget=0, max_new=300)
+        self.assertEqual((len(prompts), self._text(events, "content")), (2, ""))
+        answered = " to=self" + MESSAGE + "Short." + EOM + START + "assistant to=user" + MESSAGE + "Four." + EOM + EOT
+        prompts, events, _ = self._run([answered], reasoning_budget=0, max_new=300)
+        self.assertEqual((len(prompts), self._text(events, "content")), (1, "Four."))
+
     def test_a_second_self_message_is_left_alone_while_the_server_has_not_closed_the_thinking(self):
         reply = (" to=self" + MESSAGE + "first thought" + self.REOPEN + "second thought" + EOM + START
                  + "assistant to=user" + MESSAGE + "answer" + EOT)
