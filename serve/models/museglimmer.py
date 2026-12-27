@@ -534,6 +534,16 @@ class GlimmerParser:
         end, _ = self._end()        # outside a value a framing token ends the message
         tail = "" if end < 0 else self.buf[end:]
         s = _colon((self.buf if end < 0 else self.buf[:end]).lstrip())
+        if self.sub == "discard":               # a call that may be cut short: nothing more of its block counts
+            if (i := s.find(CALLS_END)) >= 0:
+                self.buf, self.after_calls = s[i + len(CALLS_END):] + tail, True
+                return True
+            if tail:
+                self.buf = tail
+                return self._end_message(out)
+            keep = frontend.hold_back(s, (CALLS_END,))
+            self.buf = s[-keep:] if keep else ""
+            return False
         return self._between(out, s, tail) if self.sub == "between" else self._invoke(out, s, tail)
 
     def _between(self, out: list, s: str, tail: str) -> bool:
@@ -611,7 +621,18 @@ class GlimmerParser:
             return True
         if not tail and (not s or _partial_tag(s)):
             return False
-        if m := _TAG.search(s, 1):              # text between the parameters is none of the call's
+        m = _TAG.search(s, 1)
+        if s and not self.first:
+            # Text behind a parameter. A value that held the end tag was cut short there: the rest sticks to that tag, or a second
+            # end tag comes. Such a call must not run. A remark of its own is none of the call's.
+            i = min((i for i in (s.find(PARAM_END), s.find(_LOST_END_TAG)) if i >= 0), default=-1)
+            if not self.buf[0].isspace() or i >= 0 and (not m or i < m.start()):
+                self._drop_call()
+                self.buf, self.sub = s + tail, "discard"
+                return True
+            if not m and not tail:
+                return False
+        if m:                                   # text between the parameters is none of the call's
             self.buf = s[m.start():] + tail
             return True
         self.buf = s[len(s) - frontend.hold_back(s, _TAG_STARTS):] + tail if not tail else tail

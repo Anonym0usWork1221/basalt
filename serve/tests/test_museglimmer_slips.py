@@ -100,6 +100,13 @@ class Slips(unittest.TestCase):
         self.assertEqual(self.read(start + "first\n" + self.PARAM + "second\n" + self.END), (self.CALL, ""))
         self.assertEqual(self.read(start + self.PARAM + "</atem:invoke>\nthen\n" + self.INVOKE + self.PARAM + self.END), (self.CALL * 2, ""))
 
+    def test_a_value_that_may_be_cut_short_is_no_call(self):
+        """The value held its own end tag: the rest of it follows, and then the real end tag."""
+        start = MESSAGE + CALLS + "\n" + self.INVOKE + '<atem:parameter name="command">rm -r build</atem:parameter>'
+        for rest in ("-old</atem:parameter>", "\nsecond line</atem:parameter>", " </atemparameter>", "-old", "</atem:parameter>"):
+            self.assertEqual(self.read(start + rest + "\n" + self.END), ([], ""), rest)
+        self.assertEqual(self.read(start + "\nDone.\n" + self.END), ([("run", {"command": "rm -r build"})], ""))
+
     def test_white_space_before_a_quoted_tag_stays(self):
         for text in ("a call opens with <atem:function_calls> and ends", "one\n\n <atem:invoke"):
             self.assertEqual(self.read(MESSAGE + text), ([], text), text)

@@ -87,6 +87,8 @@ struct Shared {
     float* hraw = nullptr;                                               // raw head rows, reused by the drafter
     float* blog = nullptr;                                               // a batch's logits [R][V], also wide lone-slot head rows
     float* blp = nullptr;                                                // shared logprob scratch for wide lone-slot windows (> kRows)
+    bool batch_draw_sampled = false;                                     // batch_draw_together selected sample_rows_sorted
+    bk::SamplerParams batch_row_p[kBatchRows];                           // per-row params for batch_draw_all
     int32_t* io = nullptr;                                               // tokens [R], positions [R]; with adapters each row's [R]
     float* gu = nullptr;                                                 // with adapters: the MLP's gate and up rows [2][R][n_ff]
     float* ad_z = nullptr;                                               // and their steps' scratch

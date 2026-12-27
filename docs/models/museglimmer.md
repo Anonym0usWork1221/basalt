@@ -236,6 +236,9 @@ invoke line or end tag, as the call it is; what stands in a parameter's value st
 writes it. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
 is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
 
+The first `</atem:parameter>` ends a string value. Text that sticks to it, or a second end tag after it, leaves the call
+incomplete; a remark of its own is left out. A streaming client may already have seen part of the arguments. Wait for a complete call before running the tool.
+
 With tools offered, a call drafted after prose in a `to=self` message stays plain text. To keep tags from repeating after
 `</atem:function_calls>`, the guard rules out `<` as the next nonblank character. The message can still end, and the
 answer can quote a call.

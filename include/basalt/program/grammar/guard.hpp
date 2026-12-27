@@ -98,6 +98,14 @@ public:
     /// Whether the grammar takes every one of drafts[0..n) from here (nothing changes).
     bool takes(const int32_t* drafts, int n);
 
+    /// Drafts to keep in the verify window after refine_drafts(). For a sampled neural draft that was pruned with
+    /// nothing appended, keep the first refused draft in the window so its acceptance test and masked redraw stay
+    /// unbiased; scan() still refuses it and never emits it.
+    static int window_drafts(const DraftRefinement& r, int max_n, bool sampled_neural) noexcept {
+        if (sampled_neural && r.pruned && !r.added) return r.kept + 1 < max_n ? r.kept + 1 : max_n;
+        return r.n;
+    }
+
     /// Tokenizes uniquely forced grammar continuations from the current state into out[0..max_k) without mutating
     /// *this; returns the number of tokens written.
     int propose_drafts(int max_k, int32_t* out) const;
