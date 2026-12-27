@@ -92,9 +92,24 @@ class RepeatedResults(unittest.TestCase):
             text = self.render(self.chat(*[("test", f"1 failed in 0.{i}s") for i in range(n)]))
             self.assertEqual(text.count("nearly the same result"), int(n >= 5))
 
-    def test_the_user_writing_again_starts_the_count_anew(self):
-        messages = self.chat(*[("make", "error 2")] * 2) + self.chat(*[("make", "error 2")] * 2, start="again")
-        self.assertNotIn(self.LINE, self.render(messages))
+    def test_a_message_in_between_does_not_hide_the_loop(self):
+        messages = self.chat(*[("make", "error 2")] * 2) + self.chat(("make", "error 2"), start="[reminder]")
+        self.assertIn("made 3 times", self.render(messages))
+        self.assertNotIn(self.LINE, self.render(messages + [{"role": "user", "content": "Try again."}]))
+
+    def test_one_tool_that_fails_in_the_same_way_with_other_arguments_is_noted(self):
+        guesses = [(f"cat src/{w}/login.ts", f"Error: ENOENT: no such file, open '/srv/{w}/login.ts'") for w in ("a", "bb", "app", "lib")]
+        for n in range(1, 5):
+            text = self.render(self.chat(*guesses[:n]))
+            self.assertEqual(text.count("all failed in the same way"), int(n >= 3))
+        self.assertIn("The last 4 calls of Bash", text)
+
+    def test_what_works_or_fails_in_another_way_ends_the_row(self):
+        fail = lambda w: (f"cat {w}", f"cat: {w}: No such file or directory")
+        for turns in ([fail("a"), fail("b"), ("ls", "c d"), fail("e")],
+                      [fail("a"), fail("b"), ("cat c", "cat: c: Permission denied")],
+                      [(f"edit f{w}.py", f"The file /srv/f{w}.py has been updated.") for w in "abcde"]):
+            self.assertNotIn("all failed in the same way", self.render(self.chat(*turns)))
 
     def test_the_chat_itself_is_written_as_without_the_line(self):
         messages = self.chat(*[("make", "error 2")] * 6)

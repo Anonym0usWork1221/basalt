@@ -707,6 +707,34 @@ REPEATS_NOTED = 3    # from this many equal results of one call on, the prompt e
 ALIKE_NOTED = 5      # the same for results that differ in their numbers only (a time, a process id); more, for a call that waits on progress
 
 
+FAILS_NOTED = 3      # the same for one tool whose calls, each another, fail in the same way one after the other
+_FAILURE = re.compile(r"error|fail|not found|no such|not exist|denied|invalid|cannot|can't|unable|exception|timed? ?out|refused"
+                      r"|exit (?:code|status):? [1-9]", re.I)
+_PATHLIKE = re.compile(r"[\w.~:-]*[/\\][\w./\\~:-]*")
+
+
+def _text(content) -> str:
+    if isinstance(content, list):
+        return "\n".join(str(p.get("text") or "") for p in content if isinstance(p, dict))
+    return content if isinstance(content, str) else ""
+
+
+def _failure(arguments, content) -> str | None:
+    """What a failed call's result says once the call's own words, paths and numbers are out of it; None for any other."""
+    text = _text(content)
+    if len(text) > 2000 or not _FAILURE.search(text):
+        return None
+    for v in sorted((v for v in arguments.values() if isinstance(v, str) and v), key=len, reverse=True) if isinstance(arguments, dict) else ():
+        text = text.replace(v, "@")
+    return re.sub(r"\d+", "#", _PATHLIKE.sub("@", text))
+
+
+def _failing_notice(name: str, count: int) -> dict:
+    return {"role": "system", "content": (
+        f"The last {count} calls of {name} all failed in the same way. Another guess will not help. Do something different now: "
+        "find out what is there first, or tell the user what is blocking you.")}
+
+
 def _repeat_notice(name: str, count: int, same: str) -> dict:
     return {"role": "system", "content": (
         f"The last call of {name} was made {count} times and gave {same} result every time. Repeating it does not help. "
@@ -720,8 +748,9 @@ class _Renderer:
     and each call's arguments as an object (the template has no JSON parser).
 
     The model copies a long run of equal failed calls instead of leaving it. So a prompt that ends with the result of a
-    call that gave the same one REPEATS_NOTED times since the user last wrote (ALIKE_NOTED, if its numbers differ) gets
-    one system line behind it. It stands at the end only: a line behind every such result is copied like the rest."""
+    call that gave the same one REPEATS_NOTED times (ALIKE_NOTED, if its numbers differ), or of a tool that failed in the
+    same way FAILS_NOTED times running, gets one system line behind it. It stands at the end only: a line behind every such
+    result is copied like the rest."""
 
     def __init__(self, source: str):
         self.inner = frontend.ChatTemplate(source)
@@ -730,6 +759,7 @@ class _Renderer:
     def render(self, messages, tools=None, add_generation_prompt=True, **kwargs):
         out, calls, n = [], [], 0
         seen: dict[tuple, int] = {}
+        failing: dict[str, tuple] = {}     # a tool: how its last call failed, and how many in a row did so
         notice = None                      # what the last turn's results call for
         for m in messages:
             if m.get("role") != "tool":
@@ -746,6 +776,11 @@ class _Renderer:
                         notice = _repeat_notice(fn.get("name"), seen[call, result], "the same")
                     elif seen[call, alike, "#"] >= ALIKE_NOTED:
                         notice = _repeat_notice(fn.get("name"), seen[call, alike, "#"], "nearly the same")
+                    how = _failure(fn.get("arguments"), m.get("content"))
+                    last, count = failing.get(fn.get("name"), (None, 0))
+                    failing[fn.get("name")] = (how, count + 1 if how == last else 1)
+                    if notice is None and how is not None and failing[fn.get("name")][1] >= FAILS_NOTED:
+                        notice = _failing_notice(fn.get("name"), failing[fn.get("name")][1])
                 if not m.get("name") and n < len(calls):
                     name = (calls[n].get("function") or {}).get("name")
                     if name:
@@ -766,8 +801,6 @@ class _Renderer:
                 m = dict(m, tool_calls=calls)
             else:
                 calls, n = [], 0
-                if m.get("role") == "user":
-                    seen = {}
             out.append(m)
         if notice is not None and add_generation_prompt:
             out.append(notice)
