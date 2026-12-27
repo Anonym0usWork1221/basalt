@@ -333,7 +333,7 @@ bool Session::batch_draw_together(const model::BatchView& v) {
         if (!sp || !bk::sampler_rows_batchable(*sp)) return false;
         for (int j = 0; j < sg.rows; ++j) {
             bk::SamplerParams rp = *sp;
-            rp.counter = sp->counter + (uint64_t) j;
+            rp.counter = sp->counter + (uint64_t) (trees_ ? tree_h_[sg.row0 + j] : j);   // a word is drawn by its index: a tree's row by its depth
             sh_->batch_row_p[sg.row0 + j] = rp;
         }
     }

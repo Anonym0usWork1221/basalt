@@ -224,6 +224,33 @@ int main(int argc, char** argv) {
             check(redraw == rows[i][last], "slot redraws the same last pick");
         }
     }
+    // Sampled trees: a node is drawn by its depth, not by its row, in the batch as alone.
+    {
+        int32_t anchor[2 * kSlots], tree[2 * kSlots][16] = {}, rows[2 * kSlots][16] = {};
+        int accepted[2 * kSlots];
+        std::fill(std::begin(anchor), std::end(anchor), 323);
+        std::fill(std::begin(accepted), std::end(accepted), -1);
+        for (int g = 0; g < 2 * kSlots; g += kSlots) {
+            need(s[(size_t) g]->draft_batch(s.data() + g, anchor + g, pos + g, n_want + g, kSlots), "draft sampled trees");
+            for (int i = g; i < g + kSlots; ++i) need(s[(size_t) i]->draft_end(ids[i], conf[i], kDrafts, n[i], {}), "take sampled trees");
+        }
+        for (int i = 0; i < 2 * kSlots; ++i) {
+            tree[i][0] = anchor[i];
+            std::copy(ids[i], ids[i] + n[i], tree[i] + 1);
+            w[i] = {};
+            w[i].tokens = tree[i], w[i].n_tokens = n[i] + 1, w[i].pos = pos[i];
+            w[i].sampling = &sampled_k[i % 2], w[i].row_tokens = rows[i], w[i].tree_accepted = &accepted[i];
+        }
+        need(s[0]->decode_batch(s.data(), w, kSlots), "draw sampled trees together");
+        for (int i = 0; i < kSlots; ++i) {
+            const int j = kSlots + i;
+            need(s[(size_t) j]->decode_window(w[j]), "draw a sampled tree alone");
+            check(accepted[i] >= 0 && accepted[i] == accepted[j] && n[i] == n[j] &&
+                      std::memcmp(rows[i], rows[j], (size_t) w[i].n_tokens * sizeof(int32_t)) == 0,
+                  "slot " + std::to_string(i) + " draws the same words over its tree in the batch and alone, " +
+                      std::to_string(accepted[i]) + " and " + std::to_string(accepted[j]) + " kept");
+        }
+    }
     // Test a partial trim even on a card without space for the larger batch.
     int32_t offer[16] = {323}, picks[16] = {};
     int offered = 0;
