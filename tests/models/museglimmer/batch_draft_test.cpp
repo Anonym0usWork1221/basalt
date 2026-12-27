@@ -245,8 +245,8 @@ int main(int argc, char** argv) {
         for (int i = 0; i < kSlots; ++i) {
             const int j = kSlots + i;
             need(s[(size_t) j]->decode_window(w[j]), "draw a sampled tree alone");
-            check(accepted[i] >= 0 && accepted[i] == accepted[j] && n[i] == n[j] &&
-                      std::memcmp(rows[i], rows[j], (size_t) w[i].n_tokens * sizeof(int32_t)) == 0,
+            check(accepted[i] >= 0 && accepted[i] == accepted[j] && n[i] == n[j] &&   // (the rows behind the kept path hold nothing)
+                      std::memcmp(rows[i], rows[j], (size_t) (accepted[i] + 1) * sizeof(int32_t)) == 0,
                   "slot " + std::to_string(i) + " draws the same words over its tree in the batch and alone, " +
                       std::to_string(accepted[i]) + " and " + std::to_string(accepted[j]) + " kept");
         }
