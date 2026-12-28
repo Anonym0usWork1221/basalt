@@ -164,7 +164,7 @@ class EngineBatch:
             said = stamps.get("goes_on") if stamps is not None else None
             return said is True or said is not None and runs.has_result() and runs.state.last.get("finish") == said
 
-        def turn() -> str | None:   # the reply called a tool: the text its chat's next prompt begins with
+        def turn():                 # the text its chat's next prompt begins with, and whether the reply called a tool
             return stamps.get("turn") if stamps is not None and not cancel.is_set() else None
 
         def wake_slot():

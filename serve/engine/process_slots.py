@@ -285,7 +285,7 @@ class EngineSlots:
     BDONE_WAIT_S = 2.0   # a leaving consumer waits this long for its slot's BDONE (the request's draft counts)
 
     KEEP_S = 2.0         # a slot waits this long for the next pass of a reply that goes on
-    NEXT_TURN_S = 1.5    # ... and this long for the next turn of a chat whose reply called a tool,
+    NEXT_TURN_S = 1.5    # ... and this long for the next turn of its chat, where that is worth it (_turn_pays),
     TURNS_S = 15.0       # until the chat had the slot for so long while others wait for one
     PASS_MIN = 2048   # a prompt waits or gives way until the reads that passed it, each at least this long, add up to its own
 
@@ -682,39 +682,42 @@ class EngineSlots:
         new_session = session is not None and not mine and len(free) == len(self.slot_order)
         return place(mine or free, new_session=new_session)
 
-    def leave_slot(self, slot: int, stamps=None, turn: str | None = None) -> None:
+    def leave_slot(self, slot: int, stamps=None, turn: tuple[str, bool] | None = None) -> None:
         """A pass of a request is over in `slot` (caller holds slot_cv): the slot is free. With `stamps`, the request's own
         dict, its reply goes on at once: the slot stays busy for that next pass, KEEP_S at most. Else a waiting request
         takes it, wipes the conversation the next pass continues, and that pass waits at the end of the line.
-        With `turn`, the text of its prompt, the reply called a tool, and its chat is back when the tool has run, often in
-        less time than it takes to move the chat out of the slot and in again: for NEXT_TURN_S the free slot is only for
-        that chat (next_turn)."""
+        With `turn`, the text of its prompt and whether the reply called a tool, the reply is complete. An agent is back when
+        its tool has run, often in less time than it takes to move the chat out of the slot and in again: for NEXT_TURN_S the
+        free slot is only for that chat (next_turn)."""
         if stamps is not None and not stamps.get("over"):
             self.slot_kept[slot] = (stamps, time.monotonic() + self.KEEP_S)
         else:
             self.slot_busy[slot] = False
-            if turn is not None and self._turn_pays(slot):
-                self.slot_turn[slot] = (turn, time.monotonic() + self.NEXT_TURN_S)
+            if turn is not None and self._turn_pays(slot, turn[1]):
+                self.slot_turn[slot] = (*turn, time.monotonic() + self.NEXT_TURN_S)
         self.slot_cv.notify_all()
 
-    def _turn_pays(self, slot: int) -> bool:
+    def _turn_pays(self, slot: int, called: bool) -> bool:
         """Whether `slot` should wait for its chat's next turn (caller holds slot_cv): not when the chat had it for TURNS_S and
-        others wait for a slot, and only one time in four while fewer than half come back in time (slow tools): an empty slot
-        costs about as much then as the moves it saves."""
+        others wait for a slot, and only one time in four while fewer than half come back in time (slow tools, a person who
+        reads): an empty slot costs about as much then as the moves it saves. Replies that called a tool count by themselves,
+        and are taken to be back until they are not; the others have to show it, for some agents write their calls as text."""
         if len(self.admission) and time.monotonic() - self.slot_since.get(slot, 0.0) >= self.TURNS_S:
             return False
-        came = self.__dict__.setdefault("turns_came", deque(maxlen=16))
+        came = self.__dict__.setdefault("turns_came", {}).setdefault(called, deque(maxlen=16))
         self.turns_asked = getattr(self, "turns_asked", 0) + 1
-        return sum(came) * 2 >= len(came) or self.turns_asked % 4 == 0
+        return (called or len(came) > 0) and sum(came) * 2 >= len(came) or self.turns_asked % 4 == 0
 
     def awaited(self) -> dict:
         """The free slots that wait for their chat's next turn, by slot (caller holds slot_cv). None while no request runs:
         there is nothing to gain by waiting then."""
         turns, now = getattr(self, "slot_turn", {}), time.monotonic()
-        for b in [b for b, (_, until) in turns.items() if now >= until]:
-            del turns[b]
-            self.turns_came.append(False)
+        for b in [b for b, (*_, until) in turns.items() if now >= until]:
+            self._turn_over(b, False)
         return turns if any(self.slot_busy) else {}
+
+    def _turn_over(self, slot: int, came: bool) -> None:
+        self.turns_came[self.slot_turn.pop(slot)[1]].append(came)
 
     def next_turn(self, ids, stamps) -> bool:
         """Whether a slot waits for this request: its prompt begins with that slot's last one (caller holds slot_cv). The slot is
@@ -723,10 +726,9 @@ class EngineSlots:
         text = getattr(ids, "text", None)
         if stamps is None or text is None:
             return False
-        for b, (before, _) in self.awaited().items():
+        for b, (before, *_) in self.awaited().items():
             if len(text) > len(before) and text.startswith(before):
-                del self.slot_turn[b]
-                self.turns_came.append(True)
+                self._turn_over(b, True)
                 self.slot_busy[b] = True
                 self.slot_kept[b] = (stamps, float("inf"))
                 return True
@@ -761,7 +763,7 @@ class EngineSlots:
         """How long a waiting request may sleep: a slot whose request did not come back is free when its time is over."""
         now = time.monotonic()
         waits = [*getattr(self, "slot_kept", {}).values(), *getattr(self, "slot_turn", {}).values()]
-        return min([most, *(max(0.01, until - now) for _, until in waits)])
+        return min([most, *(max(0.01, until - now) for *_, until in waits)])
 
     def drop_kept(self, stamps) -> None:
         """The reply of `stamps` is over: no slot waits for its next pass, nor will one whose BDONE is still to come."""
@@ -826,8 +828,10 @@ class EngineSlots:
         keeps every slot it took: its agents' conversations may run in several at once. `goes_on`: the slot waited for this
         request, whose chat has had it since before."""
         self.slot_thread[slot] = threading.get_ident()
-        if getattr(self, "slot_turn", {}).pop(slot, None) is not None and goes_on:
-            self.turns_came.append(True)
+        turns = getattr(self, "slot_turn", {})
+        if goes_on and slot in turns:
+            self._turn_over(slot, True)
+        turns.pop(slot, None)
         if not goes_on:
             self.__dict__.setdefault("slot_since", {})[slot] = time.monotonic()
         if session is None:

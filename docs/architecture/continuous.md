@@ -83,12 +83,12 @@ newest-first preemption with preempted requests resuming before new ones) with f
   When its request ends before the read goes on (the client left), the part read stays in the slot as an idle
   conversation, which the KV pool and `--conversation-idle-seconds` can move out like any other.
 - **Slots that wait for their chat.** A reply of several passes (the server closed its thinking) keeps its slot between them.
-  After a reply that called a tool the slot is free, but for 1.5 seconds only the next turn of its chat may take it: the tool
-  is often done sooner than the conversation could leave the slot and come back, which holds up every slot. The server knows
-  the next turn by its prompt, which begins with the text of the last one, else by the engine's match of the slot's latest
-  turn. A chat that has had its slot for 15 seconds while
-  others wait for one gives it up when its turn ends. While fewer than half of the chats come back in time (slow tools), one
-  slot in four waits. When no slot runs, a free one waits for nobody.
+  After a complete reply the slot is free, but for 1.5 seconds only the next turn of its chat may take it: an agent's tool is
+  often done sooner than the conversation could leave the slot and come back, which holds up every slot. The server knows the
+  next turn by its prompt, which begins with the text of the last one, else by the engine's match of the slot's latest turn.
+  It counts how many chats are back in time, those whose reply called a tool by themselves: while fewer than half are, or as
+  long as no chat came back after a reply without a call, one slot in four waits. A chat that has had its slot for 15 seconds while others wait for one gives it up when its turn ends.
+  When no slot runs, a free one waits for nobody.
 
 Swap preemption stands in for vLLM's recompute: the tokens are the same and nothing is read again.
 
