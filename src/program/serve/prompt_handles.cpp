@@ -177,6 +177,16 @@ void Runtime::prompt_command(const std::string& cmd) {
     std::fflush(stdout);
 }
 
+int64_t Runtime::tokens_held(const HeldPrompt& p, uint64_t want_adapter) {
+    int64_t held = 0;
+    for (const SlotMeet& m : slot_meets(p.ids, p.media, want_adapter)) held = std::max(held, m.match);
+    if (p.media || want_adapter == kNoAdapter) return held;
+    if (conversations) held = std::max(held, conversations->best(p.ids, {}, want_adapter).tokens);
+    // read back in far less time than its tokens take
+    if (disk.enabled()) held = std::max(held, disk.best(p.ids.data(), p.ids.size(), {}, want_adapter).tokens);
+    return held;
+}
+
 void Runtime::left_command(const std::string& cmd) {
     char* end = nullptr;
     const uint64_t handle = std::strtoull(cmd.c_str() + 5, &end, 10);
@@ -188,11 +198,7 @@ void Runtime::left_command(const std::string& cmd) {
         if (it == prompts.end()) return;   // its request is over
         p = it->second;
     }
-    int64_t held = 0;
-    for (const SlotMeet& m : slot_meets(p.ids, p.media, want_adapter)) held = std::max(held, m.match);
-    if (conversations && !p.media && want_adapter != kNoAdapter)
-        held = std::max(held, conversations->best(p.ids, {}, want_adapter).tokens);
-    std::printf("LEFT %llu %lld\n", (unsigned long long) handle, (long long) held);
+    std::printf("LEFT %llu %lld\n", (unsigned long long) handle, (long long) tokens_held(p, want_adapter));
     std::fflush(stdout);
 }
 

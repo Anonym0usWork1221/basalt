@@ -207,6 +207,9 @@ void serving_session_edges() {
         store.flush();
         check(store.stats().files == 1, "the shared prompt image reaches disk");
         const auto handle = fixture.hold(prompt);
+        check(fixture.runtime->tokens_held({prompt, false}, 0) == 8192, "a waiting prompt counts what the disk holds of it");
+        check(fixture.runtime->tokens_held({prompt, false}, 1) == 0, "another adapter's prompt counts nothing of it");
+        check(fixture.runtime->tokens_held({prompt, true}, 0) == 0, "a prompt with pictures counts in full");
         for (int slot = 0; slot < 6; ++slot)
             check(fixture.admit(slot, handle, slot < 5) == 8192, "disk-backed receivers all restore the same prompt");
         fixture.finish();

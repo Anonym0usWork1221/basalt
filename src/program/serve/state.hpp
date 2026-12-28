@@ -457,8 +457,10 @@ public:
     void prompt_free_input(const std::string& line);
     /// Apply queued partial-slot owner releases/handoffs on the main loop.
     void drain_partial_releases();
+    /// The tokens of a prompt that an idle slot, a conversation in RAM or one on disk holds.
+    int64_t tokens_held(const HeldPrompt& p, uint64_t want_adapter);
     /// LEFT <handle>, on the serving thread, also between two chunks of a read and beside one: `LEFT <handle> <n>`, the
-    /// tokens of a held prompt that an idle slot or a conversation in RAM holds. The server orders its waiting prompts by it.
+    /// tokens_held of a held prompt. The server orders its waiting prompts by it.
     void left_command(const std::string& line);
     void answer_left();   ///< the LEFT lines that wait behind a read
     /// PMATCH <handle> [adapter=<name>] and direct PFREE <handle> on the main loop.
