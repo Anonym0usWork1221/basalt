@@ -419,6 +419,7 @@ class EngineSlots:
         within the `room` left (PASS_MIN). A slot kept for a reply whose next pass is here is free for that pass."""
         with self.slot_cv:
             least = min((e[0] for e in self.wait_lens), default=0)
+            self.kept_slot(None)
             kept = getattr(self, "slot_kept", {})
             slots = sum(1 for b, busy in enumerate(self.slot_busy) if not busy or b in kept and kept[b][1] == float("inf"))
             if (0 < least * 2 <= plen and slots >= free and
@@ -646,8 +647,8 @@ class EngineSlots:
 
     def kept_slot(self, stamps) -> int | None:
         """The slot that waits for the next pass of the request of `stamps` (caller holds slot_cv). That pass asks, so it is
-        here, and the slot waits however long another prompt's read holds the control lines. Slots whose request did not
-        come back in time are free from here on."""
+        here, and the slot waits however long another prompt's read holds the control lines: from here on the pass may wait
+        for nothing that a request without a slot holds. Slots whose request did not come back in time are free from here on."""
         mine, now = None, time.monotonic()
         for b, (owner, until) in list(getattr(self, "slot_kept", {}).items()):
             if owner is stamps:
@@ -671,6 +672,8 @@ class EngineSlots:
         """The reply of `stamps` is over: no slot waits for its next pass, nor will one whose BDONE is still to come."""
         if getattr(self, "slot_cv", None) is None:
             return
+        if (permit := stamps.pop("permit", None)) is not None:
+            self._release_prompt(permit)
         with self.slot_cv:
             stamps["over"] = True
             slot = self.kept_slot(stamps)

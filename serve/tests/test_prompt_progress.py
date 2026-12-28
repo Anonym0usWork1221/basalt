@@ -279,8 +279,8 @@ class EngineLines(unittest.TestCase):
         eng._send = lambda cmd, target=None: sent.append(cmd)
         real_reserve = eng._reserve_prompt
 
-        def reserve_then_restart(cancel):
-            permit = yield from real_reserve(cancel)
+        def reserve_then_restart(cancel, permit=None):
+            permit = yield from real_reserve(cancel, permit)
             eng.gen += 1
             return permit
 

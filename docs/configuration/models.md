@@ -146,8 +146,8 @@ waits are in one queue, first come first served:
 When a request forces a tool call, thinking and making the call count as one turn even with both limits off.
 Later requests can use other free slots, but cannot take that turn's place between the two passes.
 
-Any other reply that needs a second pass keeps its slot for it. When the server closes the thinking (a thinking budget, a
-loop, "answer now"), the answer follows at once in the same slot, and waiting requests start after it.
+Any other reply whose thinking the server ends (a thinking budget, a loop, `/v1/answer_now`, or its own
+`thinking_temperature`) keeps its slot for the answer. The answer follows at once, and waiting requests start after it.
 
 ## What a swap keeps
 

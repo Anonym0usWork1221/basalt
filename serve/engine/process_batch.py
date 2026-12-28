@@ -69,21 +69,23 @@ class EngineBatch:
             raise EngineDied("the engine is unavailable; this request was not sent")
         self._reset_read()
         self._reset_windows()
-        if stamps is not None:
-            with self.slot_cv:
-                self.kept_slot(stamps)      # a reply's next pass is here: its slot waits for it from now on
-        permit = yield from self._reserve_prompt(cancel)
-        if permit is None:
-            return
+        # A reply that goes on kept its permit with its slot. The requests ahead of it in the line for either may wait for that slot.
+        permit = stamps.pop("permit", None) if stamps is not None else None
         held = None
         try:
+            reserved = yield from self._reserve_prompt(cancel, permit)
+            if reserved is None:
+                return
+            permit = reserved
             held, n = self._begin_prefix(ids, embeddings, sampling, session, pin_session,
                                          expected_gen=self.prompt_permits[permit])
             held["permit"] = permit
             if isinstance(ids, PromptText):     # counted: an over-long prompt is refused here, before the stream starts
                 max_new = ids.settle(n, int(max_new), self.max_context)
                 yield None
-            if not (yield from self._wait_prefix(held.get("flight"), cancel)):
+            with self.slot_cv:
+                back = stamps is not None and self.kept_slot(stamps) is not None    # its slot holds the prompt's start
+            if not back and not (yield from self._wait_prefix(held.get("flight"), cancel)):
                 return
             yield from self._generate_batched(ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon,
                                               pin_session=pin_session, stamps=stamps)
@@ -93,7 +95,11 @@ class EngineBatch:
                     self._prefix_release(held)
                     self._free_prompt(held)
             finally:
-                self._release_prompt(permit)
+                if permit is not None:
+                    if stamps is not None and stamps.pop("stays", False) and not cancel.is_set():
+                        stamps["permit"] = permit       # for the next pass, or for drop_kept
+                    else:
+                        self._release_prompt(permit)
 
     def _generate_batched(self, ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon,
                           pin_session=False, stamps=None):
@@ -532,6 +538,7 @@ class EngineBatch:
                             beat = time.monotonic()
                             while not cancel.is_set():
                                 with self.slot_cv:
+                                    self.kept_slot(None)
                                     if self.admission.room_may_ask(place, self.slot_ends, not any(self.slot_busy)):
                                         break
                                     self.slot_cv.wait(timeout=1.0)
@@ -678,8 +685,8 @@ class EngineBatch:
             raise
         finally:
             drain = None
-            # the reply goes on after this pass: True, or the finish a pass ends with when it does
-            goes_on = stamps.pop("goes_on", None) if stamps is not None else None
+            # the reply goes on after this pass: True, or the finish a pass ends with when it does (the service says it for each pass)
+            goes_on = stamps.get("goes_on") if stamps is not None else None
             delivered = len(out) - run0 if phase == "solo" else len(out) - admit0 if phase == "admit" else 0
             try:
                 # A closed stream can leave _control suspended. Clear before giving up control,
@@ -739,6 +746,8 @@ class EngineBatch:
             if delivered and runs.state.last is runs.totals["carried_last"]:
                 runs.totals["generated"] += delivered
                 runs.state.last["finish"] = "cancel" if cancel.is_set() else "error"
+            if goes_on:
+                stamps["stays"] = goes_on is True or runs.has_result() and runs.state.last.get("finish") == goes_on
             # Wait outside slot_cv. The reader needs it to deliver BDONE.
             self._finish_batch(runs, drain, cancel, stamp_eff, stamps if goes_on is True else None)
 

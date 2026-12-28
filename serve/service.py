@@ -261,8 +261,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                         if pin_session:
                             more = {**more, "pin_session": True}
                         if takes_stamps:
-                            if cut_pass:                # a pass that ends on the thinking's cap goes on: its slot waits for it
-                                stamps["goes_on"] = "length"
+                            # whether the reply goes on after this pass, so that its slot waits for the next one: a pass that
+                            # ends on the thinking's cap does, and one the server ends below to close the thinking
+                            stamps["goes_on"] = "length" if cut_pass else None
                             more = {**more, "stamps": stamps}
                         pass_sampling, phase_thinking = phase_sampling(sampling, thinking, may_think)
                         phase_stopped = False
@@ -542,7 +543,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                         and at_text_boundary(parser, detok)):
                                     if soft is not None:
                                         soft.set()      # the tag closed the thinking: the next pass answers
-                                        phase_stopped = True
+                                        stamps["goes_on"] = phase_stopped = True
                                     elif n < max_new and not force:
                                         resumed = True  # no soft stop, end this pass at the phase boundary
                                         break
@@ -557,6 +558,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                             wrap = self._wrap_at_budget(soft, capped, pass_last0, cap, max_new, n,
                                                                         len(seg), is_rest_of_ctx())
                                             over = not wrap
+                                            if over:
+                                                stamps["goes_on"] = True
                                         if wrap:
                                             break
                                 if live is not None:
@@ -566,6 +569,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                     if live.answer_now.is_set() and parser.state == "reasoning":
                                         if soft is not None:
                                             soft.set()      # the close follows the engine's last token
+                                            stamps["goes_on"] = True
                                         elif at_text_boundary(parser, detok):
                                             wrap = asked = True
                                             break
@@ -596,7 +600,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                             leaving = True                  # an unacknowledged STOP below must not replace this
                             raise
                         finally:
-                            if takes_stamps and not leaving and (wrap or opens or ended_thinking or resumed or quoted):
+                            if not leaving and (wrap or opens or ended_thinking or resumed or quoted):
                                 stamps["goes_on"] = True
                             try:
                                 gen.close()             # STOP and drain to this request's DONE under the fifo
