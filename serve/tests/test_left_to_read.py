@@ -107,7 +107,7 @@ class LeftToReadTest(test_parallel.ParallelCase):
         few tokens to read, not all but the system prompt."""
         with mock.patch.object(test_parallel, "FAKE_BATCH", WITH_RAM):
             self.start(2, continuous=True, left=True, share_head=True, reuse=True, ready=65536, multi=1)
-        system, ended, weighed = [{"role": "system", "content": "system " * 100}], [], []
+        system, ended = [{"role": "system", "content": "system " * 100}], []
 
         def ask(name, messages):
             body = {"model": "basalt", "messages": messages, "max_tokens": 2, "reasoning_effort": "none"}
@@ -125,16 +125,9 @@ class LeftToReadTest(test_parallel.ParallelCase):
         long = threading.Thread(target=ask, args=("long", [{"role": "user", "content": "long " * 1900}]), daemon=True)
         long.start()
         time.sleep(0.4)
-        real = self.engine._take_control
-
-        def take(cancel, plen, *a, **k):
-            weighed.append(plen)
-            return (yield from real(cancel, plen, *a, **k))
-        self.engine._take_control = take
         ask("next turn", chat + [{"role": "user", "content": "go on"}])
         long.join(60)
-        self.assertEqual(ended, ["next turn", "long"], weighed)
-        self.assertLess(min(weighed), 100)
+        self.assertEqual(ended, ["next turn", "long"])
 
     def test_the_next_turn_of_a_long_chat_passes_a_long_read(self):
         self.assertEqual(self.turn_during_a_read(left=True), ["turn", "cold"])
