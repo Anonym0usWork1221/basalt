@@ -237,7 +237,7 @@ class EngineBatch:
         place = self.admission.arrive()   # this request's place in the line for KV room
         solo_again = 0
         whole, passed, passing = 0, 0, 0   # tokens this request had to read, of the reads that passed it, of the one passing now
-        self._tl.passed = 0                # the same while it waits for the control lines
+        self._tl.passed = 0                # the reads that pass it while it waits for the control lines, less what it has read itself
         # _start clears batch while loading. Keep the request's counters through a restart or a
         # close on another thread, without looking them up again on the thread doing the cleanup.
         last0 = self.last
@@ -455,7 +455,8 @@ class EngineBatch:
                             # PP/PL and DONE prompt_ms share a clock, rounded to different precisions.
                             elapsed = max(runs.state.read_ms, pp.get("ms", 0))
                             yielded_read = (runs.first[0] if runs.first else pp.get("cache", 0), reached, elapsed)
-                            self._tl.passed = passed            # counted on while it waits
+                            read = max(0, whole - to_read())    # it is passed for its whole length, not for what is left
+                            self._tl.passed = passed - read
                             self._release_control()
                             holding = False
                             with self.slot_cv:
@@ -463,7 +464,7 @@ class EngineBatch:
                             ok = yield from take_control(after_epoch=ctl_epoch)
                             if not ok:
                                 return
-                            passed = max(passed + max(passing, self.PASS_MIN), self._tl.passed)
+                            passed = max(passed + max(passing, self.PASS_MIN), self._tl.passed + read)
                             holding, born = True, self.gen
                             attach(match=slot_gen != born)
                             if slot_gen != born:                # engine restarted while waiting: re-pick on new gen

@@ -700,10 +700,12 @@ class ParallelService(ParallelCase):
         self.assertFalse(any(self.engine.slot_busy))
 
     def control_order(self, waiters):
-        """`waiters`: (name, prompt length, gave way); all wait for the control lines -> the order they get them in"""
+        """`waiters`: (name, prompt length, gave way[, what passed it]); all wait for the control lines -> the order they get
+        them in"""
         e, order = self.engine, []
 
-        def take(name, plen, gave_way):
+        def take(name, plen, gave_way, passed=0):
+            e._tl.passed = passed
             for _ in e._take_control(threading.Event(), plen, after_epoch=e.ctl_epoch if gave_way else None):
                 pass
             order.append(name)
@@ -732,6 +734,53 @@ class ParallelService(ParallelCase):
         # a longer read that gave way lets one under half its length pass, also when that one gave way itself
         self.assertEqual(self.control_order([("gave way", 2800, True), ("half", 1200, True), ("new", 1300, False)]),
                          ["half", "new", "gave way"])
+
+    def test_who_goes_next_once_a_prompt_has_been_passed_enough(self):
+        self.start(2)
+        short = ("short", 100, False)
+        self.assertEqual(self.control_order([("long", 3000, False, 3000), short]), ["long", "short"])
+        self.assertEqual(self.control_order([("gave way", 2800, True, 2800), short]), ["gave way", "short"])
+        # a read that has begun comes before a prompt that waits for its own, and may still be passed itself
+        self.assertEqual(self.control_order([("long", 3000, False, 3000), ("gave way", 2800, True), short]),
+                         ["short", "gave way", "long"])
+        # a read does not give way when the one it once passed would go next, and not the shorter one
+        e = self.engine
+        for passed, least in ((8999, 100), (9000, 0)):
+            e.wait_lens[:] = [[9000, 1, None, 9000, passed], [100, 0, None, 100, 0]]
+            self.assertEqual(e._shorter_waiting(4000), least)
+        e.wait_lens[:] = [[9000, 0, None, 9000, 9000], [100, 0, None, 100, 0]]      # one that has not begun waits for this read
+        self.assertEqual(e._shorter_waiting(4000), 100)
+        e.wait_lens.clear()
+
+    def test_a_read_gives_way_only_to_a_request_that_goes_next(self):
+        """A long read goes on where it stopped, so ever less of it is left. It is passed for its whole length all the same: when
+        only the rest counted it gave way at every chunk and went on at once, and the running replies stood still meanwhile."""
+        self.start(4, slot0_solo=True, ready=65536)
+        over, done, res = threading.Event(), [], {}
+
+        def shorts(i):
+            while not over.is_set():
+                self.chat(f"short {i} " + "bb " * 100, max_tokens=2)
+                done.append(i)
+        threads = [threading.Thread(target=shorts, args=(i,)) for i in range(10)]
+        for th in threads:
+            th.start()
+        deadline = time.time() + 10
+        while len(done) < 10 and time.time() < deadline:
+            time.sleep(0.01)
+        long = threading.Thread(target=lambda: res.setdefault("r", self.chat("aaaa " * 12000, max_tokens=2)))
+        long.start()
+        long.join(30)
+        over.set()
+        for th in (long, *threads):
+            th.join(30)
+        self.assertIn("r", res)
+        lines = [x.split() for x in self.log.read_text().splitlines()]
+        lines = [f for f in lines if f[0] in ("BGEN", "YIELD")]
+        size = max(int(f[2]) for f in lines if f[0] == "BGEN")
+        after = [b for a, b in zip(lines, lines[1:]) if a[0] == "YIELD"]
+        self.assertTrue(after, "it gave way")
+        self.assertFalse([f for f in after if f[0] == "BGEN" and int(f[2]) == size], "gave way and went on itself")
 
     def test_a_waiting_long_prompt_is_passed_for_its_own_length_only(self):
         """Short requests keep coming while long ones wait for the control lines. The oldest long one goes next once the reads
