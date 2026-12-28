@@ -322,14 +322,18 @@ int main(int argc, char** argv) {
             w[i].sampling = &sampled_k[i % 2], w[i].row_tokens = rows[i], w[i].tree_accepted = &accepted[i];
         }
         need(s[0]->decode_batch(s.data(), w, kSlots), "draw sampled trees together");
+        int trees = 0;
         for (int i = 0; i < kSlots; ++i) {
             const int j = kSlots + i;
             need(s[(size_t) j]->decode_window(w[j]), "draw a sampled tree alone");
-            check(accepted[i] >= 0 && accepted[i] == accepted[j] && n[i] == n[j] &&   // (the rows behind the kept path hold nothing)
-                      std::memcmp(rows[i], rows[j], (size_t) (accepted[i] + 1) * sizeof(int32_t)) == 0,
+            // a tree that is one chain runs as a path, whose rows all hold a pick; behind a tree's kept path they hold nothing
+            const int kept = accepted[i] < 0 ? n[i] + 1 : accepted[i] + 1;
+            trees += accepted[i] >= 0;
+            check(accepted[i] == accepted[j] && n[i] == n[j] && std::memcmp(rows[i], rows[j], (size_t) kept * sizeof(int32_t)) == 0,
                   "slot " + std::to_string(i) + " draws the same words over its tree in the batch and alone, " +
                       std::to_string(accepted[i]) + " and " + std::to_string(accepted[j]) + " of " + std::to_string(n[i]) + " kept");
         }
+        check(trees > 0, std::to_string(trees) + " of them branch");
     }
     // Test a partial trim even on a card without space for the larger batch.
     int32_t offer[16] = {323}, picks[16] = {};
