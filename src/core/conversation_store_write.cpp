@@ -514,11 +514,17 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
     Aligned stage(kStage);
     if (!stage.p) { error = "no write buffer"; return false; }
     // One process writes at a time: from here until the index has the conversation (the caller then lets go), no other
-    // removes a file this one finds there.  Both locks are taken before mu_: a holder that does not let go costs
+    // removes a file this one finds there.  A free writer lock is taken under mu_, so another_writes_locked() never meets this
+    // store's own before writer_lock_ names it: an admission that did removed no file and refused its conversation for want
+    // of room.  A held one is waited for before mu_, as the directory's lock is: a holder that does not let go costs
     // this write, never a mutex held through the wait.  The writer thread parks behind a slow legitimate writer
     // (re-checking the job is still wanted) instead of abandoning it at the bound; a request thread keeps it.
     basalt::platform::FileLock taken;
-    if (!basalt::platform::lock_file_within(dir_ + "/" + kWriterName, kWriterLockWaitMs, taken, progress)) {
+    const bool at_once = [&] {
+        std::lock_guard<std::mutex> lk(mu_);
+        return basalt::platform::try_lock_file(dir_ + "/" + kWriterName, writer_lock_);
+    }();
+    if (!at_once && !basalt::platform::lock_file_within(dir_ + "/" + kWriterName, kWriterLockWaitMs, taken, progress)) {
         // Only real contention is worth waiting out again: a permanent error (the lock path is a directory, say)
         // fails identically on every retry, so the writer fails the job at once and keeps the stored snapshot
         // instead of spinning a core or parking behind it.
@@ -558,7 +564,7 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
             std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
             backoff_ms = std::min<int64_t>(backoff_ms * 2, 1000);
         }
-        if (!dl->held()) {
+        if (!dl->held()) {   // (writer_lock_ goes with the end of the write)
             basalt::platform::unlock_file(taken);
             error = "conversation store: cannot lock the directory: " +
                     basalt::platform::os_error_text((uint32_t) basalt::platform::lock_errno()) + " (" +
@@ -566,7 +572,7 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
             return false;
         }
         std::lock_guard<std::mutex> lk(mu_);
-        writer_lock_ = std::move(taken);
+        if (!at_once) writer_lock_ = std::move(taken);
         refresh_locked();
     }
     // A part file (block or state): named by its prefix and bytes; written unless it is there already.

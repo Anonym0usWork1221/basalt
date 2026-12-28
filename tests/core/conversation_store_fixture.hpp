@@ -37,6 +37,18 @@ struct ConversationStoreFixture {
     static std::unique_lock<std::timed_mutex> hold_writer(ConversationStore& st) {
         return std::unique_lock<std::timed_mutex>(st.write_mu_);
     }
+    /// What an admission of `need` bytes finds while the writer thread begins a queued conversation, its job taken and its
+    /// writer lock not known to the store yet: 1 room, 0 none, -1 when the writer was past that point before it was looked at.
+    static int room_as_a_write_begins(ConversationStore& st, uint64_t need) {
+        for (;; std::this_thread::yield()) {
+            std::lock_guard<std::mutex> lk(st.mu_);
+            if (st.writer_lock_.handle != -1 || (st.queue_.empty() && !st.busy_)) return -1;
+            if (st.active_write_ == nullptr) continue;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));   // the writer goes on until it needs mu_
+            st.evict_locked(need);
+            return st.counted_bytes_locked() <= st.budget_ - need;
+        }
+    }
 };
 }  // namespace basalt::core
 
@@ -364,6 +376,7 @@ void cleared_store(const std::string& dir, uint64_t id);
 void failed_write_keeps_stored(const std::string& dir, uint64_t id);
 void put_failure_keeps_stored(const std::string& dir, uint64_t id);
 void dir_lock_fail_closed(const std::string& dir, uint64_t id);
+void own_write_leaves_room(const std::string& dir, uint64_t id);
 void permanent_blockers_after_open(const std::string& dir, uint64_t id);
 void index_leaves_the_loads_buffers(const std::string& dir, uint64_t id);
 void index_before_name(const std::string& dir, uint64_t id);

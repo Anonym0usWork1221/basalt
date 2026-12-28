@@ -544,6 +544,7 @@ int main() {
     failed_write_keeps_stored(dir + "-failed", id);
     put_failure_keeps_stored(dir + "-put-failure", id);
     dir_lock_fail_closed(dir + "-dirlock", id);
+    own_write_leaves_room(dir + "-own-write", id);
     permanent_blockers_after_open(dir + "-blockers", id);
     index_leaves_the_loads_buffers(dir + "-index-buffers", id);
     index_before_name(dir + "-index", id);

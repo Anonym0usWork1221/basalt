@@ -147,6 +147,40 @@ void dir_lock_fail_closed(const std::string& dir, uint64_t id) {
     }
     remove_dir(dir);
 }
+// A full folder makes room for the next conversation while the store's own writer begins one: its writer lock is not another
+// process's.  An admission that met it before the store knew it as its own removed no block or state file of what it evicted, and
+// refused the conversation.
+void own_write_leaves_room(const std::string& dir, uint64_t id) {
+    std::string err;
+    const auto convo = [](int32_t seed) {
+        std::vector<int32_t> ids(1000);
+        for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t) (i * 5) + seed;
+        return image(ids, {900});   // most of it in its checkpoint's state file
+    };
+    {
+        Store st;
+        CHECK(st.open(dir, id, 40ull << 20, err));
+        int32_t seed = 0;
+        const auto put = [&] { return st.put(convo(++seed), 1ull << 30); };
+        while (st.stats().evicted == 0 && seed < 64) {
+            CHECK(put());
+            st.flush();
+        }
+        CHECK(st.stats().evicted > 0);
+        const uint64_t need = convo(0).bytes();
+        int looked = 0;
+        for (int i = 0; i < 200 && looked < 3; ++i) {   // the writer can be past the point before it is looked at
+            CHECK(put());
+            const int room = ConversationStoreFixture::room_as_a_write_begins(st, need);
+            CHECK(room != 0);
+            looked += room >= 0;
+            st.flush();
+        }
+        CHECK(looked > 0);
+    }
+    remove_dir(dir);
+}
+
 // A lock file turned permanently un-lockable after the store opened: the background writer must fail the job
 // promptly rather than spin a core (writer lock) or park forever (directory lock), and the stored conversation
 // must survive the failed write. Removing the blocker lets the next write land. (giveen's second report.)
