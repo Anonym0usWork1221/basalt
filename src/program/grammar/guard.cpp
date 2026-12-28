@@ -202,6 +202,9 @@ std::string_view recipient(std::string_view header, std::string_view role) {
     return trim(note.empty() ? rest : rest.substr(0, rest.find(note)));
 }
 
+// Whether a message to `to` is part of what the reply says: its thinking is addressed to itself.
+bool says(std::string_view to) { return !to.empty() && to != tool_form().think_to; }
+
 // The recipient of a header in the middle of a text, with no control token before it: a name that starts with a letter and has no
 // blank after it, but for a note of one word.
 std::string_view bare_recipient(std::string_view text) {
@@ -256,6 +259,21 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
         for (; state_.header && at < n_prompt; ++at)
             if (prompt[at] >= 0 && (size_t) prompt[at] < pv_.vocab->size()) state_.said += pv_.vocab->bytes((int32_t) prompt[at]);
         state_.begun = std::min(begin_header(0, state_.said), head_.size());
+        // a reply that goes on: the prompt holds its messages so far, behind the last turn's end
+        at = n_prompt;
+        while (at > 0 && !is_end((int32_t) prompt[at - 1])) --at;
+        std::string header;
+        for (bool open = false; at < n_prompt && !state_.addressed; ++at) {
+            if (prompt[at] == header_open_) {
+                open = true;
+                header.clear();
+            } else if (prompt[at] == pv_.header_end) {
+                state_.addressed = open && trim(header).starts_with(role_) && says(recipient(header, role_));
+                open = false;
+            } else if (open && prompt[at] >= 0 && (size_t) prompt[at] < pv_.vocab->size()) {
+                header += pv_.vocab->bytes((int32_t) prompt[at]);
+            }
+        }
     }
     if (!rg.grammar) {
         if (!ban_think_) return true;
@@ -345,6 +363,7 @@ Guard::Hold Guard::hold_call(State& s, int32_t token, const std::string& b) cons
         if (unnamed(s)) return Hold::refused;
         if (std::string_view(s.said).ends_with(form.call_start)) return Hold::refused;   // the tag broke off
         const std::string_view to = s.header ? recipient(s.said, role_) : bare_recipient(s.said);
+        if (says(to)) s.addressed = true;
         if (!to.empty()) s.draft = to == form.think_to ? Draft::text : Draft::none;
         else if (s.draft != Draft::none) s.draft = Draft::text;   // a bare header end stays in the same message
         const auto tool = std::find(call_names_.begin(), call_names_.end(), to);
@@ -361,6 +380,8 @@ Guard::Hold Guard::hold_call(State& s, int32_t token, const std::string& b) cons
 }
 
 bool Guard::unnamed(const State& s) const { return !s.st.active() && s.header && recipient(s.said, role_).empty(); }
+
+bool Guard::unsaid(const State& s) const { return hold_calls_ && !s.st.active() && !s.addressed; }
 
 size_t Guard::begin_header(size_t begun, std::string_view b) const {
     for (const char c : b) {
@@ -417,12 +438,16 @@ void Guard::forbid_held(size_t n_words, const uint32_t*& bits) {
     const bool nobody = unnamed(state_);
     const bool begins = !state_.st.active() && state_.header && state_.begun < head_.size();
     const bool draft = state_.draft == Draft::open || state_.draft == Draft::closed;
-    if (!text && !cut && !opens && !nobody && !begins && !draft) return;
+    const bool silent = unsaid(state_);
+    if (!text && !cut && !opens && !nobody && !begins && !draft && !silent) return;
     if (bits != mask_bits_.data()) mask_bits_.assign(bits, bits + n_words);
     const auto forbid = [&](size_t t) { mask_bits_[t >> 5] &= ~(1u << (unsigned) (t & 31u)); };
     if (text)
         for (int32_t t : pv_.framing) forbid((size_t) t);
     if (cut || nobody) forbid((size_t) pv_.header_end);
+    if (silent)
+        for (int32_t t : pv_.vocab->end_ids())
+            if (t >= 0 && (size_t) t < pv_.vocab->size()) forbid((size_t) t);
     if (begins) {
         for (size_t t = 0; t < pv_.vocab->size(); ++t) {
             const int32_t token = (int32_t) t;
@@ -502,7 +527,7 @@ bool Guard::feed_state(State& s, int32_t token) const {
     }
     const auto& ends = pv_.vocab->end_ids();
     if (std::find(ends.begin(), ends.end(), token) != ends.end()) {
-        if (s.st.active() && !s.st.allows_end()) return false;
+        if (s.st.active() ? !s.st.allows_end() : unsaid(s)) return false;
         if (s.blocks && token == pv_.think_close) s.phase = Phase::done;   // the answer block ended
         return accept_ok();
     }

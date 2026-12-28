@@ -235,7 +235,8 @@ other than a string read as JSON. The tool grammar holds a call from its message
 request's tools, read as the parser reads it, or from a message that opens with `<atem`. So a tag cannot break off into `<|message|>` or
 lose its colon, a value's closing tag included, a framing token cannot stand in a parameter's value, and a message to a tool cannot end
 without its call. With tools offered every message begins with its recipient, as in training: the model may leave it out, and then tends to
-make up a tool's result in place of the call, or writes the call's arguments as its answer. The parser reads a call without an address,
+make up a tool's result in place of the call, or writes the call's arguments as its answer. A reply ends only after it has begun a message to
+the user or a tool, not on its reasoning. The parser reads a call without an address,
 and with `--no-grammar` one with a lost colon, invoke line or end tag, as the call it is; what stands in a parameter's value stays as the
 model wrote it. The schema of a `json_schema` response format is stated in the system message, as the template
 writes it. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`

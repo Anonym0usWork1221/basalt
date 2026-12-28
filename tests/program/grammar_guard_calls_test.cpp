@@ -1,5 +1,5 @@
 // tests/program/grammar_guard_calls_test.cpp - grammar_guard_test cases: a form with call_start (Muse Glimmer), whose calls are
-// held from their message's start whatever slip the opening tag would take, and whose messages all begin with their recipient. A framing token is never text there, while the
+// held from their message's start whatever slip the opening tag would take, whose messages all begin with their recipient, and whose replies do not end on a thought. A framing token is never text there, while the
 // same characters spelled out in ordinary tokens are (CPU only).
 #include "grammar_guard_fixture.hpp"
 
@@ -94,7 +94,7 @@ void guard_calls_cases() {
         int32_t tok = -1;
         CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == id(" to="));
         CHECK(!d.allows(id("<|message|>")) && d.allows(id(" to=")) && d.allows(id("to=")) && d.allows(id(" ")) && !d.allows(id("plan")));
-        CHECK(!d.allows(id("assistant")) && !d.allows(id("<")) && d.allows(id("<|eot|>")) && d.allows(id("<|end_of_text|>")));
+        CHECK(!d.allows(id("assistant")) && !d.allows(id("<")) && !d.allows(id("<|eot|>")) && !d.allows(id("<|end_of_text|>")));
     }
     {
         Guard g = guard();   // the role itself is held as well
@@ -192,6 +192,37 @@ void guard_calls_cases() {
     CHECK(refused(cat({{" to=", "self"}, kMsg, {"plan"}, kNext, kUser, {"plan"}, kEnd})) == -1);
     CHECK(refused(cat({kUser, {"plan"}, kEnd})) == -1);
 
+    // a reply does not end before it has said something: in its thinking, behind it, or in the next header
+    const Text kSelf = {" to=", "self", "<|message|>", "plan"};
+    for (const Text& end : {kEnd, Text{"<|end_of_text|>"}}) {
+        CHECK(refused(end) == 0 && refused(cat({kSelf, end})) == 4);
+        CHECK(refused(cat({kSelf, {"<|eom|>"}, end})) == 5 && refused(cat({kSelf, kNext, end})) == 7);
+        CHECK(refused(cat({kSelf, kNext, {" to=", "user"}, end})) == 9);
+        CHECK(refused(cat({kSelf, kNext, kUser, end})) == -1 && refused(cat({kSelf, kNext, kUser, {"plan"}, kNext, kSelf, end})) == -1);
+        CHECK(refused(cat({kSelf, kNext, kFact, call, end})) == -1);
+    }
+    {
+        Guard g = guard();
+        const auto v = ids(cat({kSelf, kEnd}));
+        CHECK(g.scan(v.data(), (int) v.size(), 0) == 4);
+        Draws d{{id("<|eom|>")}, {}, {}};
+        int32_t tok = -1;
+        CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == id("<|eom|>"));
+        CHECK(!d.allows(id("<|eot|>")) && !d.allows(id("<|end_of_text|>")) && d.allows(id("plan")));
+    }
+    // a reply that goes on: what its prompt holds of it counts, an earlier turn does not
+    const auto goes_on = [&](const Text& before) {
+        std::vector<int64_t> p;
+        for (int32_t t : ids(cat({{"<|start|>", "assistant"}, before}))) p.push_back(t);
+        Guard g(pv);
+        CHECK(g.begin(req, p.data(), p.size(), err) && g.on());
+        const auto v = ids(kEnd);
+        return g.scan(v.data(), (int) v.size(), 0);
+    };
+    CHECK(goes_on(kSelf) == 0 && goes_on(cat({kSelf, kNext})) == 0 && goes_on(cat({kUser, {"plan"}, kEnd, {"<|start|>", "assistant"}})) == 0);
+    CHECK(goes_on(cat({kSelf, kNext, {" to=", "user"}})) == 0);
+    CHECK(goes_on(cat({kUser, {"plan"}})) == -1 && goes_on(cat({kUser, {"plan"}, kNext, kSelf})) == -1);
+
     // A call inside the thinking stays text. After its close another tag can repeat until the thinking budget ends.
     form.trigger_pattern = "<\\|message\\|>\\n?(<atem:function_calls>)";
     set_tool_form(form);
@@ -204,9 +235,9 @@ void guard_calls_cases() {
     CHECK(refused(cat({draft, Text(512, " "), {"<"}})) == drafted + 512);
     const Text closing(draft.begin(), draft.end() - 1);
     CHECK(refused(cat({closing, {">\n\n", "</"}})) == drafted);
-    CHECK(refused(cat({thought, {"</atem:function_calls>", "<", "q"}, kEnd})) == -1);
-    CHECK(refused(cat({draft, {"\n", "plan", "</"}, kEnd})) == -1);
-    CHECK(refused(cat({draft, kEnd})) == -1 && refused(cat({draft, {"<|end_of_text|>"}})) == -1);
+    CHECK(refused(cat({thought, {"</atem:function_calls>", "<", "q"}, kNext, kUser, kEnd})) == -1);
+    CHECK(refused(cat({draft, {"\n", "plan", "</"}, kNext, kUser, kEnd})) == -1);
+    CHECK(refused(cat({draft, kEnd})) == drafted && refused(cat({draft, {"<|end_of_text|>"}})) == drafted);
     CHECK(refused(cat({draft, kNext, kFact, call, kEnd})) == -1);
     CHECK(refused(cat({draft, kNext, kFact, {"plan"}})) == drafted + (int) (kNext.size() + kFact.size()));
     CHECK(refused(cat({draft, kNext, kUser, {"plan"}, call, {"\n", "</", "atem", ":", "invoke", ">"}, kEnd})) == -1);
@@ -225,7 +256,7 @@ void guard_calls_cases() {
         Draws d{{id("plan")}, {}, {}};
         CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == id("plan"));
         CHECK(!d.allows(id("<")) && !d.allows(id("</")) && !d.allows(id(" <")) && !d.allows(id("</atem:function_calls>")));
-        CHECK(d.allows(5) && d.allows(6) && d.allows(7) && d.allows(8) && d.allows(id("<|end_of_text|>")));
+        CHECK(d.allows(5) && d.allows(6) && d.allows(7) && !d.allows(8) && !d.allows(id("<|end_of_text|>")));
         CHECK(d.allows(id("\n")) && d.allows(id("plan")) && d.allows(id("></")));
     }
     form.trigger_pattern.clear();

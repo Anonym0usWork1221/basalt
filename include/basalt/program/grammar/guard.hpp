@@ -167,6 +167,7 @@ private:
         bool opens = false;
         bool header = false;       // in a message's header, which has to name its recipient (call_head) before it ends
         size_t begun = 0;          // in a header: how much of head_ stands there
+        bool addressed = false;    // the reply has begun a message to somebody else than its thinking: before that it may not end
         Draft draft = Draft::none;
     };
     enum class Hold { pass, refused, started };
@@ -181,6 +182,8 @@ private:
     void forbid_held(size_t n_words, const uint32_t*& bits);
     // In a header that names nobody so far: it may not end here.
     bool unnamed(const State& s) const;
+    // hold_calls_: nothing is said yet but the thinking, so the reply may not end here.
+    bool unsaid(const State& s) const;
     // How much of head_ a header holds once `b` follows `begun` characters of it; npos when b is no part of it.
     size_t begin_header(size_t begun, std::string_view b) const;
     bool tag_after_draft(const State& s, const std::string& b) const;
