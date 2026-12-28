@@ -69,6 +69,9 @@ class EngineBatch:
             raise EngineDied("the engine is unavailable; this request was not sent")
         self._reset_read()
         self._reset_windows()
+        if stamps is not None:
+            with self.slot_cv:
+                self.kept_slot(stamps)      # a reply's next pass is here: its slot waits for it from now on
         permit = yield from self._reserve_prompt(cancel)
         if permit is None:
             return
@@ -208,6 +211,10 @@ class EngineBatch:
 
         def take_control(after_epoch=None):
             covered = max(meets(), default=0)       # what the slots said last, else the engine's answer to LEFT, when it comes
+            with self.slot_cv:
+                kept = self.kept_slot(stamps)
+                if kept is not None:                # this reply's last pass: all but what closed the thinking
+                    covered = max(covered, min(self.slot_held[kept], size() - 1))
             return (yield from self._take_prefix_control(cancel, max(1, size() - covered), covered == 0, held, ids, embeddings, sampling,
                                                          session, pin_session, after_epoch=after_epoch,
                                                          on_restart=restarted))

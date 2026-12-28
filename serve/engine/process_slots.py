@@ -416,10 +416,12 @@ class EngineSlots:
     def _shorter_waiting(self, plen: int, room: int | None = None, free: int = 1) -> int:
         """The shortest waiting read when it is worth giving way to, else 0: under half this length, `free` slots free (the
         one it will run in, and the one the read waits in if it holds none yet), and, once others have passed this read,
-        within the `room` left (PASS_MIN)."""
+        within the `room` left (PASS_MIN). A slot kept for a reply whose next pass is here is free for that pass."""
         with self.slot_cv:
             least = min((e[0] for e in self.wait_lens), default=0)
-            if (0 < least * 2 <= plen and sum(1 for b in self.slot_busy if not b) >= free and
+            kept = getattr(self, "slot_kept", {})
+            slots = sum(1 for b, busy in enumerate(self.slot_busy) if not busy or b in kept and kept[b][1] == float("inf"))
+            if (0 < least * 2 <= plen and slots >= free and
                     (room is None or max(least, self.PASS_MIN) <= room)):
                 return least
             return 0
@@ -643,12 +645,14 @@ class EngineSlots:
         self.slot_cv.notify_all()
 
     def kept_slot(self, stamps) -> int | None:
-        """The slot that waits for the next pass of the request of `stamps` (caller holds slot_cv). Slots whose request did
-        not come back in time are free from here on."""
+        """The slot that waits for the next pass of the request of `stamps` (caller holds slot_cv). That pass asks, so it is
+        here, and the slot waits however long another prompt's read holds the control lines. Slots whose request did not
+        come back in time are free from here on."""
         mine, now = None, time.monotonic()
         for b, (owner, until) in list(getattr(self, "slot_kept", {}).items()):
             if owner is stamps:
                 mine = b
+                self.slot_kept[b] = (owner, float("inf"))
             elif now >= until:
                 self._free_kept(b)
         return mine

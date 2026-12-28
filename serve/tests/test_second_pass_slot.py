@@ -85,6 +85,34 @@ class KeptSlot(test_parallel.ParallelCase):
             g.close()
 
 
+    def test_a_long_read_gives_way_to_a_second_pass(self):
+        self.start(2, continuous=True, ready=16384)
+        self.engine.KEEP_S = 0.05                                # the slot waits longer than that once its pass is here
+        stamps, done = {"goes_on": "length"}, []
+        first = self.engine.generate(list(b"LONGREPLY"), 30, {}, threading.Event(), stamps=stamps)
+        [t for t, _ in zip((t for t in first if t is not None), range(4))]     # it decodes in its slot
+        long_read = threading.Thread(target=lambda: done.append(sum(
+            t is not None for t in self.engine.generate(list(b"y" * 6000), 5, {}, threading.Event(), stamps={}))))
+        long_read.start()
+        deadline = time.monotonic() + 10
+        while len(self.runs()) < 2 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        sum(1 for _ in first)                                    # its cap comes while the long prompt is read
+        waiting = threading.Thread(target=lambda: done.append(sum(
+            t is not None for t in self.engine.generate(list(b"z" * 40), 5, {}, threading.Event(), stamps={}))))
+        waiting.start()                                          # and a third request waits for a slot
+        time.sleep(0.2)
+        second = self.engine.generate(list(b"LONGREPLY ok"), 5, {}, threading.Event(), stamps=stamps)
+        self.assertEqual(sum(t is not None for t in second), 5)
+        long_read.join(30)
+        waiting.join(30)
+        kinds = [(f[0], int(f[1]), int(f[2])) for f in map(str.split, self.log.read_text().splitlines()) if f[0] in ("BGEN", "YIELD")]
+        slot = kinds[0][1]
+        self.assertEqual([k[:2] for k in kinds[:4]], [("BGEN", slot), ("BGEN", 1 - slot), ("YIELD", 1 - slot), ("BGEN", slot)], kinds)
+        self.assertEqual(kinds[3][2], len(b"LONGREPLY ok"), kinds)       # the second pass, not the request that waits
+        self.assertEqual((done, self.engine.slot_busy, self.engine.slot_kept), ([5, 5], [False, False], {}))
+
+
 class KeptSlotBook(unittest.TestCase):
     def engine(self, n):
         e = test_parallel.PickSlot().engine(n)
@@ -97,12 +125,27 @@ class KeptSlotBook(unittest.TestCase):
         gone, other = {}, {}
         with e.slot_cv:
             e.leave_slot(0, gone)
-            self.assertEqual((e.slot_busy, e.kept_slot(other), e.kept_slot(gone)), ([True, True], None, 0))
+            self.assertEqual((e.slot_busy, e.kept_slot(other)), ([True, True], None))
             self.assertLessEqual(e.kept_wait(10.0), e.KEEP_S)    # a waiting request looks again when the time is over
             e.slot_kept[0] = (gone, time.monotonic() - 1)
-            self.assertEqual((e.kept_slot(gone), e.slot_busy[0]), (0, True))    # late, but nobody wanted it: still its own
             self.assertIsNone(e.kept_slot(other))
             self.assertEqual((e.slot_busy, e.slot_kept, e.kept_wait(10.0)), ([False, True], {}, 10.0))
+
+    def test_a_slot_waits_for_a_pass_that_is_here_as_long_as_it_takes(self):
+        e = self.engine(2)
+        e.slot_busy = [True, True]
+        back, other = {}, {}
+        with e.slot_cv:
+            e.leave_slot(0, back)
+            e.slot_kept[0] = (back, time.monotonic() - 1)        # late, but nobody wanted the slot
+            self.assertEqual(e.kept_slot(back), 0)
+            self.assertEqual((e.kept_slot(other), e.kept_wait(10.0), e.kept_slot(back)), (None, 10.0, 0))
+        e.wait_lens = [[10, 0, None, 10]]
+        self.assertEqual(e._shorter_waiting(100), 10)            # a long read gives way: that slot is free for the pass
+        self.assertEqual(e._shorter_waiting(100, free=2), 0)
+        e.drop_kept(back)
+        e.slot_busy = [True, True]
+        self.assertEqual(e._shorter_waiting(100), 0)
 
     def test_a_reply_that_is_over_leaves_no_slot_behind(self):
         e = self.engine(2)
