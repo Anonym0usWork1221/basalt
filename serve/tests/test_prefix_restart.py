@@ -12,7 +12,7 @@ class PrefixRestart(unittest.TestCase):
     def restarted_waiters(self, room_wait):
         engine = ProcessEngine("unused", [], lazy=True)
         engine.gen, engine.batch, engine.starting = 1, 2, False
-        engine.info = {"prefix_min": 2048, "continuous": 1}
+        engine.info = {"prefix_min": 2048, "continuous": 1, "left": 1}
         engine.max_context = 32768
         engine.alive = lambda: True
         engine.ctl, engine.admission = threading.Lock(), AdmissionQueue()
@@ -124,6 +124,7 @@ class PrefixRestart(unittest.TestCase):
         self.assertEqual((engine.prefix_waiting, engine.prompt_waiting, engine.waiting, engine.admitting), (0, 0, 0, 0))
         self.assertEqual((engine.prefix_flights, engine.prompt_waiters, engine.wait_lens), ([], [], []))
         self.assertEqual(engine.prompt_permits, {})
+        self.assertEqual(engine.held_tokens, {}, "a count of the engine that is gone stays behind")
         self.assertEqual(engine.slot_busy, [False, False])
         self.assertEqual((len(engine.admission), len(engine.admission.room)), (0, 0))
         self.assertFalse(engine.ctl.locked())

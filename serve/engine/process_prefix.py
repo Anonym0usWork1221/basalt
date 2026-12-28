@@ -190,6 +190,7 @@ class EnginePrefixes:
                 on_restart()
             self._release_control()
             self._prefix_release(held)
+            self._free_prompt(held)                         # the engine that held it is gone: its count goes too
             permit = held.get("permit")
             if permit is not None and not (yield from self._reserve_prompt(cancel, permit)):
                 return False
