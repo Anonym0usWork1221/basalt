@@ -138,10 +138,10 @@ class EnginePrefixes:
         with lock:
             handle, size, born = self._hold_prompt(ids, embeddings, expected_gen=expected_gen)
             held = {"handle": handle, "gen": born}
+            self._ask_left(held, size, (sampling or {}).get(ADAPTER_KEY))
+            if self.batch < 2 or minimum <= 0 or size <= minimum:
+                return held, size
             try:
-                self._ask_left(held, size, (sampling or {}).get(ADAPTER_KEY))
-                if self.batch < 2 or minimum <= 0 or size <= minimum:
-                    return held, size
                 with self.slot_cv:
                     flights = self.__dict__.setdefault("prefix_flights", [])
                     peers = [f for f in flights if f.born == held["gen"] and f.key == key and (f.pending or f.ready)]

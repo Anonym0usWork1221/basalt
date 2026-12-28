@@ -16,7 +16,6 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from serve.engine.slots import RoomWaiter
 from serve.engine.errors import EngineSilent, EngineError  # noqa: E402
 from serve.engine.process import ProcessEngine  # noqa: E402
 from serve.engine.process_control import (  # noqa: E402
@@ -429,7 +428,7 @@ class FakeAdmission:
     """The admission queue the batch path asks for room: always grants it here."""
 
     def arrive(self):
-        return RoomWaiter(1)
+        return 1
 
     def leave(self, ticket):
         pass
@@ -440,7 +439,7 @@ class FakeAdmission:
     def room_may_ask(self, *args):
         return True
 
-    def join(self, session, blocked=None, arrival=None):
+    def join(self, session, blocked=None):
         return 1
 
     def may_go(self, ticket, busy):

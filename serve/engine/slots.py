@@ -28,11 +28,9 @@ class AdmissionQueue:
         self.waiters, self._tickets = [], itertools.count()
         self.room, self._arrivals = [], itertools.count()
 
-    def join(self, pinned_session: str | None = None, blocked: Callable[[], bool] | None = None, arrival: int | None = None) -> Waiter:
-        """`arrival`: the request's own place (arrive), which it keeps however often it joins."""
-        w = Waiter(next(self._tickets) if arrival is None else arrival, pinned_session, blocked)
+    def join(self, pinned_session: str | None = None, blocked: Callable[[], bool] | None = None) -> Waiter:
+        w = Waiter(next(self._tickets), pinned_session, blocked)
         self.waiters.append(w)
-        self.waiters.sort(key=lambda x: x.ticket)
         return w
 
     def leave(self, w: Waiter) -> None:

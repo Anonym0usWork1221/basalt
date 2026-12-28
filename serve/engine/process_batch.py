@@ -93,7 +93,7 @@ class EngineBatch:
             yield from self._generate_batched(ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon,
                                               pin_session=pin_session, stamps=stamps)
         finally:
-            self._tl.back, self._tl.place, self._tl.passed = False, None, 0
+            self._tl.back = False
             if mine:
                 self.unused_claim(stamps)
             try:
@@ -243,15 +243,15 @@ class EngineBatch:
                                                          session, pin_session, after_epoch=after_epoch,
                                                          on_restart=restarted))
 
-        place = self.admission.arrive()   # this request's place in every line, and the reads that pass it there until it reads
-        self._tl.place, self._tl.passed = place.arrival, 0
         ok = yield from take_control()
         if not ok:
             return
         holding, born = True, self.gen                  # born: engine generation holding the control lines
         stop_sent = False
+        place = self.admission.arrive()   # this request's place in the line for KV room
         solo_again = 0
         whole, passed, passing = 0, 0, 0   # tokens this request had to read, of the reads that passed it, of the one passing now
+        self._tl.passed = 0                # the reads that pass it while it waits for the control lines, less what it has read itself
         # _start clears batch while loading. Keep the request's counters through a restart or a
         # close on another thread, without looking them up again on the thread doing the cleanup.
         last0 = self.last
@@ -409,7 +409,7 @@ class EngineBatch:
                                     # a request not yet entitled to ask for room holds no place in the slot line
                                     if self.admission.room_may_ask(place, self.slot_ends, not any(self.slot_busy)):
                                         if ticket is None:
-                                            ticket = self.admission.join(session if pin_session else None, behind_read, place.arrival)
+                                            ticket = self.admission.join(session if pin_session else None, behind_read)
                                     elif ticket is not None:
                                         self.admission.leave(ticket)
                                         ticket = None
@@ -520,7 +520,6 @@ class EngineBatch:
                         self._start_read(yielded_read if not out else None)
                         resume_synced = False
                         admit0 = len(out)
-                        ends = self.slot_ends                   # a slot may end before a refusal is read here
                         self._send(f"{head} {ref()}")
                         # admitted from here, unless the KV pool sends it back to wait (below)
                         stamped = stamps is not None and "admitted" not in stamps
@@ -565,6 +564,7 @@ class EngineBatch:
                             with self.slot_cv:
                                 if not owns(slot, slot_gen):
                                     raise EngineDied("the engine restarted during the request")
+                                ends = self.slot_ends
                                 self.admission.room_refused(place, ends)
                                 self.slot_busy[slot] = False
                                 self.slot_cv.notify_all()
@@ -590,7 +590,6 @@ class EngineBatch:
                                 old_held = dict(held)
                                 handle, _, generation = self._hold_prompt(ids, embeddings, expected_gen=held["gen"])
                                 held.update(handle=handle, gen=generation)
-                                self._ask_left(held, n, adapter)
                                 self._free_prompt(old_held)
                             continue
                         cont = bool(self._ctl_result and self._ctl_result[1])
