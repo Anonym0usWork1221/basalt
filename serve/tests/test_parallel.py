@@ -269,7 +269,7 @@ class GiveWayCancel(unittest.TestCase):
                 e = self.engine([False, False], 1, None)
                 if advertised:
                     e.info["prefill_yield_media"] = 1
-                e.wait_lens = [(100, False)]
+                e.wait_lens = [[100, 0, None, 100, 0]]
 
                 def control(cancel, on_tok, idle=None, **kw):
                     if idle is not None:
@@ -732,6 +732,69 @@ class ParallelService(ParallelCase):
         # a longer read that gave way lets one under half its length pass, also when that one gave way itself
         self.assertEqual(self.control_order([("gave way", 2800, True), ("half", 1200, True), ("new", 1300, False)]),
                          ["half", "new", "gave way"])
+
+    def test_a_waiting_long_prompt_is_passed_for_its_own_length_only(self):
+        """Short requests keep coming while long ones wait for the control lines. A long one goes next once the reads that
+        passed it add up to its own, the older one first."""
+        self.start(2)
+        e = self.engine
+
+        def order(waiters):
+            got, threads = [], []
+
+            def take(name, plen):
+                for _ in e._take_control(threading.Event(), plen):
+                    pass
+                got.append(name)
+                e._note_passing(plen)
+                e._release_control()
+            with e.ctl:
+                for w in waiters:           # they arrive in this order
+                    threads.append(threading.Thread(target=take, args=w))
+                    threads[-1].start()
+                    deadline = time.time() + 10
+                    while len(e.wait_lens) < len(threads) and time.time() < deadline:
+                        time.sleep(0.005)
+            for th in threads:
+                th.join(20)
+            self.assertFalse(any(th.is_alive() for th in threads))
+            self.assertEqual((e.waiting, e.wait_lens), (0, []))
+            return got
+        short = [(f"short {i}", 100) for i in range(9)]
+        got = order([("long", 5000), *short])       # a read counts as at least 2048 tokens: the third one is the last
+        self.assertEqual(got.index("long"), 3, got)
+        got = order([("first", 5000), ("second", 6000), *short])
+        self.assertEqual([n for n in got if n in ("first", "second")], ["first", "second"], got)
+        self.assertEqual(got.index("first"), 3, got)
+        self.assertLessEqual(got.index("second"), 5, got)
+        got = order([*short[:5], ("late", 5000)])   # whoever was there before does not count
+        self.assertEqual(got[-1], "late", got)
+
+    def test_a_long_prompt_is_read_while_short_ones_keep_coming(self):
+        """Six clients send one short prompt after the other: at every moment a much shorter one than the long one waits."""
+        self.start(2, nopp=True, ready=16384)
+        over, done, res = threading.Event(), [], {}
+
+        def shorts(i):
+            while not over.is_set():
+                self.chat(f"short {i} " + "bb " * 150, max_tokens=2)
+                done.append(i)
+        threads = [threading.Thread(target=shorts, args=(i,)) for i in range(6)]
+        for th in threads:
+            th.start()
+        deadline = time.time() + 10
+        while len(done) < 6 and time.time() < deadline:
+            time.sleep(0.01)
+        before = len(done)
+        long = threading.Thread(target=lambda: res.setdefault("r", self.chat("aaaa " * 900, max_tokens=2)))
+        long.start()
+        long.join(15)
+        answered, passed = "r" in res, len(done) - before
+        over.set()
+        for th in (long, *threads):
+            th.join(30)
+        self.assertTrue(answered, f"passed by {passed} requests")
+        self.assertFalse(any(self.engine.slot_busy))
 
     def test_a_request_waiting_for_a_slot_leaves_the_control_lines(self):
         """Every slot is taken: the request waits for one without holding the control lines (a read that gave way

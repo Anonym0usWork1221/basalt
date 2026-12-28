@@ -283,7 +283,7 @@ class EngineSlots:
     BDONE_WAIT_S = 2.0   # a leaving consumer waits this long for its slot's BDONE (the request's draft counts)
 
     KEEP_S = 2.0         # a slot waits this long for the next pass of a reply that goes on
-    PASS_MIN = 2048   # a prompt read may give way until the reads that passed it, each at least this long, add up to its own
+    PASS_MIN = 2048   # a prompt waits or gives way until the reads that passed it, each at least this long, add up to its own
 
     def _ask_left(self, held: dict, size: int, adapter: str | None) -> None:
         """Ask the engine what it holds of a prompt (LEFT). It answers between two chunks of a read; until then the prompt
@@ -322,14 +322,16 @@ class EngineSlots:
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None, asked=None):
         """Wait for the control lines, yielding None heartbeats; False when cancelled. `plen`: the tokens left to read, the
         whole prompt while the engine has not answered (`asked`, its key in held_tokens). `after_epoch`: this read gave way.
-        Requests under half its length pass it; longer ones wait for it, so long reads do not take turns."""
-        entry = [plen, int(after_epoch is not None), asked, plen]
+        Requests under half its length pass it until they have read as much as it has to (_note_passing); longer ones wait for it,
+        so long reads do not take turns."""
+        entry = [plen, int(after_epoch is not None), asked, plen, getattr(self._tl, "passed", 0)]
 
-        def shorter() -> bool:      # a much shorter request waits (slot_cv held)
-            return any(e is not entry and e[0] * 2 <= entry[0] for e in self.wait_lens)
+        def shorter() -> bool:      # a much shorter request waits and may pass (slot_cv held)
+            return self._overdue() is not entry and any(e is not entry and e[0] * 2 <= entry[0] for e in self.wait_lens)
 
-        def gave_way() -> bool:     # a read this request may not pass waits (slot_cv held)
-            return not entry[1] and self._behind_read(entry[0])
+        def gave_way() -> bool:     # a request this one may not pass waits (slot_cv held)
+            first = self._overdue()
+            return first is not entry if first is not None else not entry[1] and self._behind_read(entry[0])
         with self.slot_cv:
             self.waiting += 1
             if asked is not None:
@@ -366,13 +368,28 @@ class EngineSlots:
         finally:
             with self.slot_cv:
                 self.waiting = max(0, self.waiting - 1)
-                if entry in self.wait_lens:
-                    self.wait_lens.remove(entry)
+                at = next((i for i, e in enumerate(self.wait_lens) if e is entry), len(self.wait_lens))
+                del self.wait_lens[at:at + 1]
                 if acquired:
+                    # its read passes those that wait longer and the reads that gave way; one that goes on passes nobody
+                    self._tl.passes = [] if entry[1] else [e for i, e in enumerate(self.wait_lens) if i < at or e[1]]
+                    self._tl.passed = entry[4]
                     self.admitting = getattr(self, "admitting", 0) + 1
                     self.ctl_epoch += 1
                     self.slot_cv.notify_all()
         return True
+
+    def _overdue(self):
+        """The oldest waiting request that others have passed for as many tokens as it has to read, or None (slot_cv held): it
+        goes next, and nobody passes it."""
+        return next((e for e in self.wait_lens if e[4] >= e[0]), None)
+
+    def _note_passing(self, size: int) -> None:
+        """This request reads its `size` tokens now: that much has passed the requests it left behind in the line."""
+        with self.slot_cv:
+            for e in getattr(self._tl, "passes", ()):
+                e[4] += max(size, self.PASS_MIN)
+        self._tl.passes, self._tl.passed = [], 0
 
     def _release_control(self):
         with self.slot_cv:

@@ -237,6 +237,7 @@ class EngineBatch:
         place = self.admission.arrive()   # this request's place in the line for KV room
         solo_again = 0
         whole, passed, passing = 0, 0, 0   # tokens this request had to read, of the reads that passed it, of the one passing now
+        self._tl.passed = 0                # the same while it waits for the control lines
         # _start clears batch while loading. Keep the request's counters through a restart or a
         # close on another thread, without looking them up again on the thread doing the cleanup.
         last0 = self.last
@@ -454,7 +455,7 @@ class EngineBatch:
                             # PP/PL and DONE prompt_ms share a clock, rounded to different precisions.
                             elapsed = max(runs.state.read_ms, pp.get("ms", 0))
                             yielded_read = (runs.first[0] if runs.first else pp.get("cache", 0), reached, elapsed)
-                            passed += max(passing, self.PASS_MIN)
+                            self._tl.passed = passed            # counted on while it waits
                             self._release_control()
                             holding = False
                             with self.slot_cv:
@@ -462,6 +463,7 @@ class EngineBatch:
                             ok = yield from take_control(after_epoch=ctl_epoch)
                             if not ok:
                                 return
+                            passed = max(passed + max(passing, self.PASS_MIN), self._tl.passed)
                             holding, born = True, self.gen
                             attach(match=slot_gen != born)
                             if slot_gen != born:                # engine restarted while waiting: re-pick on new gen
@@ -495,6 +497,7 @@ class EngineBatch:
                             stamps["admitted"] = time.time()
                         reading = to_read()
                         whole = max(whole, reading)
+                        self._note_passing(reading)
                         self._hold(slot, 0)                     # admission overwrites the slot
                         phase = "admit"
                         self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
