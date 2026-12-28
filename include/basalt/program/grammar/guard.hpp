@@ -166,6 +166,7 @@ private:
         std::string said;
         bool opens = false;
         bool header = false;       // in a message's header, which has to name its recipient (call_head) before it ends
+        size_t begun = 0;          // in a header: how much of head_ stands there
         Draft draft = Draft::none;
     };
     enum class Hold { pass, refused, started };
@@ -180,6 +181,8 @@ private:
     void forbid_held(size_t n_words, const uint32_t*& bits);
     // In a header that names nobody so far: it may not end here.
     bool unnamed(const State& s) const;
+    // How much of head_ a header holds once `b` follows `begun` characters of it; npos when b is no part of it.
+    size_t begin_header(size_t begun, std::string_view b) const;
     bool tag_after_draft(const State& s, const std::string& b) const;
     bool is_framing(int32_t token) const;
     int propose_from(State& cur, int max_add, int32_t* out) const;
@@ -203,7 +206,8 @@ private:
     std::vector<uint8_t> first_mask_;       // the tokens that start one of their names
     bool must_call_ = false;                // every block that opens is a call
     int32_t header_open_ = -1;              // hold_calls_: the control token a header follows (the last one of call_join)
-    std::string role_;                      // hold_calls_: what a header may start with before its recipient (<start>role to=)
+    std::string role_;                      // hold_calls_: what a header starts with before its recipient (<start>role to=)
+    std::string head_;                      // hold_calls_: role_ and what names the recipient (role to=), but for the blanks between them
     bool hold_calls_ = false;               // the form has a call_start: a call is held from its message's start
     bool text_only_ = false;     // no grammar and no calls: every block of a reply of blocks is a text block
     bool allow_think_ = true;    // a reply of blocks may think

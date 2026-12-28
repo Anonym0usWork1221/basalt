@@ -237,6 +237,7 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
     hold_calls_ = has_grammar_ && !tool_form().call_start.empty() && pv_.header_end >= 0 && !call_names_.empty();
     header_open_ = -1;
     role_.clear();
+    head_.clear();
     if (hold_calls_) {
         size_t last = 0;
         for (int32_t t : pv_.framing)
@@ -246,6 +247,7 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
             join.remove_prefix(last + pv_.vocab->bytes(header_open_).size());
             if (join.ends_with(tool_form().call_head)) join.remove_suffix(tool_form().call_head.size());
             role_ = trim(join);
+            head_ = role_ + std::string(skip_blank(tool_form().call_head));
         }
         // the reply starts in its first message's header, which the prompt has begun: <start>role
         size_t at = n_prompt;
@@ -253,6 +255,7 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
         state_.header = at > 0 && prompt[at - 1] == header_open_;
         for (; state_.header && at < n_prompt; ++at)
             if (prompt[at] >= 0 && (size_t) prompt[at] < pv_.vocab->size()) state_.said += pv_.vocab->bytes((int32_t) prompt[at]);
+        state_.begun = std::min(begin_header(0, state_.said), head_.size());
     }
     if (!rg.grammar) {
         if (!ban_think_) return true;
@@ -348,6 +351,7 @@ Guard::Hold Guard::hold_call(State& s, int32_t token, const std::string& b) cons
         return tool != call_names_.end() && s.st.start(form.call_head + *tool + form.call_join_end) ? Hold::started : Hold::pass;
     }
     if (framing) return Hold::pass;
+    if (s.header && begin_header(s.begun, b) == std::string::npos) return Hold::refused;
     if (tag_after_draft(s, b)) return Hold::refused;
     if (!s.opens) return Hold::pass;
     const std::string body = s.said + b;
@@ -357,6 +361,16 @@ Guard::Hold Guard::hold_call(State& s, int32_t token, const std::string& b) cons
 }
 
 bool Guard::unnamed(const State& s) const { return !s.st.active() && s.header && recipient(s.said, role_).empty(); }
+
+size_t Guard::begin_header(size_t begun, std::string_view b) const {
+    for (const char c : b) {
+        if (begun == head_.size()) break;   // the recipient's own text
+        if (begun == role_.size() && (c == ' ' || c == '\t' || c == '\r' || c == '\n')) continue;
+        if (c != head_[begun]) return std::string::npos;
+        ++begun;
+    }
+    return begun;
+}
 
 bool Guard::tag_after_draft(const State& s, const std::string& b) const {
     if (s.draft == Draft::closed) return skip_blank(b).starts_with('<');
@@ -373,8 +387,10 @@ void Guard::note_said(State& s, int32_t token, const std::string& b) const {
         s.opens = !s.st.active() && token == pv_.header_end;
         if (!s.opens) s.draft = Draft::none;
         s.header = !s.st.active() && token == header_open_;
+        s.begun = 0;
         return;
     }
+    if (s.header) s.begun = std::min(begin_header(s.begun, b), head_.size());
     constexpr size_t kKeep = 256;   // a header's recipient or call_start: a tool's name is at most 64 characters in the APIs
     const size_t from = s.said.size();
     s.said += b;
@@ -399,13 +415,20 @@ void Guard::forbid_held(size_t n_words, const uint32_t*& bits) {
     const bool cut = !state_.st.active() && std::string_view(state_.said).ends_with(start);
     const bool opens = !state_.st.active() && state_.opens;
     const bool nobody = unnamed(state_);
+    const bool begins = !state_.st.active() && state_.header && state_.begun < head_.size();
     const bool draft = state_.draft == Draft::open || state_.draft == Draft::closed;
-    if (!text && !cut && !opens && !nobody && !draft) return;
+    if (!text && !cut && !opens && !nobody && !begins && !draft) return;
     if (bits != mask_bits_.data()) mask_bits_.assign(bits, bits + n_words);
     const auto forbid = [&](size_t t) { mask_bits_[t >> 5] &= ~(1u << (unsigned) (t & 31u)); };
     if (text)
         for (int32_t t : pv_.framing) forbid((size_t) t);
     if (cut || nobody) forbid((size_t) pv_.header_end);
+    if (begins) {
+        for (size_t t = 0; t < pv_.vocab->size(); ++t) {
+            const int32_t token = (int32_t) t;
+            if (begin_header(state_.begun, pv_.vocab->bytes(token)) == std::string::npos && !is_framing(token) && !is_end(token)) forbid(t);
+        }
+    }
     if (opens) {
         const std::string body(skip_blank(state_.said));
         for (size_t t = 0; t < pv_.vocab->size(); ++t) {

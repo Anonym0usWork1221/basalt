@@ -1,5 +1,5 @@
 // tests/program/grammar_guard_calls_test.cpp - grammar_guard_test cases: a form with call_start (Muse Glimmer), whose calls are
-// held from their message's start whatever slip the opening tag would take, and whose messages all name their recipient. A framing token is never text there, while the
+// held from their message's start whatever slip the opening tag would take, and whose messages all begin with their recipient. A framing token is never text there, while the
 // same characters spelled out in ordinary tokens are (CPU only).
 #include "grammar_guard_fixture.hpp"
 
@@ -76,9 +76,15 @@ void guard_calls_cases() {
     const Text call = cat({kOpen, kName, {"fact"}, kParam, {"plan"}, kDone});
     const Text value = cat({kFact, kOpen, kName, {"fact"}, kParam, {"plan"}});   // in a parameter's value
 
-    // a message names its recipient: the reply's first one and every later one
-    CHECK(refused(kMsg) == 0 && refused(cat({{"plan"}, kMsg})) == 1);
+    // a message begins with its recipient: the reply's first one and every later one
+    CHECK(refused(kMsg) == 0 && refused({"plan"}) == 0 && refused({"json"}) == 0);
     CHECK(refused(cat({kUser, {"plan"}, kNext, kMsg})) == 7);
+    CHECK(refused(cat({kUser, {"plan"}, kNext, {"json"}})) == 7);        // a call's arguments without its header
+    CHECK(refused({"assistant"}) == 0 && refused(cat({kUser, {"plan"}, kNext, {"assistant"}})) == 7);   // the role twice
+    CHECK(refused(cat({kUser, {"plan", "<|eom|>", "<|start|>", "user"}})) == 6);                        // another role
+    CHECK(refused(cat({kUser, {"plan"}, kNext, {" ", "\n", " to=", "user"}, kMsg, {"plan"}, kEnd})) == -1);
+    CHECK(refused(cat({kUser, {"plan"}, kNext, Text(600, " "), {"plan"}})) == 607);
+    CHECK(refused(cat({kUser, {"plan"}, kNext, Text(600, " "), {"to=", "user"}, kMsg, {"plan"}, kEnd})) == -1);
     CHECK(refused(cat({kUser, {"plan"}, kMsg, {"plan"}, kNext, kUser, {"plan"}, kEnd})) == -1);
     {
         Guard g = guard();
@@ -87,7 +93,17 @@ void guard_calls_cases() {
         Draws d{{id(" to=")}, {}, {}};
         int32_t tok = -1;
         CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == id(" to="));
-        CHECK(!d.allows(id("<|message|>")) && d.allows(id(" to=")) && d.allows(id("plan")));
+        CHECK(!d.allows(id("<|message|>")) && d.allows(id(" to=")) && d.allows(id("to=")) && d.allows(id(" ")) && !d.allows(id("plan")));
+        CHECK(!d.allows(id("assistant")) && !d.allows(id("<")) && d.allows(id("<|eot|>")) && d.allows(id("<|end_of_text|>")));
+    }
+    {
+        Guard g = guard();   // the role itself is held as well
+        const auto v = ids(cat({kUser, {"plan", "<|eom|>", "<|start|>", "plan"}}));
+        CHECK(g.scan(v.data(), (int) v.size(), 0) == 6);
+        Draws d{{id("assistant")}, {}, {}};
+        int32_t tok = -1;
+        CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == id("assistant"));
+        CHECK(!d.allows(id("plan")) && !d.allows(id("user")) && !d.allows(id(" to=")) && !d.allows(id("<|message|>")));
     }
 
     // the recipient is what the server's parser reads: the header's text after to=, without the blanks around it and up to a note
