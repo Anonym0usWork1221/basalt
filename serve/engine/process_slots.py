@@ -577,10 +577,10 @@ class EngineSlots:
         prompt, it is taken instead of the least recently used one (that would wipe another conversation), when it covers
         some of the prompt and is this session's or unowned.
         Read-only: `claim_slot` records the choice."""
+        awaits = self.awaited()
         if pin_session and session is not None:
             if any(self.slot_busy[b] and self.slot_owner.get(b) == session for b in self.slot_order):
                 return None
-        awaits = self.awaited()
         free = [b for b in self.slot_order if not self.slot_busy[b] and
                 (b not in awaits or b in turns or 0 < self.slot_held[b] <= meet[b] or
                  pin_session and session is not None and self.slot_owner.get(b) == session)]
@@ -702,7 +702,7 @@ class EngineSlots:
         others wait for a slot, and only one time in four while fewer than half come back in time (slow tools, a person who
         reads): an empty slot costs about as much then as the moves it saves. Replies that called a tool count by themselves,
         and are taken to be back until they are not; the others have to show it, for some agents write their calls as text."""
-        if len(self.admission) and time.monotonic() - self.slot_since.get(slot, 0.0) >= self.TURNS_S:
+        if (len(self.admission) or self.admission.room) and time.monotonic() - self.slot_since.get(slot, 0.0) >= self.TURNS_S:
             return False
         came = self.__dict__.setdefault("turns_came", {}).setdefault(called, deque(maxlen=16))
         self.turns_asked = getattr(self, "turns_asked", 0) + 1
