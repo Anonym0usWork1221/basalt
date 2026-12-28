@@ -228,14 +228,14 @@ class Awaited(unittest.TestCase):
     def test_slow_tools_are_waited_for_one_time_in_four(self):
         e = self.slots()
         with e.slot_cv:
-            e.turns_came = deque([False] * 13 + [True] * 3, maxlen=16)
+            e.turns_came = deque([False] * 9 + [True] * 7, maxlen=16)
             waits = []
             for _ in range(8):
                 e.leave_slot(0, None, "abc")
                 waits.append(0 in e.slot_turn)
                 e.slot_turn.clear()
             self.assertEqual(sum(waits), 2)
-            e.turns_came.append(True)                                       # one more came back in time: a quarter
+            e.turns_came.append(True)                                       # one more came back in time: half of them
             e.leave_slot(0, None, "abc")
             self.assertIn(0, e.slot_turn)
 

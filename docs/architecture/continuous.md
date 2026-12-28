@@ -87,8 +87,8 @@ newest-first preemption with preempted requests resuming before new ones) with f
   is often done sooner than the conversation could leave the slot and come back, which holds up every slot. The server knows
   the next turn by its prompt, which begins with the text of the last one, else by the engine's match of the slot's latest
   turn. A chat that has had its slot for 15 seconds while
-  others wait for one gives it up when its turn ends. While fewer than a quarter of the chats come back in time (slow tools),
-  one slot in four waits. When no slot runs, a free one waits for nobody.
+  others wait for one gives it up when its turn ends. While fewer than half of the chats come back in time (slow tools), one
+  slot in four waits. When no slot runs, a free one waits for nobody.
 
 Swap preemption stands in for vLLM's recompute: the tokens are the same and nothing is read again.
 

@@ -699,12 +699,13 @@ class EngineSlots:
 
     def _turn_pays(self, slot: int) -> bool:
         """Whether `slot` should wait for its chat's next turn (caller holds slot_cv): not when the chat had it for TURNS_S and
-        others wait for a slot, and only one time in four while fewer than a quarter come back in time (slow tools)."""
+        others wait for a slot, and only one time in four while fewer than half come back in time (slow tools): an empty slot
+        costs about as much then as the moves it saves."""
         if len(self.admission) and time.monotonic() - self.slot_since.get(slot, 0.0) >= self.TURNS_S:
             return False
         came = self.__dict__.setdefault("turns_came", deque(maxlen=16))
         self.turns_asked = getattr(self, "turns_asked", 0) + 1
-        return sum(came) * 4 >= len(came) or self.turns_asked % 4 == 0
+        return sum(came) * 2 >= len(came) or self.turns_asked % 4 == 0
 
     def awaited(self) -> dict:
         """The free slots that wait for their chat's next turn, by slot (caller holds slot_cv). None while no request runs:
