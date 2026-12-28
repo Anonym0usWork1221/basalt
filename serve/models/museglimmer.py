@@ -87,7 +87,8 @@ _SUPPORTED_EMPTY_SCHEMA_URIS = frozenset({
     "http://json-schema.org/draft/2020-12/schema",
     "https://json-schema.org/draft/2020-12/schema",
 })
-_ROLE_WORDS = re.compile(rf"\s*(?:{ROLE})+(?:=\w+>)?\s*")      # a header without its message mark: "assistantassistant", "assistant=self>"
+_ROLE_WORDS = re.compile(rf"\A\s*(?:{ROLE})+(?:=\w+>)?\s*")    # a header without its message mark: "assistantassistant", "assistant=self>"
+_OPENED_HEADER = re.compile(rf"\s*(?:{ROLE}\s*)*(?:to=|(?:t|to)?\s*\Z)")      # what a turn cut inside a header leaves
 _BEGUN_HEADER = re.compile(rf"\s*(?:{ROLE})*\s*(?:t|to|to=\S*)?\s*$")
 _EXPLICIT_TO_HEADER = re.compile(rf"(?:{ROLE}\s+)?to=({_IDENT}(?:\.{_IDENT})*)(?:{_CONSTRAIN}{_IDENT})?")
 # A header without `<|eom|><|start|>assistant` before it (Meta's framing makes `<|start|>assistant` optional).
@@ -393,6 +394,11 @@ class GlimmerParser:
         self.header_prefix = START + ROLE
         return True
 
+    def _past_role(self, text: str) -> str:
+        """The text of a message whose header never got its mark: the role in front of it belongs to the framing. Behind a
+        message's end with no new start the model wrote no header, so a text that begins with the word keeps it."""
+        return text if self.header_prefix == START + ROLE else _ROLE_WORDS.sub("", text)
+
     def _header(self, out: list) -> bool:
         b = self.buf
         if b.startswith(M_START):
@@ -404,7 +410,7 @@ class GlimmerParser:
             # a header that cannot be one (an end, or too long): the text is the answer's
             stray = min((i for i in (b.find(M_EOM), b.find(M_EOT)) if i >= 0), default=-1)
             if stray >= 0 or len(b) > 512:
-                self.buf = _ROLE_WORDS.sub("", b, count=1)      # the role belongs to the framing
+                self.buf = self._past_role(b)
                 self.state, self.recipient = "content", "user"
                 return True
             return False
@@ -682,8 +688,8 @@ class GlimmerParser:
             text = self.buf
             if text.startswith(M_START):
                 text = text[1:]
-            text = _ROLE_WORDS.sub("", text, count=1)
-            if text.strip() and not text.strip().startswith(("to=", ROLE)):
+            text = self._past_role(text)
+            if text.strip() and not _OPENED_HEADER.match(text):
                 out.append(Event("content", _unmark(text)))
         self.buf = ""
         return out

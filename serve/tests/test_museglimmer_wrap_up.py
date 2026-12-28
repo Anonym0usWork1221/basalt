@@ -257,6 +257,12 @@ class ThinkingWrapUp(unittest.TestCase):
             _, events, done = self._run([text], tools=tools, reasoning_budget=0, max_new=300)
             self.assertEqual((self._text(events, "content"), done["finish"]), ("The whole answer.", "stop"))
 
+    def test_an_answer_without_a_header_keeps_its_words(self):
+        for body in ("Ask the assistant for help.", "assistant roles differ."):
+            for tools in (None, WEATHER):
+                _, events, done = self._run([" to=self" + MESSAGE + "Short." + EOM + body + EOT], tools=tools, reasoning_budget=0, max_new=300)
+                self.assertEqual((self._text(events, "content"), done["finish"]), (body, "stop"))
+
     def test_a_header_without_its_mark_leaves_no_role_in_the_answer(self):
         for head in ("", "assistant", "=self>\n", "assistant\n"):
             for body in ("**Install it** first.", "Steps: " + "one more step, " * 60 + "done."):
