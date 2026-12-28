@@ -151,6 +151,42 @@ void guard_loop_cases() {
         CHECK(scan(g, std::vector<int32_t>((size_t) (3 * kMost), 12)) == -1);
         CHECK(scan(g, {7, 0, 1}) == -1);
     }
+    {   // without a grammar: off, and only counting, until a passage has to end; off again behind it
+        Guard g(pv);
+        g.begin_watch();
+        const std::vector<int32_t> t = loop({"|", "ab"}, kMost + 1);
+        for (int at = 0; at < kMost; at += 16) {
+            CHECK(!g.on());
+            g.follow(t.data() + at, 16, 0);
+        }
+        CHECK(g.on() && g.windows() == 0);
+        g.follow(t.data(), 1, 0);   // a window of the guard's now
+        CHECK(g.scan(t.data() + kMost, 1, 0) == 0);
+        Draws d{{id("\n")}, {}, {}};
+        int32_t tok = -1;
+        CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == id("\n") && !g.on());
+        CHECK(!d.allows(id("|")) && !d.allows(id("|a")) && d.allows(id("ab")) && d.allows(id("<|im_end|>")) && d.allows(id("</tool_call>")));
+        g.follow(t.data(), kMost, 0);
+        CHECK(g.on());
+        g.begin_watch();
+        CHECK(!g.on());
+        g.follow(t.data(), kMost - 1, 0);
+        CHECK(!g.on());
+        // a pass that waits for a word's end; the first rows of a window are the prompt's
+        const std::vector<int32_t> u = loop({"ab", "|"}, kMost + 1);
+        g.begin_watch();
+        g.follow(u.data(), kMost, 0);
+        CHECK(g.on() && g.scan(u.data() + kMost, 1, 0) == -1 && g.on() && g.scan(u.data() + 1, 1, 0) == 0);
+        g.begin_watch();
+        g.follow(u.data(), kMost, 1);
+        CHECK(!g.on());
+        CHECK(g.begin(kTextTool, nullptr, 0, err) && g.on());   // a grammar's guard does not follow, and stays on
+        g.follow(u.data(), kMost, 0);
+        CHECK(scan(g, loop({"|", "ab"}, kMost - 1)) == -1 && g.on());
+        CHECK(g.begin(R"({"kind":"tools","tools":[],"tool_choice":"none"})", nullptr, 0, err) && !g.on());   // nor does one that is off
+        g.follow(u.data(), kMost, 0);
+        CHECK(!g.on());
+    }
     {   // the next request begins with nothing counted
         Guard g = guard(kOpen);
         CHECK(scan(g, loop({"a"}, kMost)) == -1);

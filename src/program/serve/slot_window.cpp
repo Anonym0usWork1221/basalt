@@ -653,7 +653,7 @@ void Runtime::end_slot(int b, const char* fin) {
     }
     sl.idle_busy = busy_now();
     sl.idle_wall = Clock::now();
-    if (sl.guard != nullptr) log_grammar_counts(*sl.guard, sl.grammar_resamples);
+    if (sl.guard != nullptr && sl.guard->windows() > 0) log_grammar_counts(*sl.guard, sl.grammar_resamples);
     sl.guard.reset();
     sl.grammar_resamples = 0;
     sl.decode_timing.reset();

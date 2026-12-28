@@ -278,6 +278,9 @@ Flow Request::parse() {
         if (!gerr.empty()) { std::printf("ERR grammar: %s\n", gerr.c_str()); return Flow::next; }
     } else if (!req_grammar_text.empty()) {
         basalt::log::warn("basalt grammar", "the request has a grammar but this engine runs with --grammar off; ignored");
+    } else if (runtime_.grammar_vocab && req_ppl < 0 && req_score < 0) {
+        gguard = std::make_unique<basalt::program::grammar::Guard>(*runtime_.grammar_vocab);
+        gguard->begin_watch();
     }
     size_t sg_start = ids.size() > 512 ? ids.size() - 512 : 0;
     uint16_t extra_scripts = 0;

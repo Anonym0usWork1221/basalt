@@ -59,6 +59,7 @@ WindowGuardStatus check_window_guards(
                 return WindowGuardStatus::script_failed;
             }
         }
+        if (gguard != nullptr) gguard->follow(out, emit_a + 1, e0);
         return WindowGuardStatus::ok;
     }
 

@@ -56,7 +56,23 @@ void Guard::forbid_loop(size_t n_words, const uint32_t*& bits) {
 bool Guard::feed(int32_t token) {
     if (goes_on(token) || !feed_state(state_, token)) return false;
     loop_.note(token);
+    if (watch_only_) on_ = loop_.looping();
     return true;
+}
+
+void Guard::begin_watch() {
+    on_ = has_grammar_ = ban_think_ = hold_calls_ = unique_keys_ = false;
+    windows_ = misses_ = fallbacks_ = drafts_pruned_ = drafts_proposed_ = ns_ = 0;
+    call_names_.clear();
+    state_ = {};
+    loop_ = {};
+    watch_only_ = true;
+}
+
+void Guard::follow(const int32_t* out, int rows, int first) {
+    if (!watch_only_ || on_) return;
+    for (int i = first; i < rows; ++i) loop_.note(out[i]);
+    on_ = loop_.looping();
 }
 
 bool Guard::reread(const int32_t* tokens, int n) {

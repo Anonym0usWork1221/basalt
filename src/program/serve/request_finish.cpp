@@ -319,7 +319,7 @@ Flow Request::complete() {
         runtime_.solo_idle_wall = Clock::now();
     }
     if (!in_batch) {   // a request that goes on in a batch slot: the slot's end prints its summary
-        if (gguard != nullptr) Runtime::log_grammar_counts(*gguard, grammar_resamples);
+        if (gguard != nullptr && gguard->windows() > 0) Runtime::log_grammar_counts(*gguard, grammar_resamples);
         if (first_token_timing && first_token_timing->emitted)
             basalt::log::info("basalt serve", "%s", first_token_timing->line().c_str());
         basalt::log::info("basalt serve", "%s, %lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld, %zu checkpoints%s",

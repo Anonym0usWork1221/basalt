@@ -68,12 +68,17 @@ public:
     /// from the first answer token, the reply's thinking blocks pass (unless the request says "think": false) and the
     /// grammar holds the answer block.
     bool begin(const std::string& grammar_json, const int64_t* prompt, size_t n_prompt, std::string& err);
+    /// Starts a request that has no grammar: the guard is off and counts repeats (follow()). It is on only while the reply is
+    /// led out of a passage that it repeats without end.
+    void begin_watch();
     bool on() const { return on_; }
 
     /// Feeds out[first..rows) in order and returns the first row the grammar does not allow, or -1. The state has then
     /// advanced over every row from `first` before it. Rows before `first` are not generated (a window's prompt
     /// tokens) and are skipped. Pass `count_window = false` when continuing the scan of the same window after redraw().
     int scan(const int32_t* out, int rows, int first, bool count_window = true);
+    /// After begin_watch(), while the guard is off: the tokens out[first..rows) that a window kept.
+    void follow(const int32_t* out, int rows, int first);
     /// Reads tokens[0..n) that the reply holds already (a pass that goes on with it): false when the grammar does not take
     /// them. A passage that repeats itself in them stands there and is not refused.
     bool reread(const int32_t* tokens, int n);
@@ -217,6 +222,7 @@ private:
     bool on_ = false;
     bool ban_think_ = false;     // a reply of blocks that may not think, outside a grammar of blocks: no thinking block opens
     bool has_grammar_ = false;
+    bool watch_only_ = false;    // begin_watch()
     bool unique_keys_ = false;   // reject duplicate keys within each JSON object
     std::vector<std::string> call_names_;   // the tools a reply may call, when known
     std::vector<uint8_t> first_mask_;       // the tokens that start one of their names

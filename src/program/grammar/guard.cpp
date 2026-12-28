@@ -222,7 +222,7 @@ std::string_view bare_recipient(std::string_view text) {
 
 bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t n_prompt, std::string& err) {
     err.clear();
-    on_ = false;
+    on_ = watch_only_ = false;
     close_string_ = false;
     windows_ = misses_ = fallbacks_ = drafts_pruned_ = drafts_proposed_ = ns_ = 0;
     state_ = {};
