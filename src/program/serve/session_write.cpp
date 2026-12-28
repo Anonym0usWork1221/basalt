@@ -181,6 +181,7 @@ bool SessionRuntime::write_beside(basalt::core::ConversationSource& src, std::st
     const bool ok = disk.write(src, e, tick);
     checks_read = false;
     trim_check_pool();   // `src` is not read past this
+    if (!failed) failed = !drain_split_pipeline();   // the job a window left on the second card, which the prompt read uses next
     if (windows > 0)
         basalt::log::info("basalt batch", "%lld windows (%.0f ms) beside a disk-tier write of %.2f GB", (long long) windows,
                           window_ms, (double) bytes / 1e9);
