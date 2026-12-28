@@ -154,7 +154,7 @@ class EngineBatch:
             meet[slot], epoch[slot] = self.slot_held[slot], self.slot_epoch[slot]
 
         def to_read() -> int:
-            return max(1, size() - (max(meets(), default=0) or self._held_of(held)))
+            return max(1, size() - max(0, *meets(), self._held_of(held)))
 
         def behind_read() -> bool:
             # LEFT can arrive or a slot can change while this request waits in the slot line.
@@ -234,7 +234,7 @@ class EngineBatch:
                 self.slot_cv.notify_all()
 
         def take_control(after_epoch=None):
-            covered = max(meets(), default=0)       # what the slots said last, else the engine's answer to LEFT, when it comes
+            covered = max(0, *meets(), self._held_of(held))     # what the slots said last, or the engine of all it holds (LEFT)
             with self.slot_cv:
                 kept = self.kept_slot(stamps)
                 if kept is not None:                # this reply's last pass: all but what closed the thinking; a chat's last turn

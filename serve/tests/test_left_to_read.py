@@ -4,11 +4,17 @@ import threading
 import time
 import unittest
 import urllib.request
+from unittest import mock
 
-from serve.tests.test_parallel import ParallelCase
+from serve.tests import test_parallel
+from serve.tests._fake_batch import FAKE_BATCH
+
+# the fake engine, whose LEFT counts the conversations that left the slots too, as the engine's does
+SLOTS = "for h in list(held_slot.values())), default=0)"
+WITH_RAM = FAKE_BATCH.replace(SLOTS, SLOTS.replace("list(held_slot.values())", "list(held_slot.values()) + list(held)"), 1)
 
 
-class LeftToReadTest(ParallelCase):
+class LeftToReadTest(test_parallel.ParallelCase):
     def test_an_answer_moves_a_waiting_prompt(self):
         self.start(3)
         e, key = self.engine, (self.engine.gen, 7)
@@ -95,6 +101,40 @@ class LeftToReadTest(ParallelCase):
         self.assertEqual(errors, [])
         self.assertEqual(getattr(self.engine, "held_tokens", {}), {}, "a count was kept past its request")
         return ended
+
+    def test_a_beginning_it_shares_with_a_slot_does_not_hide_what_ram_holds(self):
+        """The slots hold other chats that begin with the same system prompt, the chat itself is in RAM: its next turn has a
+        few tokens to read, not all but the system prompt."""
+        with mock.patch.object(test_parallel, "FAKE_BATCH", WITH_RAM):
+            self.start(2, continuous=True, left=True, share_head=True, reuse=True, ready=65536, multi=1)
+        system, ended, weighed = [{"role": "system", "content": "system " * 100}], [], []
+
+        def ask(name, messages):
+            body = {"model": "basalt", "messages": messages, "max_tokens": 2, "reasoning_effort": "none"}
+            req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                text = json.loads(r.read())["choices"][0]["message"]["content"]
+            ended.append(name)
+            return text
+        chat = system + [{"role": "user", "content": "chat " * 1200}]
+        chat.append({"role": "assistant", "content": ask("chat", chat)})
+        for k in ("b", "c", "d"):
+            ask(k, system + [{"role": "user", "content": k * 40}])
+        ended.clear()
+        long = threading.Thread(target=ask, args=("long", [{"role": "user", "content": "long " * 1900}]), daemon=True)
+        long.start()
+        time.sleep(0.4)
+        real = self.engine._take_control
+
+        def take(cancel, plen, *a, **k):
+            weighed.append(plen)
+            return (yield from real(cancel, plen, *a, **k))
+        self.engine._take_control = take
+        ask("next turn", chat + [{"role": "user", "content": "go on"}])
+        long.join(60)
+        self.assertEqual(ended, ["next turn", "long"], weighed)
+        self.assertLess(min(weighed), 100)
 
     def test_the_next_turn_of_a_long_chat_passes_a_long_read(self):
         self.assertEqual(self.turn_during_a_read(left=True), ["turn", "cold"])
