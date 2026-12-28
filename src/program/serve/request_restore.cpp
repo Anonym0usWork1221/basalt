@@ -445,6 +445,7 @@ Flow Request::restore() {
             in_live = true;
         }
         if (!incoming) {   // not read: the RAM tier's match, when the shed left one
+            match_slots();   // a window beside the read may have parked the slot that was the next best
             const auto again = runtime_.conversations->best(ids32, runtime_.req_imgs, want_adapter);
             if (again.tokens > std::max(resume, slot_tokens)) {
                 incoming_lent = runtime_.conversations->keep_after_restore(again, runtime_.bs.size());
