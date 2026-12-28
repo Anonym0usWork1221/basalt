@@ -300,7 +300,8 @@ tier will accept. `image` keeps the whole-image route. A streamed write
 holds no image in the writer's queue, so the queue's cap above does not apply to it; the budget does. Batch slots decode between the
 pieces of such a write made for a request (its park, or an idle conversation that leaves VRAM for its room), unless a layer of it is
 read where their windows write (the draft layer's K/V of a server without batch drafting); every slot waits for one made for a slot's
-window or between requests, and for the room made before a write. A conversation whose image RAM admits is captured, and the disk
+window or between requests, and for the room made before a write. They also decode while a request's conversation is read back from
+its files into RAM, and wait while it goes into the session. A conversation whose image RAM admits is captured, and the disk
 tier's writer thread writes it. When even the write buffer or the running states are not free above the RAM guard's floor, room is made
 first: the K/V kept for the next park is dropped, the queued images are written, and conversations parked in RAM leave it, the longest
 parked first, until there is room. Of those, one at most is written to disk for the step; the others leave only when the disk tier holds

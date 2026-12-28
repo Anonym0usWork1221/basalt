@@ -179,6 +179,12 @@ public:
     bool admit_parking(uint64_t need, basalt::core::ConversationFloor floor, const char* what, size_t tokens,
                        uint64_t snapshot_bytes, bool shed = false);
     virtual bool park_current(size_t held, int64_t kept) = 0;
+    /// disk.load for the request being admitted.  `failed`: a window of the running slots beside it failed, which ends the request.
+    virtual bool load_from_disk(const basalt::core::ConversationStore::Match& m, basalt::core::SavedConversation& image, std::string& e,
+                                std::unique_ptr<basalt::core::ConversationKvRead>* kv, bool& failed) {
+        failed = false;
+        return disk.load(m, image, e, kv);
+    }
     virtual bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) = 0;
     /// Waits for the checkpoint save still on its way to the host, if any; a save that failed drops its checkpoint.  Every
     /// reader of a checkpoint's bytes (a restore, a copy, a park) calls it first.

@@ -7,6 +7,14 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <shared_mutex>
+
+namespace basalt::core {
+struct ConversationStoreFixture {
+    /// Loads of `st` wait in front of their files while this is held.
+    static std::unique_lock<std::shared_mutex> hold_loads(ConversationStore& st) { return std::unique_lock<std::shared_mutex>(st.publish_mu_); }
+};
+}  // namespace basalt::core
 
 namespace serving_session_test {
 using namespace basalt::program::serve;
@@ -34,6 +42,7 @@ struct Session final : basalt::model::ModelSession {
     int window_rows_ = 0;
     int64_t step_tokens_ = basalt::model::kStepTokens;
     std::atomic<int> beside_calls{0};
+    std::atomic<int> windows{0};
     int64_t max_restore_positions = -1;
     std::function<void()> on_restore, on_read, on_save;
     std::vector<int32_t> cells;
@@ -78,6 +87,7 @@ struct Session final : basalt::model::ModelSession {
         return result;
     }
     Result decode_window(const basalt::model::DecodeRequest& r) override {
+        windows.fetch_add(1, std::memory_order_relaxed);
         if (r.pos > 0 && r.pos < whole_from) return {Status::Error, "the window needs rows left short"};
         for (int i = 0; i < r.n_tokens; ++i) {
             const auto result = feed(r.tokens + i, 1, r.pos + i);
