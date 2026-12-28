@@ -166,6 +166,9 @@ void guard_loop_cases() {
         int32_t tok = -1;
         CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == id("\n") && !g.on());
         CHECK(!d.allows(id("|")) && !d.allows(id("|a")) && d.allows(id("ab")) && d.allows(id("<|im_end|>")) && d.allows(id("</tool_call>")));
+        g.follow(t.data(), kMost, 0);   // the reply may end there as well
+        Draws e{{id("<|im_end|>")}, {}, {}};
+        CHECK(g.on() && g.redraw({}, e.draw(), e.read(), tok) == Redraw::drawn && tok == id("<|im_end|>") && e.masks.size() == 1 && !g.on());
         g.follow(t.data(), kMost, 0);
         CHECK(g.on());
         g.begin_watch();

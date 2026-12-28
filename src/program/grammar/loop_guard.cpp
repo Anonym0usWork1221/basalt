@@ -54,7 +54,7 @@ void Guard::forbid_loop(size_t n_words, const uint32_t*& bits) {
 }
 
 bool Guard::feed(int32_t token) {
-    if (goes_on(token) || !feed_state(state_, token)) return false;
+    if (goes_on(token) || !(watch_only_ || feed_state(state_, token))) return false;   // no grammar: the reply may end anywhere
     loop_.note(token);
     if (watch_only_) on_ = loop_.looping();
     return true;
