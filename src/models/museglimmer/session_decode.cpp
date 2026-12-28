@@ -199,9 +199,10 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
         return false;
     }
     const int head = r.row_tokens ? r.n_tokens : (r.next_token || r.logits) ? 1 : 0;
-    if (head > m_.verify_rows()) {
-        err = "window head rows (" + std::to_string(head) + ") exceed session capacity (" +
-              std::to_string(m_.verify_rows()) + ")";
+    // (a slot's own logits hold kRows rows; a wider lone window's go through Shared::blog, never through a batch)
+    const int most = session_logit_rows(m_.sessions(), m_.verify_rows());
+    if (head > most) {
+        err = "window head rows (" + std::to_string(head) + ") exceed session capacity (" + std::to_string(most) + ")";
         return false;
     }
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) {

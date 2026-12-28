@@ -230,7 +230,7 @@ int main(int argc, char** argv) {
             next[i] = rows[i][last], next[j] = rows[j][last];
         }
     }
-    // Reject per-session row_tokens requests exceeding verify_rows() (16) before batch_take can overflow logits_.
+    // Reject per-session row_tokens requests exceeding a slot's own logit rows (16) before batch_take can overflow logits_.
     {
         int32_t over_tok[17];
         int32_t over_out[17] = {};
@@ -246,7 +246,7 @@ int main(int argc, char** argv) {
         over[1].next_token = &next[1];
         const model::Result r_over = s[0]->decode_batch(s.data(), over, 2);
         check(!r_over.ok() && r_over.status == model::Status::Refused,
-              "batch_reserve refuses a per-session row_tokens window larger than verify_rows()");
+              "batch_reserve refuses a per-session row_tokens window larger than a slot's logit rows");
     }
     // Rounds: every slot verifies its drafts, at least as many as it asked for, and keeps the ones its picks confirm. The longest ask sets the
     // rows of all blocks, so that length changes from round to round. A twin writes the same number of tokens, one a window.
@@ -328,7 +328,7 @@ int main(int argc, char** argv) {
             check(accepted[i] >= 0 && accepted[i] == accepted[j] && n[i] == n[j] &&   // (the rows behind the kept path hold nothing)
                       std::memcmp(rows[i], rows[j], (size_t) (accepted[i] + 1) * sizeof(int32_t)) == 0,
                   "slot " + std::to_string(i) + " draws the same words over its tree in the batch and alone, " +
-                      std::to_string(accepted[i]) + " and " + std::to_string(accepted[j]) + " kept");
+                      std::to_string(accepted[i]) + " and " + std::to_string(accepted[j]) + " of " + std::to_string(n[i]) + " kept");
         }
     }
     // Test a partial trim even on a card without space for the larger batch.
