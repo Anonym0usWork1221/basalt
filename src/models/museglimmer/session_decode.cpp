@@ -198,8 +198,10 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
         err = stale().message;
         return false;
     }
-    if (m_.sessions() > 1 && r.row_tokens && r.n_tokens > kRows) {
-        err = "batch segment exceeds per-session logit rows";
+    const int head = r.row_tokens ? r.n_tokens : (r.next_token || r.logits) ? 1 : 0;
+    if (head > m_.verify_rows()) {
+        err = "window head rows (" + std::to_string(head) + ") exceed session capacity (" +
+              std::to_string(m_.verify_rows()) + ")";
         return false;
     }
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) {
@@ -209,8 +211,68 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
     return true;
 }
 
-bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string&) {
+bool Session::batch_reserve_stage0(const model::DecodeRequest& r, std::string& err) {
+    if (adapter_ >= 0 || adapted_) {
+        err = "split pipeline does not support runtime adapters";
+        return false;
+    }
+    const core::OnDevice on0(m_.device_of(0));
+    if (!batch_reserve(r, err)) return false;
+    if (pipe_ev_ && sh_->split && sh_->split->pipe_on) {
+        if (cudaEventRecord(pipe_ev_, stream_) != cudaSuccess ||
+            cudaStreamWaitEvent(sh_->split->stage0_stream, pipe_ev_, 0) != cudaSuccess) {
+            err = "split stage 0 session wait failed";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Session::batch_reserve_stage1(const model::DecodeRequest&, std::string&) {
+    return true;
+}
+
+bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) {
     trees_ = nullptr;
+    if (sh_->split && sh_->split->pipe_on && v.stream == sh_->split->stage0_stream) {
+        SplitShared& sp = *sh_->split;
+        if (sp.pipe_broken.load(std::memory_order_acquire)) {
+            err = "split pipeline disabled after an earlier error";
+            return false;
+        }
+        for (int i = 0; i < v.n; ++i) {   // every segment is a path here: a lone draft's tree runs as one
+            Session& s = *static_cast<Session*>(v.ss[i]);
+            s.seg_nodes_ = 0;
+            if (s.ds_) s.ds_->tree_ready = false;
+        }
+        const core::OnDevice on0(m_.device_of(0));
+        const int ch = sp.chain_cursor;
+        sp.chain_cursor ^= 1;
+        pipe_chain_ = ch;
+        SplitShared::PipeChain& pc = sp.pipe[ch];
+        if (core::window_sync::host_sync(pc.chain_free) != cudaSuccess) {
+            err = "split pipeline chain wait failed";
+            return false;
+        }
+        const int R = x_->R;
+        for (int r = 0; r < v.w.rows; ++r) {
+            pc.io_h[r] = v.w.tokens[(size_t) r];
+            pc.io_h[R + r] = v.w.positions[(size_t) r];
+        }
+        pc.rows = v.w.rows;
+        pc.any_head = std::any_of(v.head, v.head + v.n, [](int h) { return h > 0; });
+        pc.head = pc.any_head ? v.w.rows : 0;
+        pc.commit = ds_ && !no_context(v);
+        if (pc.commit)
+            for (int r = 0; r < v.w.rows; ++r)
+                pc.cpos_h[r * 3] = pc.cpos_h[r * 3 + 1] = pc.cpos_h[r * 3 + 2] = v.w.positions[(size_t) r];
+        if (cudaStreamWaitEvent(sp.stage0_stream, pc.chain_free, 0) != cudaSuccess ||
+            cudaMemcpyAsync(pc.io0, pc.io_h, (size_t) 2 * R * 4, cudaMemcpyHostToDevice, sp.stage0_stream) != cudaSuccess) {
+            err = "split stage 0 input staging failed";
+            return false;
+        }
+        return true;
+    }
     for (int i = 0; i < v.n; ++i) {
         Session& s = *static_cast<Session*>(v.ss[i]);
         s.seg_nodes_ = s.take_tree(v.reqs[i]);
@@ -242,6 +304,42 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     return true;
 }
 
+bool Session::batch_end(std::optional<cudaError_t> synced) {
+    const model::BatchView* tree = std::exchange(trees_, nullptr);   // (never one in the pipeline)
+    bool ok = synced == cudaSuccess;
+    if (pipe_active_) {
+        pipe_active_ = false;
+        active_blog_ = nullptr;
+        if (sh_ && sh_->split && sh_->split->pipe_on) {
+            SplitShared& sp = *sh_->split;
+            SplitShared::PipeChain& pc = sp.pipe[pipe_chain_];
+            bool drained = true;
+            if (!ok) {
+                {
+                    const core::OnDevice on0(sp.cards[0].dev);
+                    if (pc.stage0_done && cudaEventSynchronize(pc.stage0_done) != cudaSuccess) drained = false;
+                }
+                if (sp.cards.size() > 1 && sp.cards[1].stream) {
+                    const core::OnDevice on1(sp.cards[1].dev);
+                    if (cudaStreamSynchronize(sp.cards[1].stream) != cudaSuccess) drained = false;
+                }
+                {
+                    const core::OnDevice on0(sp.cards[0].dev);
+                    if (sp.head_stream && cudaStreamSynchronize(sp.head_stream) != cudaSuccess) drained = false;
+                }
+                (void) cudaGetLastError();
+            }
+            const core::OnDevice on0(sp.cards[0].dev);
+            if (!drained || cudaEventRecord(pc.chain_free, sp.head_stream) != cudaSuccess) {
+                sp.pipe_broken.store(true, std::memory_order_release);
+                ok = false;
+            }
+        }
+        return ok;
+    }
+    return ok && cards_met() && (!tree || settle_trees(*tree));
+}
+
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     mirrored_ = 0;
     view_ = &v;
@@ -269,8 +367,11 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
 }
 
 void Session::batch_take(const model::BatchView& v, int i) {
+    const core::OnDevice on0(m_.device_of(0));
     const model::DecodeRequest& r = v.reqs[i];
     const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
+    const Session* lead = static_cast<const Session*>(v.ss[0]);
+    const float* blog = lead->active_blog_ ? lead->active_blog_ : sh_->blog;
     const int h = v.head[i];
     const int64_t V = g_.n_vocab;
     if (seg_nodes_ == 0) {   // (a tree's kept path: keep_path)
@@ -293,19 +394,15 @@ void Session::batch_take(const model::BatchView& v, int i) {
         cudaMemcpyAsync(logits1_, w.blog1 + (size_t) (sg.row0 + sg.rows - h) * w.n1, (size_t) h * w.n1 * 4, cudaMemcpyDeviceToDevice,
                         sh_->tensor->stream1);
     }
-    cudaMemcpyAsync(logits_, sh_->blog + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
+    cudaMemcpyAsync(logits_, blog + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
     if (r.logits) cudaMemcpyAsync(r.logits, logits_ + (size_t) (h - 1) * V, (size_t) V * 4, cudaMemcpyDeviceToHost, v.stream);
 }
 
 const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string& err) {
+    const core::OnDevice on0(m_.device_of(0));
     const int32_t* depths = seg_nodes_ > 0 ? static_cast<Session*>(v.ss[0])->x_->tree + v.w.segs[(size_t) i].row0 : nullptr;
     seg_picks_ = pick_h_;
     return draw(v.reqs[i], 0, v.head[i], err, v.stream, depths);
-}
-
-bool Session::batch_end(std::optional<cudaError_t> synced) {
-    const model::BatchView* v = std::exchange(trees_, nullptr);
-    return synced == cudaSuccess && cards_met() && (!v || settle_trees(*v));
 }
 
 // Plain greedy draws have no per-slot inputs. When every row needs a pick, read the contiguous batch head once.
@@ -343,13 +440,15 @@ bool Session::batch_draw_together(const model::BatchView& v) {
 }
 
 bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) {
+    const core::OnDevice on0(m_.device_of(0));
+    const float* blog = active_blog_ ? active_blog_ : sh_->blog;
     bk::SamplerParams greedy;
     greedy.greedy = true;
     greedy.temperature = 0.f;
     if (sh_->batch_draw_sampled) {
-        bk::sample_rows_sorted(sh_->blog, v.w.rows, g_.n_vocab, nullptr, 0, sh_->batch_row_p, pick_, v.stream);
+        bk::sample_rows_sorted(blog, v.w.rows, g_.n_vocab, nullptr, 0, sh_->batch_row_p, pick_, v.stream);
     } else {
-        bk::sample_tokens(sh_->blog, v.w.rows, g_.n_vocab, nullptr, 0, greedy, pick_, v.stream);
+        bk::sample_tokens(blog, v.w.rows, g_.n_vocab, nullptr, 0, greedy, pick_, v.stream);
     }
     if (cudaMemcpyAsync(pick_h_, pick_, (size_t) v.w.rows * 4, cudaMemcpyDeviceToHost, v.stream) != cudaSuccess) {
         err = "the batch pick failed";

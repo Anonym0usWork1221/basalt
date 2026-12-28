@@ -3,7 +3,10 @@
 // the first four draft in one shared pass (draft_batch) and their twins in two passes of two. The batch's next tokens,
 // and every slot's draft ids and confidences, must be its twin's bit for bit: the rings the batch wrote are the ones each
 // slot's own commit writes, and a block's tree does not depend on the blocks beside it in its pass. A twin's block drafted
-// alone (draft_begin) offers the same tree: its nodes marked by 2 and the chance that each is kept.
+// alone (draft_begin) offers the same tree: its nodes marked by 2 and the chance that each is kept. A split whose windows run
+// as a pipeline drafts paths in a shared pass: the lone tree is led by its path's first draft.
+// Last come rounds as a server runs them, short and long asks side by side: each slot writes what its twin writes alone and
+// without drafts, and the slot that stays when the others end drafts and writes as its twin does, on the rings the rounds left.
 // Needs a Muse Glimmer pack with its drafter (argument or BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77 without either. Pass --split
 // or --tensor after the pack to run it on two cards.
 #include "models/museglimmer/adapter.hpp"
@@ -67,6 +70,10 @@ int main(int argc, char** argv) {
             return 77;
         }
     }
+    if ((split || tensor) && devices < 2) {
+        std::printf("skip: --split and --tensor need two CUDA devices\n");
+        return 77;
+    }
     model::LoadRequest req;
     req.paths = {pack};
     req.max_context = 1024;
@@ -74,10 +81,6 @@ int main(int argc, char** argv) {
     req.draft = true;
     req.spec = 16;
     if (split || tensor) {
-        if (devices < 2) {
-            std::printf("skip: --split and --tensor need two CUDA devices\n");
-            return 77;
-        }
         req.gpus.mode = tensor ? program::GpuMode::Tensor : program::GpuMode::Split;
         if (split) req.gpus.given = {0.5, 0.5};
         for (int i = 0; i < 2; ++i) {
@@ -85,12 +88,11 @@ int main(int argc, char** argv) {
             c.device = c.index = i;
             c.label = "GPU " + std::to_string(i);
             size_t free = 0, total = 0;
-            cudaSetDevice(i);
-            cudaMemGetInfo(&free, &total);
+            if (cudaSetDevice(i) != cudaSuccess || cudaMemGetInfo(&free, &total) != cudaSuccess) return 1;
             c.free = free;
             req.gpus.cards.push_back(c);
         }
-        cudaSetDevice(0);
+        if (cudaSetDevice(0) != cudaSuccess) return 1;
     }
     model::Started started;
     need(a->start(req, started), "start");
@@ -101,6 +103,7 @@ int main(int argc, char** argv) {
         {954, 7963, 323, 11698, 373}, {954, 7963, 323, 6996, 373, 310}, {26, 589, 3168, 373}, {702, 1574, 954, 6996, 323, 290, 6996}};
     std::vector<model::ModelSession*> s;
     for (auto& p : started.sessions) s.push_back(p.get());
+    const bool paths = s[0]->split_pipeline_capable();   // a shared pass offers a path a slot, else a tree
     int32_t next[2 * kSlots] = {};
     int64_t pos[2 * kSlots] = {};
     for (int i = 0; i < 2 * kSlots; ++i) {
@@ -154,36 +157,38 @@ int main(int argc, char** argv) {
                   std::memcmp(conf[i], conf[t], sizeof conf[i]) == 0,
               "slot " + std::to_string(i) + "'s drafts in the pass of four are its twin's in a pass of two, bit for bit");
     }
-    // each twin alone: the same tree, every node marked by its chance
+    // Eight blocks against the same ones in two calls of four. A call's longest ask sets its blocks' rows, so both fours have the
+    // same one: two passes with unequal prefixes, one full head window and one row over its capacity, then short blocks in one pass.
+    for (const std::vector<int>& want : {std::vector<int>{1, 9, 7, 15, 3, 9, 5, 15}, {1, 9, 7, 15, 3, 10, 5, 15}, {4, 2, 3, 1, 1, 4, 2, 3}}) {
+        int32_t ref[2 * kSlots][16] = {};
+        float ref_conf[2 * kSlots][16] = {};
+        int len[2 * kSlots] = {};
+        for (int i = 0; i < 2 * kSlots; i += kSlots) {
+            need(s[i]->draft_batch(s.data() + i, next + i, pos + i, want.data() + i, kSlots), "four blocks");
+            for (int j = i; j < i + kSlots; ++j) need(s[j]->draft_end(ref[j], ref_conf[j], kDrafts, len[j], {}), "four blocks' drafts");
+        }
+        need(s[0]->draft_batch(s.data(), next, pos, want.data(), 2 * kSlots), "eight blocks");
+        for (int i = 0; i < 2 * kSlots; ++i) {
+            int32_t got[16] = {};
+            float prob[16] = {};
+            int k = 0;
+            need(s[i]->draft_end(got, prob, kDrafts, k, {}), "eight blocks' drafts");
+            check((paths ? k == want[(size_t) i] : k >= want[(size_t) i]) && len[i] == k && std::memcmp(got, ref[i], sizeof got) == 0 && std::memcmp(prob, ref_conf[i], sizeof prob) == 0,
+                  "slot " + std::to_string(i) + "'s " + std::to_string(k) + " drafts beside seven blocks are those beside three, bit for bit");
+        }
+    }
+    // each twin alone: a tree, every node marked by its chance
     for (int i = kSlots; i < 2 * kSlots; ++i) {
         int32_t tids[16] = {};
         float tconf[16] = {};
         int tn = 0;
         need(s[(size_t) i]->draft_begin(next[i], pos[i], kDrafts), "draft_begin");
         need(s[(size_t) i]->draft_end(tids, tconf, kDrafts, tn, {}), "draft_end");
-        const bool marked = std::all_of(tconf, tconf + tn, [](float c) { return c > 2.0f && c <= 3.0f; });
-        check(marked && tn == n[i] && std::memcmp(tids, ids[i], (size_t) tn * 4) == 0 && std::memcmp(tconf, conf[i], (size_t) tn * 4) == 0,
-              "slot " + std::to_string(i) + " alone offers the tree of its shared pass, " + std::to_string(tn) + " marked nodes");
-    }
-    // Two passes whose slots ask for unequal depths. Compare one full head window and one row over its capacity
-    // with the same blocks scored a pass at a time. (A call's longest ask sets its blocks' rows: both passes' is the same.)
-    for (int extra : {0, 1}) {
-        int want[] = {1, 9, 7, 15, 3, 9 + extra, 5, 15};
-        for (int i = 0; i < 2 * kSlots; i += kSlots) {
-            need(s[i]->draft_batch(s.data() + i, next + i, pos + i, want + i, kSlots), "reference pass");
-            for (int j = i; j < i + kSlots; ++j)
-                need(s[j]->draft_end(ids[j], conf[j], kDrafts, n[j], {}), "reference drafts");
-        }
-        need(s[0]->draft_batch(s.data(), next, pos, want, 2 * kSlots), "two draft passes");
-        for (int i = 0; i < 2 * kSlots; ++i) {
-            int32_t got[16] = {};
-            float prob[16] = {};
-            int len = 0;
-            need(s[i]->draft_end(got, prob, kDrafts, len, {}), "two-pass drafts");
-            check(len >= want[i] && n[i] == len && std::memcmp(got, ids[i], len * sizeof(*got)) == 0 &&
-                      std::memcmp(prob, conf[i], len * sizeof(*prob)) == 0,
-                  "two-pass draft ids and confidences match for slot " + std::to_string(i));
-        }
+        const bool marked = tn == kDrafts && std::all_of(tconf, tconf + tn, [](float c) { return c > 2.0f && c <= 3.0f; });
+        const bool same = paths ? tids[0] == ids[i][0]
+                                : tn == n[i] && std::memcmp(tids, ids[i], sizeof tids) == 0 && std::memcmp(tconf, conf[i], sizeof tconf) == 0;
+        check(marked && same, "slot " + std::to_string(i) + " alone offers " + std::to_string(tn) + " marked nodes of " +
+                                  (paths ? "a tree led by its path's first draft" : "the tree of its shared pass"));
     }
     // Fill all 64 rows, then vary the offsets, mix in a sampled request, run an all-sampled mixed top_k (20/64)
     // batch through sample_rows_sorted, and transition back to greedy. Every slot must match its lone twin bit-for-bit.
@@ -198,7 +203,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 2 * kSlots; ++i) {
             w[i] = {};
             ids[i][15] = 323;
-            w[i].tokens = ids[i % kSlots];
+            w[i].tokens = ids[i];
             w[i].n_tokens = pass == 0 ? 16 : 1 + i % kSlots;
             w[i].pos = pos[i];
             w[i].row_tokens = rows[i];
@@ -222,10 +227,85 @@ int main(int argc, char** argv) {
             int32_t redraw = -1;
             need(s[(size_t) i]->resample_row(last, nullptr, nullptr, redraw), "redraw");
             check(redraw == rows[i][last], "slot redraws the same last pick");
+            next[i] = rows[i][last], next[j] = rows[j][last];
         }
     }
-    // Sampled trees: a node is drawn by its depth, not by its row, in the batch as alone.
+    // Reject per-session row_tokens requests exceeding verify_rows() (16) before batch_take can overflow logits_.
     {
+        int32_t over_tok[17];
+        int32_t over_out[17] = {};
+        for (int k = 0; k < 17; ++k) over_tok[k] = 323;
+        model::DecodeRequest over[2] = {};
+        over[0].tokens = over_tok;
+        over[0].n_tokens = 17;
+        over[0].pos = pos[0];
+        over[0].row_tokens = over_out;
+        over[1].tokens = over_tok;
+        over[1].n_tokens = 1;
+        over[1].pos = pos[1];
+        over[1].next_token = &next[1];
+        const model::Result r_over = s[0]->decode_batch(s.data(), over, 2);
+        check(!r_over.ok() && r_over.status == model::Status::Refused,
+              "batch_reserve refuses a per-session row_tokens window larger than verify_rows()");
+    }
+    // Rounds: every slot verifies its drafts, at least as many as it asked for, and keeps the ones its picks confirm. The longest ask sets the
+    // rows of all blocks, so that length changes from round to round. A twin writes the same number of tokens, one a window.
+    std::vector<int32_t> said[2 * kSlots];
+    for (const std::vector<int>& want : {std::vector<int>{1, 15, 3, 9}, {2, 4, 1, 3}, {15, 1, 1, 1}, {5, 6, 5, 2}, {1, 1, 1, 1}, {12, 3, 15, 7}}) {
+        need(s[0]->draft_batch(s.data(), next, pos, want.data(), kSlots), "a round's drafts");
+        int32_t seg[kSlots][16] = {}, picks[kSlots][16] = {};
+        int accepted[kSlots] = {};
+        for (int i = 0; i < kSlots; ++i) {
+            float chance[16] = {};
+            int k = 0;
+            seg[i][0] = next[i];
+            need(s[(size_t) i]->draft_end(seg[i] + 1, chance, kDrafts, k, {}), "a slot's drafts");
+            check(paths ? k == want[(size_t) i] : k >= want[(size_t) i],
+                  "slot " + std::to_string(i) + " has " + std::to_string(k) + " drafts for its " + std::to_string(want[(size_t) i]));
+            accepted[i] = -1;
+            w[i] = {};
+            w[i].tokens = seg[i], w[i].n_tokens = k + 1, w[i].pos = pos[i], w[i].row_tokens = picks[i], w[i].tree_accepted = &accepted[i];
+        }
+        need(s[0]->decode_batch(s.data(), w, kSlots), "a round's windows");
+        for (int i = 0; i < kSlots; ++i) {
+            int kept = std::max(accepted[i], 0) + 1;   // (a tree's window says how many, a path's rows are compared)
+            while (accepted[i] < 0 && kept < w[i].n_tokens && picks[i][kept - 1] == seg[i][kept]) ++kept;
+            said[i].insert(said[i].end(), picks[i], picks[i] + kept);
+            next[i] = picks[i][kept - 1], pos[i] += kept;
+        }
+    }
+    const auto step = [&](int t) {   // one token alone, without a draft
+        int32_t pick = -1;
+        w[t] = {};
+        w[t].tokens = &next[t], w[t].n_tokens = 1, w[t].pos = pos[t], w[t].row_tokens = &pick;
+        need(s[(size_t) t]->decode_window(w[t]), "a token alone");
+        said[t].push_back(pick);
+        next[t] = pick, ++pos[t];
+    };
+    for (int i = 0; i < kSlots; ++i) {
+        const int t = kSlots + i;
+        while (said[t].size() < said[i].size()) step(t);
+        check(said[t] == said[i], "slot " + std::to_string(i) + " wrote " + std::to_string(said[i].size()) +
+                                      " tokens in six rounds, the ones its twin writes alone");
+    }
+    // the other slots have ended: the first one drafts for a window of its own again
+    for (int r = 0; r < 4; ++r) {
+        int32_t alone[2][16] = {};
+        float chance[2][16] = {};
+        int len[2] = {};
+        for (int k = 0; k < 2; ++k) {
+            const int t = k * kSlots;
+            need(s[(size_t) t]->draft_begin(next[t], pos[t], kDrafts), "draft_begin after the rounds");
+            need(s[(size_t) t]->draft_end(alone[k], chance[k], kDrafts, len[k], {}), "draft_end after the rounds");
+        }
+        check(len[0] == kDrafts && len[1] == kDrafts && std::memcmp(alone[0], alone[1], sizeof alone[0]) == 0 &&
+                  std::memcmp(chance[0], chance[1], sizeof chance[0]) == 0,
+              "alone again at token " + std::to_string(pos[0]) + " the first slot's drafts are its twin's, bit for bit");
+        step(0), step(kSlots);
+        check(next[0] == next[kSlots], "and so is its next token");
+    }
+    // Sampled trees: a node is drawn by its depth, not by its row, in the batch as alone.
+    if (!paths) {
         int32_t anchor[2 * kSlots], tree[2 * kSlots][16] = {}, rows[2 * kSlots][16] = {};
         int accepted[2 * kSlots];
         std::fill(std::begin(anchor), std::end(anchor), 323);

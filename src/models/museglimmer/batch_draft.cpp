@@ -109,13 +109,14 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
 // Session i's block after anchors[i], the token at pos[i]; no block (and no drafts) when n[i] < 1, its rings lack the row
 // before pos[i] or the context has no room for a block. A block offers a tree of a window's rows, as deep as its ask (the
 // round picks how many of its nodes run from their chances). A request with penalties takes the path through the candidates
-// instead: a row's penalties follow the tokens before it, which the engine lays out for a path.
+// instead: a row's penalties follow the tokens before it, which the engine lays out for a path. So does a batch on the split
+// pipeline, whose windows run every segment as a path.
 model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count) {
     if (!m_.has_drafter()) return {model::Status::NotImplemented, "museglimmer: the pack has no drafter"};
     const DraftWeights& w = m_.drafter();
     const DraftGeometry& dg = w.g;
     const int E = g_.n_embd;
-    const bool lone = count == 1;
+    const bool lone = count == 1, trees = lone || !batch_stage0_capable();
     // A batch's blocks have the rows its longest ask needs, an even number: eight slots that verify 4 drafts each take one pass
     // of 48 rows, not two of 64. The drafter keeps nearly all of its accepted length at a shorter block than it was trained on
     // (DFlash, arXiv 2602.06036, table 8; 6 rows gave 8 rows' tokens here); the drafts change, never the output.
@@ -133,7 +134,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         DraftState& ds = *x.ds_;
         if (n[i] < 1 || pos[i] < 1 || pos[i] - 1 < ds.from || pos[i] > ds.end || m_.context() - pos[i] < B) continue;
         const int room = (int) std::min<int64_t>(std::min(x.max_window(), kTreeNodes), m_.context() - pos[i]);
-        const int nodes = x.history_len_ == 0 ? room : 0;
+        const int nodes = trees && x.history_len_ == 0 ? room : 0;
         if (model::Result b = x.kv_back(pos[i] + std::max(room, B)); !b.ok()) {
             if (b.status == model::Status::Refused) continue;
             return b;
@@ -153,6 +154,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     for (size_t a = 1; a < act.size(); ++a)
         if (cudaStreamSynchronize(ss[act[a].slot]->stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: a session's stream failed"};
     cudaStreamWaitEvent(s, sh.draft_done, 0);
+    if (sh.split && sh.split->stage0_idle) cudaStreamWaitEvent(s, sh.split->stage0_idle, 0);
     Session& first = *ss[act[0].slot];
     const bool solo = lone && act[0].nodes == std::min(B, kTreeNodes) && first.graphs_drafts();   // (a graph's tree is a whole one)
     if (solo) {
@@ -237,27 +239,29 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
 // once, then the keys and values prepared into each segment's session's rings in one launch a layer, a segment's cells from
 // its first row's position on the card. A product's row does not depend on the rows beside it and the launch is bitwise one a
 // segment, so each ring holds what its session's own commit of the segment writes. A window of paths commits inside its
-// graph (batch_stage staged its rows' positions), one with a tree once the kept paths are known (settle_trees).
-void Session::batch_commit(model::BatchSession* const* ss, int n, const int* row0, cudaStream_t s) {
+// graph (batch_stage staged its rows' positions), one with a tree once the kept paths are known (settle_trees). The split
+// pipeline's second half brings its own scratch: the first half of the next window runs beside it.
+void Session::batch_commit(model::BatchSession* const* ss, int n, const int* row0, cudaStream_t s, const CommitScratch* own) {
     const DraftWeights& w = m_.drafter();
     const DraftGeometry& dg = w.g;
-    DraftScratch& d = sh_->draft;
+    const DraftScratch& d = sh_->draft;
+    const CommitScratch c = own ? *own : CommitScratch{d.dacc, d.dact, d.dk, d.dv, d.cpos, &sh_->ws};
     const int R = row0[n], E = g_.n_embd;
-    wg::norm_pack(d.dacc, w.hidden_norm, dg.eps, E, R, d.dact, nullptr, s, m_.fp16_rows());
-    DraftOps ops{w, g_, d.dact, nullptr, sh_->ws, s, nullptr, nullptr, m_.fp16_rows()};
+    wg::norm_pack(c.dacc, w.hidden_norm, dg.eps, E, R, c.dact, nullptr, s, m_.fp16_rows());
+    DraftOps ops{w, g_, c.dact, nullptr, *c.ws, s, nullptr, nullptr, m_.fp16_rows()};
     const spec::dflash2::Shape sh = draft_shape(g_);
-    kernels::PrepSegs ps;
+    kernels::PrepSegs ps{};
     ps.n = n;
     std::copy(row0, row0 + n + 1, ps.row0);
-    for (int i = 0; i < n; ++i) ps.cell0[i] = d.cpos + (size_t) row0[i] * 3;   // the segment's first position
+    for (int i = 0; i < n; ++i) ps.cell0[i] = c.cpos + (size_t) row0[i] * 3;   // the segment's first position
     for (int l = 0; l < dg.layers; ++l) {
-        ops.kv(l, d.dact, d.dk, d.dv, R);
+        ops.kv(l, c.dact, c.dk, c.dv, R);
         for (int i = 0; i < n; ++i) {
             DraftState& ds = *static_cast<Session*>(ss[i])->ds_;
             ps.kc[i] = ds.dk[(size_t) l];
             ps.vc[i] = ds.dv[(size_t) l];
         }
-        kernels::attn_qk_prepare_segs(nullptr, d.dk, d.dv, nullptr, ops.layer(l).k_norm, sh.eps, sh.rope, d.cpos, 0, sh.n_kv, nullptr, ps, s,
+        kernels::attn_qk_prepare_segs(nullptr, c.dk, c.dv, nullptr, ops.layer(l).k_norm, sh.eps, sh.rope, c.cpos, 0, sh.n_kv, nullptr, ps, s,
                                       sh.head_dim, false, ds_->cells);
     }
 }
