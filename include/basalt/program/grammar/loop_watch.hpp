@@ -34,6 +34,8 @@ public:
     bool looping() const { return period_ > 0 && !let_; }
     int period() const { return period_; }
     int times() const { return period_ > 0 ? same_[(size_t) period_] / period_ + 1 : 0; }
+    /// The run is two passages past its limit: a better place to end it does not come.
+    bool late() const { return period_ > 0 && same_[(size_t) period_] >= kTokens + period_; }
     /// The i-th token from here on, if the run went on.
     int32_t ahead(int i) const { return back(period_ - i % period_); }
     /// The next token may go on with the run. The one behind it is asked again.

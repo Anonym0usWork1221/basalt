@@ -149,6 +149,53 @@ void guard_loop_cases() {
         Guard g = guard(start);
         CHECK(scan(g, loop({"|", "ab"}, kMost + 40)) == kMost);
     }
+    {   // several calls in one block: the reply is stopped behind one, where the block may close
+        const ToolForm saved = tool_form();
+        ToolForm form = saved;
+        form.calls_share_block = true;
+        set_tool_form(form);
+        Text call(kOpen.begin() + 2, kOpen.end());
+        for (const char* p : {"a", "x"}) call.push_back(p);
+        call.insert(call.end(), kClose.begin(), kClose.begin() + 5);   // ... </function>\n
+        const int n = (int) call.size();
+        Guard g = guard({"x", "<tool_call>", "\n"});
+        const int miss = scan(g, loop(call, 2 * kMost));
+        CHECK(miss >= kMost && miss < kMost + n && miss % n == 0);
+        Draws d{{id("</tool_call>")}, {}, {}};
+        int32_t tok = -1;
+        CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == id("</tool_call>") && !d.allows(id("<function=f>")));
+        CHECK(scan(g, ids({"<|im_end|>"})) == -1);
+        set_tool_form(saved);
+    }
+    {   // a thinking block is not the grammar's: nothing is refused there. The call behind it is watched
+        PackVocab blocks = pv;
+        blocks.think_open = id("x");
+        blocks.think_close = id("b");
+        Guard g(blocks);
+        const int64_t prompt[] = {id("x")};
+        CHECK(g.begin(kTextTool, prompt, 1, err) && g.on());
+        CHECK(scan(g, loop({"|", "ab"}, 3 * kMost)) == -1);
+        CHECK(scan(g, ids({"b"})) == -1 && scan(g, ids(kOpen)) == -1 && scan(g, loop({"|", "ab"}, kMost + 40)) == kMost);
+    }
+    {   // a grammar whose text may end anywhere: at a word's end as well
+        const auto text = [&](const Text& passage) {
+            Guard g(pv);
+            CHECK(g.begin(R"({"kind":"gbnf","bnf":"root ::= [ab|]*"})", nullptr, 0, err));
+            return scan(g, loop(passage, kMost + 40));
+        };
+        CHECK(text({"|", "ab"}) == kMost && text({"ab", "|"}) == kMost + 1);
+    }
+    {   // not where the grammar has written the next text: a blank of the list, but the last choice before it
+        const auto list = [&](const char* bnf) {
+            Guard g(pv);
+            CHECK(g.begin(std::string(R"({"kind":"gbnf","bnf":")") + bnf + "\"}", nullptr, 0, err));
+            return scan(g, loop({"ab", "|", "a", "|"}, 2 * kMost));
+        };
+        const int free = list(R"(root ::= (\"ab|\" [ab] [|\\n])+ \"x\")");   // the second | is free, the first is not
+        CHECK(free >= kMost && free < kMost + 4 && free % 4 == 3);
+        const int none = list(R"(root ::= (\"ab|\" [ab] \"|\")+ \"x\")");     // neither is: later, at any free place
+        CHECK(none >= kMost + 4 && none < kMost + 16 && none % 2 == 0);
+    }
     {   // a passage without a word's end is not left inside a character
         const Text byte = {"\xC3\x83", "\xC2\xA9"};
         Guard g = guard({"x"});
@@ -156,29 +203,21 @@ void guard_loop_cases() {
         Guard h = guard({"x"});
         CHECK(scan(h, loop({byte[1], byte[0]}, kMost + 8)) == kMost + 1);
     }
-    {   // nothing else is allowed: by the grammar, or by the request's bias. That token passes, the next one is asked again
+    {   // nothing else is allowed: by the grammar, which nobody asks then, or by the request's bias. The token passes there, and
+        // the next one is asked again
         Guard g(pv);
         CHECK(g.begin(R"({"kind":"gbnf","bnf":"root ::= \"a\" root"})", nullptr, 0, err));
-        CHECK(scan(g, loop({"a"}, kMost)) == -1 && scan(g, ids({"a"})) == 0);
-        Draws d{{id("a")}, {}, {}};
-        int32_t tok = -1;
-        for (int i = 0; i < 3; ++i) {
-            CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == id("a") && g.on());
-            CHECK(scan(g, ids({"a"})) == 0);
-        }
+        CHECK(scan(g, loop({"a"}, 3 * kMost)) == -1 && g.on());
         Guard h = guard(kOpen);
-        CHECK(scan(h, loop({"|", "ab"}, kMost)) == -1 && scan(h, ids({"|"})) == 0);
+        CHECK(scan(h, loop({"|"}, kMost)) == -1 && scan(h, ids({"|"})) == 0);
         std::vector<float> only(pv.vocab->size(), -INFINITY);
         only[(size_t) id("|")] = 0.0f;
-        Draws e{{id("|")}, {}, {}};
-        CHECK(h.redraw(only, e.draw(), e.read(), tok) == Redraw::drawn && tok == id("|") && h.on());
-    }
-    {   // a thinking block is not the grammar's: nothing is refused there, and a draw would get the answer's mask
-        Guard g(load());
-        const int64_t prompt[] = {6};
-        CHECK(g.begin(R"({"kind":"json_object"})", prompt, 1, err) && g.on());
-        CHECK(scan(g, std::vector<int32_t>((size_t) (3 * kMost), 12)) == -1);
-        CHECK(scan(g, {7, 0, 1}) == -1);
+        int32_t tok = -1;
+        for (int i = 0; i < 3; ++i) {
+            Draws e{{id("|")}, {}, {}};
+            CHECK(h.redraw(only, e.draw(), e.read(), tok) == Redraw::drawn && tok == id("|") && h.on());
+            CHECK(scan(h, ids({"|"})) == 0);
+        }
     }
     {   // without a grammar: off, and only counting, until a passage has to end; off again behind it
         Guard g(pv);
@@ -186,10 +225,12 @@ void guard_loop_cases() {
         const std::vector<int32_t> t = loop({"|", "ab"}, kMost + 1);
         for (int at = 0; at < kMost; at += 16) {
             CHECK(!g.on());
-            CHECK(g.follow(t.data() + at, 16, 0) == 15);
+            CHECK(g.last_free(t.data() + at, 16, 0) == 15);
+            g.follow(t.data() + at, 16, 0);
         }
         CHECK(g.on() && g.windows() == 0);
-        CHECK(g.follow(t.data(), 1, 0) == 0);   // a window of the guard's now: not counted here
+        CHECK(g.last_free(t.data(), 1, 0) == 0);   // a window of the guard's now: not counted here
+        g.follow(t.data(), 1, 0);
         CHECK(g.scan(t.data() + kMost, 1, 0) == 0);
         Draws d{{id("\n")}, {}, {}};
         int32_t tok = -1;
@@ -208,9 +249,17 @@ void guard_loop_cases() {
             const std::vector<int32_t> v = loop({"|", "ab"}, 4 * kMost);
             g.begin_watch();
             int at = 0, last = rows - 1;
-            for (; !g.on(); at += rows) last = g.follow(v.data() + at, rows, 0);
+            for (; !g.on(); at += rows) {
+                last = g.last_free(v.data() + at, rows, 0);
+                g.follow(v.data() + at, last + 1, 0);
+            }
             CHECK(at - rows + last == kMost - 1);
         }
+        // the places where the request before could end do not count for this one
+        CHECK(g.begin(R"({"kind":"gbnf","bnf":"root ::= \"a\" (\"b\" \"x\")*"})", nullptr, 0, err) && scan(g, ids({"a", "b"})) == -1);
+        g.begin_watch();
+        g.follow(t.data(), kMost, 0);
+        CHECK(g.on() && g.scan(t.data() + kMost, 1, 0) == 0);
         // a pass that waits for a word's end; the first rows of a window are the prompt's
         const std::vector<int32_t> u = loop({"ab", "|"}, kMost + 1);
         g.begin_watch();

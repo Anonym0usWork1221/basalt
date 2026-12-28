@@ -1,9 +1,11 @@
 // src/program/grammar/loop_guard.cpp - the guard's part against a reply that writes the same passage over and over.
 #include "basalt/program/grammar/guard.hpp"
+#include "basalt/program/grammar/tool_form.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace basalt::program::grammar {
@@ -18,13 +20,18 @@ std::string Guard::loop_text() const {
     return text;
 }
 
-// Where a reply is led out of its loop. If whole calls repeat, behind one of them, where the reply may end. Else at the end of a
-// word, if the passage has one: in the middle of a word the model spells it another way and goes on with the list, at its end it
-// can close the list. Never in the middle of a character. Under a grammar a thinking block is left alone: the grammar does not
-// hold it, and the server ends a loop there (thinking-loop-tokens).
+// Where a reply is led out of its loop. If whole calls repeat, behind one of them: where the reply may end, or the block that
+// holds them. Else at the end of a word, if the passage has one: in the middle of a word the model spells it another way and
+// goes on with the list, at its end it can close the list. Never in the middle of a character, in a message's header, or where
+// the grammar has written the next text already. If two more passages bring no such place, any that the grammar leaves free will
+// do. Under a grammar a thinking block is left alone: the grammar does not hold it, and the server ends a loop there
+// (thinking-loop-tokens).
 bool Guard::leaves_loop() const {
-    if (!loop_.looping() || state_.thinking) return false;
-    if (has_grammar_ && state_.st.active() && since_end_ < loop_.period()) return state_.st.accepting();
+    if (!loop_.looping() || state_.thinking || (hold_calls_ && state_.header && !loop_.late())) return false;
+    if (has_grammar_ && state_.st.active() && !state_.st.forced_prefix(1).empty()) return false;
+    const int p = loop_.period();
+    const int since = since_end_ < p ? since_end_ : since_call_ < p ? since_call_ : 0;   // such a place of this passage
+    if (since > 0) return false;
     const auto first = [&](int i) {   // of the i-th token from here: its first byte, 0 for none
         const int32_t t = loop_.ahead(i);
         const bool text = t >= 0 && (size_t) t < pv_.vocab->size() && !pv_.vocab->bytes(t).empty();
@@ -34,7 +41,7 @@ bool Guard::leaves_loop() const {
         return c >= 0x80 || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
     };
     if (!in_word(first(0))) return true;
-    for (int i = 1; i < loop_.period(); ++i)
+    for (int i = 1; i < p && !loop_.late(); ++i)
         if (!in_word(first(i))) return false;   // it comes
     return (first(0) & 0xC0) != 0x80;
 }
@@ -67,7 +74,19 @@ bool Guard::feed(int32_t token) {
 
 void Guard::note(int32_t token) {
     loop_.note(token);
-    since_end_ = has_grammar_ && state_.st.active() && state_.st.accepting() ? 0 : std::min(since_end_ + 1, LoopWatch::kPeriod);
+    const auto since = [](bool now, int before) { return now ? 0 : std::min(before + 1, LoopWatch::kPeriod); };
+    const bool end = has_grammar_ && (!state_.st.active() || state_.st.accepting());
+    since_end_ = since(end, since_end_);
+    since_call_ = since(has_grammar_ && behind_call(), since_call_);
+}
+
+// In a block of several calls, behind one of them: the block's closing tag may come, and it is a tag there, not text.
+bool Guard::behind_call() const {
+    const ToolForm& form = tool_form();
+    if (!form.calls_share_block || call_names_.empty() || !state_.st.active()) return false;
+    std::string_view close = form.call_close;
+    close.remove_prefix(std::min(close.find_first_not_of(" \n"), close.size()));
+    return !close.empty() && state_.st.allows(close) && !state_.st.allows("q");
 }
 
 void Guard::begin_watch() {
@@ -76,16 +95,24 @@ void Guard::begin_watch() {
     call_names_.clear();
     state_ = {};
     loop_ = {};
+    since_end_ = since_call_ = LoopWatch::kPeriod;
     watch_only_ = true;
 }
 
-int Guard::follow(const int32_t* out, int rows, int first) {
-    for (int i = first; watch_only_ && !on_ && i < rows; ++i) {
-        loop_.note(out[i]);
-        on_ = loop_.looping();
-        if (on_) return i;
+int Guard::last_free(const int32_t* out, int rows, int first) const {
+    if (!watch_only_ || on_) return rows - 1;
+    LoopWatch watch = loop_;
+    for (int i = first; i < rows; ++i) {
+        watch.note(out[i]);
+        if (watch.looping()) return i;
     }
     return rows - 1;
+}
+
+void Guard::follow(const int32_t* out, int rows, int first) {
+    if (!watch_only_ || on_) return;
+    for (int i = first; i < rows; ++i) loop_.note(out[i]);
+    on_ = loop_.looping();
 }
 
 bool Guard::reread(const int32_t* tokens, int n) {

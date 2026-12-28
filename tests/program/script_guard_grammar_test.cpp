@@ -773,6 +773,44 @@ void test_thinking_block_script_resample(VocabFixture& vf) {
 
 }  // namespace
 
+// A reply without a grammar that repeats itself: the window ends with the token that makes the run long enough, and the script
+// filter has read no row behind it. Read further, its half-finished character would hang over the next window.
+void test_loop_cuts_ahead_of_the_filter(const VocabFixture& vf) {
+    constexpr int kMost = grammar::LoopWatch::kTokens;
+    grammar::Guard g(*vf.pack);
+    g.begin_watch();
+    ScriptGuard sg;
+    sg.begin(CommonOptions::ScriptFilter::ban_cjk, vf.sv.get(), nullptr, 0);
+    CHECK(sg.on);
+    const std::vector<int64_t> eos = {kEos};
+    const std::vector<float> no_bias;
+    int64_t resamples = 0;
+    bool dead = false;
+    const auto window = [&](std::vector<int32_t> out, int& a) {
+        const int T = (int) out.size();
+        std::vector<int32_t> in(out.size());
+        for (int i = 1; i < T; ++i) in[(size_t) i] = out[(size_t) i - 1];
+        int emit_a = a = T - 1;
+        const auto status = check_window_guards(
+            sg, vf.sv.get(), &g, in.data(), out.data(), T, 0, emit_a, a, T, eos, no_bias, kVocabSize, dead, resamples,
+            [](int, int cur_a) { return cur_a + 1; }, [](int, int32_t) { return false; },
+            [](int, const uint32_t* mask, size_t, const float*, int32_t& t) {
+                t = kOk;
+                return mask != nullptr && !mask_allows(mask, kA) && mask_allows(mask, kOk) && mask_allows(mask, kEos);
+            },
+            [](int, std::vector<float>&) { return false; });
+        CHECK(status == WindowGuardStatus::ok && !dead && a == emit_a);
+        return out;
+    };
+    int a = 0;
+    window(std::vector<int32_t>((size_t) (kMost - 2), kA), a);
+    CHECK(a == kMost - 3 && !g.on());
+    window({kA, kA, kA, kE3}, a);
+    CHECK(a == 1 && g.on() && sg.utf8_len == 0 && sg.emitted_pos == kMost && resamples == 0);
+    const std::vector<int32_t> out = window({kA, kA}, a);
+    CHECK(a == 0 && out[0] == kOk && !g.on() && sg.utf8_len == 0 && resamples == 1);
+}
+
 int main() {
     VocabFixture vf;
     test_redraw_inserts_e3_rejects_next_window(vf);
@@ -781,6 +819,7 @@ int main() {
     test_resumed_speculative_suffix(vf);
     test_discarded_tail_does_not_unlock(vf);
     test_thinking_block_script_resample(vf);
+    test_loop_cuts_ahead_of_the_filter(vf);
     if (g_fail == 0) std::printf("script_guard_grammar_test: all passed\n");
     return g_fail == 0 ? 0 : 1;
 }

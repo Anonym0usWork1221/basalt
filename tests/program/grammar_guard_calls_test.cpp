@@ -107,6 +107,17 @@ void guard_calls_cases() {
         CHECK(!d.allows(id("plan")) && !d.allows(id("user")) && !d.allows(id(" to=")) && !d.allows(id("<|message|>")));
     }
 
+    // whole messages that repeat are left in their text or behind it, never in a header
+    for (const Text& said : {Text{"plan"}, Text{"plan", "q"}, Text{"plan", "q", "7"}, Text{"plan", "q", "7", "text"}, Text{"plan", " ", "7", "text", "json"}}) {
+        const Text message = cat({kUser, said, kNext});
+        const int n = (int) message.size();
+        std::vector<int32_t> v;
+        for (int i = 0; i < 2 * LoopWatch::kTokens; ++i) v.push_back(id(message[(size_t) (i % n)]));
+        Guard g = guard();
+        const int miss = g.scan(v.data(), (int) v.size(), 0);
+        CHECK(miss >= LoopWatch::kTokens && miss < LoopWatch::kTokens + n && miss % n >= 3 && miss % n <= n - 2);
+    }
+
     // the recipient is what the server's parser reads: the header's text after to=, without the blanks around it and up to a note
     const Text kNote = {" constrain=", "json"};
     for (const Text& nobody : {Text{" to="}, Text{" to=", " "}, Text{" to=", "\xC2\xA0", "\n"}, cat({{" to="}, kNote}), cat({{" to=", " "}, kNote})}) {

@@ -50,6 +50,8 @@ WindowGuardStatus check_window_guards(
     CopyLogitsFn&& copy_logits) {
     const bool has_grammar = gguard != nullptr && gguard->on();
     if (!has_grammar) {
+        if (gguard != nullptr && emit_a >= e0)   // ahead of the filter, whose state goes on with every row it reads
+            if (const int last = gguard->last_free(out, emit_a + 1, e0); last < emit_a) emit_a = a = last;
         if (script_guard.on && script_vocab != nullptr) {
             if (!script_guard.check_window(
                     script_vocab, out, e0, emit_a, a, max_emit_no_grammar, eos_ids, req_bias,
@@ -59,8 +61,7 @@ WindowGuardStatus check_window_guards(
                 return WindowGuardStatus::script_failed;
             }
         }
-        if (gguard != nullptr && emit_a >= e0)
-            if (const int last = gguard->follow(out, emit_a + 1, e0); last < emit_a) emit_a = a = last;
+        if (gguard != nullptr && emit_a >= e0) gguard->follow(out, emit_a + 1, e0);
         return WindowGuardStatus::ok;
     }
 

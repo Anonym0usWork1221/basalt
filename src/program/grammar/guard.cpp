@@ -227,7 +227,7 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
     windows_ = misses_ = fallbacks_ = drafts_pruned_ = drafts_proposed_ = ns_ = 0;
     state_ = {};
     loop_ = {};
-    since_end_ = LoopWatch::kPeriod;
+    since_end_ = since_call_ = LoopWatch::kPeriod;
     RequestGrammar rg = grammar_from_request(grammar_json, err);
     if (!err.empty()) return false;
     // A reply that may not think, outside a grammar that holds the block structure: the guard only keeps the thinking
