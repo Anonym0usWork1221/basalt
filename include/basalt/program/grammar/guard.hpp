@@ -182,7 +182,8 @@ private:
     void forbid_held(size_t n_words, const uint32_t*& bits);
     // In a header that names nobody so far: it may not end here.
     bool unnamed(const State& s) const;
-    // hold_calls_: nothing is said yet but the thinking, so the reply may not end here.
+    // hold_calls_: the reply may not end here, in an open header (the model announced a call and stopped there) or with nothing said
+    // yet but its thinking.
     bool unsaid(const State& s) const;
     // How much of head_ a header holds once `b` follows `begun` characters of it; npos when b does not go on with it. Not even a
     // blank of its own may stand there: behind one the model went on with blanks until its token cap.

@@ -36,7 +36,7 @@ struct ToolForm {
     /// Optional, with call_start: what may follow a header's recipient up to the header's end, its first characters (" constrain=").
     std::string call_note;
     /// Optional, with call_start: the thinking's recipient. After a call drafted there another tag can repeat indefinitely. A
-    /// reply does not end before it has begun a message to somebody else.
+    /// reply does not end before it has begun a message to somebody else, nor in an open header.
     std::string think_to;
     bool calls_share_block = false;                   ///< several calls in one call_open .. call_close, joined by a newline
     std::string trigger;                              ///< the text that starts a call: the lazy trigger

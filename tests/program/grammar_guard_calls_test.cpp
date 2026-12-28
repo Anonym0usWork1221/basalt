@@ -199,6 +199,7 @@ void guard_calls_cases() {
         CHECK(refused(end) == 0 && refused(cat({kSelf, end})) == 4);
         CHECK(refused(cat({kSelf, {"<|eom|>"}, end})) == 5 && refused(cat({kSelf, kNext, end})) == 7);
         CHECK(refused(cat({kSelf, kNext, {" to=", "user"}, end})) == 9);
+        CHECK(refused(cat({kUser, {"plan"}, kNext, end})) == 7 && refused(cat({kUser, {"plan"}, kNext, {" to=", "fact"}, end})) == 9);   // an announced call
         CHECK(refused(cat({kSelf, kNext, kUser, end})) == -1 && refused(cat({kSelf, kNext, kUser, {"plan"}, kNext, kSelf, end})) == -1);
         CHECK(refused(cat({kSelf, kNext, kFact, call, end})) == -1);
     }

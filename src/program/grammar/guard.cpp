@@ -381,7 +381,7 @@ Guard::Hold Guard::hold_call(State& s, int32_t token, const std::string& b) cons
 
 bool Guard::unnamed(const State& s) const { return !s.st.active() && s.header && recipient(s.said, role_).empty(); }
 
-bool Guard::unsaid(const State& s) const { return hold_calls_ && !s.st.active() && !s.addressed; }
+bool Guard::unsaid(const State& s) const { return hold_calls_ && !s.st.active() && (s.header || !s.addressed); }
 
 size_t Guard::begin_header(size_t begun, std::string_view b) const {
     const size_t n = std::min(b.size(), head_.size() - begun);   // what follows is the recipient's own text
@@ -445,11 +445,9 @@ void Guard::forbid_held(size_t n_words, const uint32_t*& bits) {
             if (t >= 0 && (size_t) t < pv_.vocab->size()) forbid((size_t) t);
     if (header) {
         for (int32_t t : pv_.framing)
-            if (t != pv_.header_end && !is_end(t)) forbid((size_t) t);
-        for (size_t t = 0; state_.begun < head_.size() && t < pv_.vocab->size(); ++t) {
-            const int32_t token = (int32_t) t;
-            if (begin_header(state_.begun, pv_.vocab->bytes(token)) == std::string::npos && !is_framing(token) && !is_end(token)) forbid(t);
-        }
+            if (t != pv_.header_end) forbid((size_t) t);
+        for (size_t t = 0; state_.begun < head_.size() && t < pv_.vocab->size(); ++t)
+            if (begin_header(state_.begun, pv_.vocab->bytes((int32_t) t)) == std::string::npos) forbid(t);
     }
     if (opens) {
         const std::string body(skip_blank(state_.said));
