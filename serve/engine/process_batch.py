@@ -77,14 +77,14 @@ class EngineBatch:
             if reserved is None:
                 return
             permit = reserved
+            with self.slot_cv:                      # its slot, which holds the prompt's start, waits for it from now on
+                back = stamps is not None and self.kept_slot(stamps) is not None
             held, n = self._begin_prefix(ids, embeddings, sampling, session, pin_session,
                                          expected_gen=self.prompt_permits[permit])
             held["permit"] = permit
             if isinstance(ids, PromptText):     # counted: an over-long prompt is refused here, before the stream starts
                 max_new = ids.settle(n, int(max_new), self.max_context)
                 yield None
-            with self.slot_cv:
-                back = stamps is not None and self.kept_slot(stamps) is not None    # its slot holds the prompt's start
             if not back and not (yield from self._wait_prefix(held.get("flight"), cancel)):
                 return
             yield from self._generate_batched(ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon,
@@ -153,6 +153,10 @@ class EngineBatch:
         def behind_read() -> bool:
             # LEFT can arrive or a slot can change while this request waits in the slot line.
             return held["gen"] != self.gen or self._behind_read(to_read())
+
+        def goes_on() -> bool:      # the service said it for this pass: for certain (True), or if it ends with that finish
+            said = stamps.get("goes_on") if stamps is not None else None
+            return said is True or said is not None and runs.has_result() and runs.state.last.get("finish") == said
 
         def pass_room() -> int | None:       # what may still pass this read (None: nothing has)
             return whole - passed if passed else None
@@ -342,8 +346,7 @@ class EngineBatch:
                                 if solo_slot is not None:
                                     note(solo_slot)
                                     self.stamp_slot(stamps, solo_slot)
-                                self.slot_busy[reserved] = False
-                                self.slot_cv.notify_all()
+                                self.leave_slot(reserved, stamps if reserved == solo_slot and goes_on() else None)
                         reserved, reserved_gen = None, None
                     if slot is None:
                         finish = runs.state.last.get("finish") if runs.has_result() else None
@@ -685,8 +688,6 @@ class EngineBatch:
             raise
         finally:
             drain = None
-            # the reply goes on after this pass: True, or the finish a pass ends with when it does (the service says it for each pass)
-            goes_on = stamps.get("goes_on") if stamps is not None else None
             delivered = len(out) - run0 if phase == "solo" else len(out) - admit0 if phase == "admit" else 0
             try:
                 # A closed stream can leave _control suspended. Clear before giving up control,
@@ -728,16 +729,14 @@ class EngineBatch:
                     if owns(reserved, reserved_gen):
                         if reserved == solo_slot:
                             self._solo_kept(solo_slot, run_size, out[run0:], cancelled=cancel.is_set())
-                        self.slot_busy[reserved] = False
-                        self.slot_cv.notify_all()
+                        self.leave_slot(reserved, stamps if reserved == solo_slot and goes_on() else None)
                     if owns(slot, slot_gen):
                         self.slot_used[slot] = time.time()
                         if phase == "slot":
                             self._hold(slot, 0)
                             drain = SlotDrain(slot, run, slot_gen, size(), received)
                         else:
-                            ended = runs.state.last.get("finish") if runs.has_result() else None
-                            self.leave_slot(slot, stamps if goes_on in (True, ended or True) else None)
+                            self.leave_slot(slot, stamps if goes_on() else None)
                     elif phase == "slot" and runs.has_result():
                         # A restart while suspended at yield leaves only the old child's admission and BT windows.
                         runs.state.last = self._slot_result(runs.state.last, received, "cancel")
@@ -746,10 +745,10 @@ class EngineBatch:
             if delivered and runs.state.last is runs.totals["carried_last"]:
                 runs.totals["generated"] += delivered
                 runs.state.last["finish"] = "cancel" if cancel.is_set() else "error"
-            if goes_on:
-                stamps["stays"] = goes_on is True or runs.has_result() and runs.state.last.get("finish") == goes_on
+            if goes_on():
+                stamps["stays"] = True
             # Wait outside slot_cv. The reader needs it to deliver BDONE.
-            self._finish_batch(runs, drain, cancel, stamp_eff, stamps if goes_on is True else None)
+            self._finish_batch(runs, drain, cancel, stamp_eff, stamps if stamps is not None and stamps.get("goes_on") is True else None)
 
     def _finish_batch(self, runs: BatchRuns, drain: SlotDrain | None, cancel, stamp_eff, stamps=None) -> None:
         """Settle the request once. A late BDONE owns only the final log, never the caller's next request."""

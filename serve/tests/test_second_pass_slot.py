@@ -64,6 +64,15 @@ class KeptSlot(test_parallel.ParallelCase):
         e = self.engine
         self.assertEqual((any(e.slot_busy), e.slot_kept, e.prompt_permits), (False, {}, {}))
 
+    def limit(self, seconds=15):
+        """A request's cancel event that sets itself: a pass that would wait for ever fails its test and does not hang it."""
+        cancel = threading.Event()
+        timer = threading.Timer(seconds, cancel.set)
+        timer.daemon = True
+        timer.start()
+        self.addCleanup(timer.cancel)
+        return cancel
+
     def runs(self):
         """The engine's batch runs in order: (slot, prompt tokens)."""
         return [(int(f[1]), int(f[2])) for f in map(str.split, self.log.read_text().splitlines()) if f[0] == "BGEN"]
@@ -79,8 +88,7 @@ class KeptSlot(test_parallel.ParallelCase):
                 self.httpd = self.engine = self.tmp = None
 
     def test_a_thinking_ended_by_a_soft_stop_keeps_its_slot(self):
-        def answer_now():
-            time.sleep(0.2)
+        def answer_now():                                        # the first reply thinks for a second
             req = urllib.request.Request(self.base + "/v1/answer_now", data=b'{"request_id": "req-a"}', headers={"Content-Type": "application/json"})
             urllib.request.urlopen(req, timeout=10).read()
 
@@ -97,7 +105,7 @@ class KeptSlot(test_parallel.ParallelCase):
                 slot, size = runs[0]
                 self.assertEqual(len(runs), 6, runs)
                 second = [s for b, s in runs if b == slot][1]
-                self.assertGreater(second, size + 20, runs)      # the first reply's own second pass, not a prompt that waited
+                self.assertGreater(second, size, runs)           # the first reply's own second pass: the prompts that wait are shorter
                 self.assert_all_free()
                 self.tearDown()
                 self.httpd = self.engine = self.tmp = None
@@ -141,8 +149,8 @@ class KeptSlot(test_parallel.ParallelCase):
         self.start(2, continuous=True)
         self.engine.KEEP_S = 30.0
         t0 = time.monotonic()                                    # no room for an answer behind the thinking: the reply is over
-        out = self.together(6, each=lambda i: {"reasoning_budget_tokens": 40, "max_tokens": 44})
-        self.assertEqual(sorted(out), list(range(6)))
+        out = self.together(6, each=lambda i: {"reasoning_budget_tokens": 20, "max_tokens": 30})
+        self.assertEqual((sorted(out), len(self.runs())), (list(range(6)), 6))
         self.assertLess(time.monotonic() - t0, 15)
         self.assert_all_free()
 
@@ -150,38 +158,53 @@ class KeptSlot(test_parallel.ParallelCase):
         self.start(2, continuous=True)
         self.engine.KEEP_S = 0.3
         for text in (b"LONGREPLY a", b"LONGREPLY b"):
-            sum(1 for _ in self.engine.generate(list(text), 5, {}, threading.Event(), stamps={"goes_on": "length"}))
+            sum(1 for _ in self.engine.generate(list(text), 5, {}, self.limit(), stamps={"goes_on": "length"}))
         self.assertEqual(sum(self.engine.slot_busy), 2)
         t0 = time.monotonic()
-        self.assertEqual(sum(t is not None for t in self.engine.generate(list(b"hello"), 5, {}, threading.Event(), stamps={})), 5)
+        self.assertEqual(sum(t is not None for t in self.engine.generate(list(b"hello"), 5, {}, self.limit(), stamps={})), 5)
         self.assertLess(time.monotonic() - t0, 3)                # not the ten seconds a waiting request sleeps
 
     def test_the_slot_waits_only_when_the_pass_ends_as_announced(self):
-        self.start(2, continuous=True)
         prompt = list(b"LONGREPLY")                              # the fake engine answers 55 tokens
-        for goes_on, most, kept in (("length", 5, True), ("length", 200, False), (None, 5, False), (True, 200, True)):
-            with self.subTest(goes_on=goes_on, most=most):
-                stamps = {"goes_on": goes_on}
-                n = sum(t is not None for t in self.engine.generate(prompt, most, {}, threading.Event(), stamps=stamps))
-                self.assertEqual(n, min(most, 55))
-                self.assertEqual((sum(self.engine.slot_busy), len(self.engine.prompt_permits)), (int(kept), int(kept)))
-                self.engine.drop_kept(stamps)
-                self.assert_all_free()
+        for engine in ({"continuous": True}, {"slot0_solo": True, "solo_any": True, "slot_cache": True}):     # a lone request is a solo run there
+            self.start(2, **engine)
+            for goes_on, most, kept in (("length", 5, True), ("length", 200, False), (None, 5, False), (True, 200, True)):
+                with self.subTest(goes_on=goes_on, most=most, engine=next(iter(engine))):
+                    stamps = {"goes_on": goes_on}
+                    n = sum(t is not None for t in self.engine.generate(prompt, most, {}, self.limit(), stamps=stamps))
+                    self.assertEqual(n, min(most, 55))
+                    self.assertEqual((sum(self.engine.slot_busy), len(self.engine.prompt_permits)), (int(kept), int(kept)))
+                    self.engine.drop_kept(stamps)
+                    self.assert_all_free()
+            self.tearDown()
+            self.httpd = self.engine = self.tmp = None
+
+    def test_a_solo_run_that_is_left_to_go_on_keeps_its_slot(self):
+        self.start(2, slot0_solo=True, solo_any=True, slot_cache=True)
+        for goes_on in (True, "length"):
+            stamps = {}
+            gen = self.engine.generate(list(b"LONGREPLY"), 200, {}, self.limit(), stamps=stamps)
+            [t for t, _ in zip((t for t in gen if t is not None), range(6))]
+            stamps["goes_on"] = goes_on
+            gen.close()                                          # "length": it did not end on its cap, the client is gone
+            self.assertEqual((sum(self.engine.slot_busy), len(self.engine.prompt_permits)), (int(goes_on is True),) * 2)
+            self.engine.drop_kept(stamps)
+            self.assert_all_free()
 
     def test_a_consumer_that_leaves_to_go_on_finds_its_slot(self):
         self.start(2, continuous=True)
         stamps = {}
-        gen = self.engine.generate(list(b"LONGREPLY"), 200, {}, threading.Event(), stamps=stamps)
+        gen = self.engine.generate(list(b"LONGREPLY"), 200, {}, self.limit(), stamps=stamps)
         [t for t, _ in zip((t for t in gen if t is not None), range(6))]       # past its admission: it decodes in its slot
         stamps["goes_on"] = True
         gen.close()
         with self.engine.slot_cv:
             slot = self.engine.kept_slot(stamps)
         self.assertIsNotNone(slot)
-        other = self.engine.generate(list(b"LONGREPLY y"), 200, {}, threading.Event(), stamps={})
+        other = self.engine.generate(list(b"LONGREPLY y"), 200, {}, self.limit(), stamps={})
         taken = [t for t, _ in zip((t for t in other if t is not None), range(6))]     # past its admission: it decodes in the other slot
         self.assertEqual((len(taken), sum(self.engine.slot_busy)), (6, 2))
-        second = self.engine.generate(list(b"LONGREPLY ok"), 200, {}, threading.Event(), stamps=stamps)
+        second = self.engine.generate(list(b"LONGREPLY ok"), 200, {}, self.limit(), stamps=stamps)
         next(t for t in second if t is not None)
         self.assertEqual([b for b, _ in self.runs()], [slot, 1 - slot, slot])
         self.assertEqual(self.engine.slot_kept, {})
@@ -189,23 +212,49 @@ class KeptSlot(test_parallel.ParallelCase):
             g.close()
 
 
+    def test_a_second_pass_keeps_its_slot_while_other_prompts_are_handed_over(self):
+        old = "    if len(pids) > 3000: time.sleep(0.6)\n"
+        head = "def hold(pids):         # the input thread answers a prompt as soon as it is in, as the engine does\n    global hseq\n"
+        self.assertIn(head, FAKE_BATCH)
+        with mock.patch.object(test_parallel, "FAKE_BATCH", FAKE_BATCH.replace(head, head + old)):
+            self.start(2, continuous=True, ready=16384)
+        self.engine.KEEP_S = 0.2
+        stamps, ran = {"goes_on": "length"}, []
+
+        def ask(prompt, most=5, stamps=None):
+            return sum(t is not None for t in self.engine.generate(prompt, most, {}, self.limit(), stamps={} if stamps is None else stamps))
+        first = self.engine.generate(list(b"LONGREPLY"), 20, {}, self.limit(), stamps=stamps)
+        next(t for t in first if t is not None)                  # it decodes in its slot
+        self.engine.slot_busy[1 - self.runs()[0][0]] = True      # no other slot is free in this test
+        others = [threading.Thread(target=lambda p=p: ran.append(ask(p)), daemon=True) for p in (list(b"w" * 40), list(b"y" * 4000))]
+        for t in others:                                         # one waits for a slot, a long prompt is being handed over
+            t.start()
+            time.sleep(0.1)
+        sum(1 for _ in first)
+        self.assertEqual(ask(list(b"LONGREPLY ok, "), stamps=stamps), 5)
+        self.assertEqual([size for _, size in self.runs()][:2], [len("LONGREPLY"), len("LONGREPLY ok, ")])
+        self.engine.drop_kept(stamps)
+        for t in others:
+            t.join(20)
+        self.assertEqual(ran, [5, 5])
+
     def test_a_long_read_gives_way_to_a_second_pass(self):
         self.start(2, continuous=True, ready=16384)
         stamps, done = {"goes_on": "length"}, []
         head = list(b"LONGREPLY" + b"h" * 3000)                  # a long chat: the slot holds all but the end of its next prompt
-        first = self.engine.generate(head, 30, {}, threading.Event(), stamps=stamps)
+        first = self.engine.generate(head, 30, {}, self.limit(), stamps=stamps)
         [t for t, _ in zip((t for t in first if t is not None), range(4))]     # it decodes in its slot
         long_read = threading.Thread(target=lambda: done.append(sum(
-            t is not None for t in self.engine.generate(list(b"y" * 6000), 5, {}, threading.Event(), stamps={}))))
+            t is not None for t in self.engine.generate(list(b"y" * 6000), 5, {}, self.limit(), stamps={}))))
         long_read.start()
         deadline = time.monotonic() + 10
         while len(self.runs()) < 2 and time.monotonic() < deadline:
             time.sleep(0.005)
         sum(1 for _ in first)                                    # its cap comes while the long prompt is read
         waiting = threading.Thread(target=lambda: done.append(sum(
-            t is not None for t in self.engine.generate(list(b"z" * 40), 5, {}, threading.Event(), stamps={}))))
+            t is not None for t in self.engine.generate(list(b"z" * 40), 5, {}, self.limit(), stamps={}))))
         waiting.start()                                          # and a third request waits for a slot
-        second = self.engine.generate(head + list(b"ok, la "), 5, {}, threading.Event(), stamps=stamps)
+        second = self.engine.generate(head + list(b"ok, la "), 5, {}, self.limit(), stamps=stamps)
         self.assertEqual(sum(t is not None for t in second), 5)
         long_read.join(30)
         waiting.join(30)
