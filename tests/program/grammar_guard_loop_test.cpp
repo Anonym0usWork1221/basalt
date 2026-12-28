@@ -165,6 +165,14 @@ void guard_loop_cases() {
         int32_t tok = -1;
         CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == id("</tool_call>") && !d.allows(id("<function=f>")));
         CHECK(scan(g, ids({"<|im_end|>"})) == -1);
+        // whole blocks repeat: behind one of them, not where its closing tag comes next
+        Text block = {"<tool_call>", "\n"};
+        block.insert(block.end(), call.begin(), call.end());
+        block.push_back("</tool_call>");
+        const int m = (int) block.size();
+        Guard h = guard({"x"});
+        const int at = scan(h, loop(block, 2 * kMost));
+        CHECK(at >= kMost && at < kMost + m && at % m == 0);
         set_tool_form(saved);
     }
     {   // a thinking block is not the grammar's: nothing is refused there. The call behind it is watched
