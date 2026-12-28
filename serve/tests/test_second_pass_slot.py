@@ -294,9 +294,12 @@ class KeptSlotBook(unittest.TestCase):
             e.slot_kept[0] = (back, time.monotonic() - 1)        # late, but nobody wanted the slot
             self.assertEqual(e.kept_slot(back), 0)
             self.assertEqual((e.kept_slot(other), e.kept_wait(10.0), e.kept_slot(back)), (None, 10.0, 0))
-        e.wait_lens = [[10, 0, None, 10]]
+        e.wait_lens = [[10, 0, None, 10, 0, True]]
         self.assertEqual(e._shorter_waiting(100), 10)            # a long read gives way: that slot is free for the pass
         self.assertEqual(e._shorter_waiting(100, free=2), 0)
+        self.assertEqual(e._shorter_waiting(100, 0), 10)         # however many have passed it already
+        e.wait_lens[0][5] = False
+        self.assertEqual(e._shorter_waiting(100, 0), 0)
         e.drop_kept(back)
         e.slot_busy = [True, True]
         self.assertEqual(e._shorter_waiting(100), 0)

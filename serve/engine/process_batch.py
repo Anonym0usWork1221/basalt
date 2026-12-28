@@ -79,6 +79,7 @@ class EngineBatch:
             permit = reserved
             with self.slot_cv:                      # its slot, which holds the prompt's start, waits for it from now on
                 back = stamps is not None and self.kept_slot(stamps) is not None
+            self._tl.back = back                    # its turn in the line for the control lines comes first
             held, n = self._begin_prefix(ids, embeddings, sampling, session, pin_session,
                                          expected_gen=self.prompt_permits[permit])
             held["permit"] = permit
@@ -90,6 +91,7 @@ class EngineBatch:
             yield from self._generate_batched(ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon,
                                               pin_session=pin_session, stamps=stamps)
         finally:
+            self._tl.back = False
             try:
                 if held is not None:
                     self._prefix_release(held)

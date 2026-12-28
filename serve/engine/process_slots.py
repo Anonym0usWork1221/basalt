@@ -324,7 +324,7 @@ class EngineSlots:
         whole prompt while the engine has not answered (`asked`, its key in held_tokens). `after_epoch`: this read gave way.
         Requests under half its length pass it until they have read as much as it had to (_note_passing); longer ones wait for a
         read that gave way, so long reads do not take turns."""
-        entry = [plen, int(after_epoch is not None), asked, plen, getattr(self._tl, "passed", 0)]
+        entry = [plen, int(after_epoch is not None), asked, plen, getattr(self._tl, "passed", 0), getattr(self._tl, "back", False)]
 
         def shorter() -> bool:      # a much shorter request waits and may pass (slot_cv held)
             return self._overdue() is not entry and any(e is not entry and e[0] * 2 <= entry[0] for e in self.wait_lens)
@@ -380,11 +380,12 @@ class EngineSlots:
         return True
 
     def _overdue(self):
-        """The waiting request that goes next and that nobody passes, or None (slot_cv held): the oldest one that others have
-        passed for as many tokens as it had to read. While a read that gave way waits, only such a read can be it: long reads do
-        not take turns."""
+        """The waiting request that goes next and that nobody passes, or None (slot_cv held): the next pass of a reply under way,
+        whose slot waits for it; else the oldest one that others have passed for as many tokens as it had to read. While a read
+        that gave way waits, only such a read can be it: long reads do not take turns."""
         began = [e for e in self.wait_lens if e[1]]
-        return next((e for e in began or self.wait_lens if e[4] >= e[0]), None)
+        return (next((e for e in self.wait_lens if e[5]), None) or
+                next((e for e in began or self.wait_lens if e[4] >= e[0]), None))
 
     def _note_passing(self, size: int) -> None:
         """This request reads its `size` tokens now, before others that wait longer. It counts for the first of them only: with
@@ -438,15 +439,17 @@ class EngineSlots:
         """The shortest waiting read when it is worth giving way to, else 0: under half this length, `free` slots free (the
         one it will run in, and the one the read waits in if it holds none yet), and, once others have passed this read,
         within the `room` left (PASS_MIN). Not when a read that gave way to this one is due (_overdue): that one would go next.
-        A slot kept for a reply whose next pass is here is free for that pass."""
+        A slot kept for a reply whose next pass is here is free for that pass, and every read gives way to it: half an answer is
+        out."""
         with self.slot_cv:
-            least = min((e[0] for e in self.wait_lens), default=0)
+            back = [e[0] for e in self.wait_lens if e[5]]
+            least = min(back or (e[0] for e in self.wait_lens), default=0)
             self.kept_slot(None)
             kept = getattr(self, "slot_kept", {})
             slots = sum(1 for b, busy in enumerate(self.slot_busy) if not busy or b in kept and kept[b][1] == float("inf"))
             if (0 < least * 2 <= plen and slots >= free and
-                    (room is None or max(least, self.PASS_MIN) <= room) and
-                    not any(e[1] and e[4] >= e[0] for e in self.wait_lens)):
+                    (back or (room is None or max(least, self.PASS_MIN) <= room) and
+                     not any(e[1] and e[4] >= e[0] for e in self.wait_lens))):
                 return least
             return 0
 

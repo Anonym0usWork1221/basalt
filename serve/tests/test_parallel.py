@@ -269,7 +269,7 @@ class GiveWayCancel(unittest.TestCase):
                 e = self.engine([False, False], 1, None)
                 if advertised:
                     e.info["prefill_yield_media"] = 1
-                e.wait_lens = [[100, 0, None, 100, 0]]
+                e.wait_lens = [[100, 0, None, 100, 0, False]]
 
                 def control(cancel, on_tok, idle=None, **kw):
                     if idle is not None:
@@ -700,12 +700,12 @@ class ParallelService(ParallelCase):
         self.assertFalse(any(self.engine.slot_busy))
 
     def control_order(self, waiters):
-        """`waiters`: (name, prompt length, gave way[, what passed it]); all wait for the control lines -> the order they get
-        them in"""
+        """`waiters`: (name, prompt length, gave way[, what passed it[, a reply's next pass]]); all wait for the control lines
+        -> the order they get them in"""
         e, order = self.engine, []
 
-        def take(name, plen, gave_way, passed=0):
-            e._tl.passed = passed
+        def take(name, plen, gave_way, passed=0, back=False):
+            e._tl.passed, e._tl.back = passed, back
             for _ in e._take_control(threading.Event(), plen, after_epoch=e.ctl_epoch if gave_way else None):
                 pass
             order.append(name)
@@ -743,12 +743,15 @@ class ParallelService(ParallelCase):
         # a read that has begun comes before a prompt that waits for its own, and may still be passed itself
         self.assertEqual(self.control_order([("long", 3000, False, 3000), ("gave way", 2800, True), short]),
                          ["short", "gave way", "long"])
+        # the next pass of a reply under way comes before all of them
+        self.assertEqual(self.control_order([("gave way", 2800, True, 2800), short, ("next pass", 2000, False, 0, True)]),
+                         ["next pass", "gave way", "short"])
         # a read does not give way when the one it once passed would go next, and not the shorter one
         e = self.engine
         for passed, least in ((8999, 100), (9000, 0)):
-            e.wait_lens[:] = [[9000, 1, None, 9000, passed], [100, 0, None, 100, 0]]
+            e.wait_lens[:] = [[9000, 1, None, 9000, passed, False], [100, 0, None, 100, 0, False]]
             self.assertEqual(e._shorter_waiting(4000), least)
-        e.wait_lens[:] = [[9000, 0, None, 9000, 9000], [100, 0, None, 100, 0]]      # one that has not begun waits for this read
+        e.wait_lens[:] = [[9000, 0, None, 9000, 9000, False], [100, 0, None, 100, 0, False]]      # one that has not begun waits for this read
         self.assertEqual(e._shorter_waiting(4000), 100)
         e.wait_lens.clear()
 
