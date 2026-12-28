@@ -250,7 +250,7 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
             join.remove_prefix(last + pv_.vocab->bytes(header_open_).size());
             if (join.ends_with(tool_form().call_head)) join.remove_suffix(tool_form().call_head.size());
             role_ = trim(join);
-            head_ = role_ + std::string(skip_blank(tool_form().call_head));
+            head_ = role_ + tool_form().call_head;
         }
         // the reply starts in its first message's header, which the prompt has begun: <start>role
         size_t at = n_prompt;
@@ -369,8 +369,8 @@ Guard::Hold Guard::hold_call(State& s, int32_t token, const std::string& b) cons
         const auto tool = std::find(call_names_.begin(), call_names_.end(), to);
         return tool != call_names_.end() && s.st.start(form.call_head + *tool + form.call_join_end) ? Hold::started : Hold::pass;
     }
+    if (s.header && (framing || begin_header(s.begun, b) == std::string::npos)) return Hold::refused;   // only its own end ends a header
     if (framing) return Hold::pass;
-    if (s.header && begin_header(s.begun, b) == std::string::npos) return Hold::refused;
     if (tag_after_draft(s, b)) return Hold::refused;
     if (!s.opens) return Hold::pass;
     const std::string body = s.said + b;
@@ -384,13 +384,8 @@ bool Guard::unnamed(const State& s) const { return !s.st.active() && s.header &&
 bool Guard::unsaid(const State& s) const { return hold_calls_ && !s.st.active() && !s.addressed; }
 
 size_t Guard::begin_header(size_t begun, std::string_view b) const {
-    for (const char c : b) {
-        if (begun == head_.size()) break;   // the recipient's own text
-        if (begun == role_.size() && (c == ' ' || c == '\t' || c == '\r' || c == '\n')) continue;
-        if (c != head_[begun]) return std::string::npos;
-        ++begun;
-    }
-    return begun;
+    const size_t n = std::min(b.size(), head_.size() - begun);   // what follows is the recipient's own text
+    return b.substr(0, n) == std::string_view(head_).substr(begun, n) ? begun + n : std::string::npos;
 }
 
 bool Guard::tag_after_draft(const State& s, const std::string& b) const {
@@ -436,10 +431,10 @@ void Guard::forbid_held(size_t n_words, const uint32_t*& bits) {
     const bool cut = !state_.st.active() && std::string_view(state_.said).ends_with(start);
     const bool opens = !state_.st.active() && state_.opens;
     const bool nobody = unnamed(state_);
-    const bool begins = !state_.st.active() && state_.header && state_.begun < head_.size();
+    const bool header = !state_.st.active() && state_.header;
     const bool draft = state_.draft == Draft::open || state_.draft == Draft::closed;
     const bool silent = unsaid(state_);
-    if (!text && !cut && !opens && !nobody && !begins && !draft && !silent) return;
+    if (!text && !cut && !opens && !header && !draft && !silent) return;
     if (bits != mask_bits_.data()) mask_bits_.assign(bits, bits + n_words);
     const auto forbid = [&](size_t t) { mask_bits_[t >> 5] &= ~(1u << (unsigned) (t & 31u)); };
     if (text)
@@ -448,8 +443,10 @@ void Guard::forbid_held(size_t n_words, const uint32_t*& bits) {
     if (silent)
         for (int32_t t : pv_.vocab->end_ids())
             if (t >= 0 && (size_t) t < pv_.vocab->size()) forbid((size_t) t);
-    if (begins) {
-        for (size_t t = 0; t < pv_.vocab->size(); ++t) {
+    if (header) {
+        for (int32_t t : pv_.framing)
+            if (t != pv_.header_end && !is_end(t)) forbid((size_t) t);
+        for (size_t t = 0; state_.begun < head_.size() && t < pv_.vocab->size(); ++t) {
             const int32_t token = (int32_t) t;
             if (begin_header(state_.begun, pv_.vocab->bytes(token)) == std::string::npos && !is_framing(token) && !is_end(token)) forbid(t);
         }

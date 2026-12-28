@@ -82,9 +82,9 @@ void guard_calls_cases() {
     CHECK(refused(cat({kUser, {"plan"}, kNext, {"json"}})) == 7);        // a call's arguments without its header
     CHECK(refused({"assistant"}) == 0 && refused(cat({kUser, {"plan"}, kNext, {"assistant"}})) == 7);   // the role twice
     CHECK(refused(cat({kUser, {"plan", "<|eom|>", "<|start|>", "user"}})) == 6);                        // another role
-    CHECK(refused(cat({kUser, {"plan"}, kNext, {" ", "\n", " to=", "user"}, kMsg, {"plan"}, kEnd})) == -1);
-    CHECK(refused(cat({kUser, {"plan"}, kNext, Text(600, " "), {"plan"}})) == 607);
-    CHECK(refused(cat({kUser, {"plan"}, kNext, Text(600, " "), {"to=", "user"}, kMsg, {"plan"}, kEnd})) == -1);
+    for (const char* t : {"\n", "to=", "\xC2\xA0", ">\n\n", "<|eom|>", "<|start|>"}) CHECK(refused({t}) == 0 && refused(cat({kUser, {"plan"}, kNext, {t}})) == 7);
+    CHECK(refused({" ", " to="}) == 1 && refused(cat({{" ", "to=", "user"}, kMsg, {"plan"}, kEnd})) == -1);   // in any tokens, but only its own text
+    CHECK(refused({" to=", "<|eom|>"}) == 1 && refused({" to=", "user", "<|start|>"}) == 2);                  // a header ends with its own end
     CHECK(refused(cat({kUser, {"plan"}, kMsg, {"plan"}, kNext, kUser, {"plan"}, kEnd})) == -1);
     {
         Guard g = guard();
@@ -93,7 +93,8 @@ void guard_calls_cases() {
         Draws d{{id(" to=")}, {}, {}};
         int32_t tok = -1;
         CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == id(" to="));
-        CHECK(!d.allows(id("<|message|>")) && d.allows(id(" to=")) && d.allows(id("to=")) && d.allows(id(" ")) && !d.allows(id("plan")));
+        CHECK(!d.allows(id("<|message|>")) && d.allows(id(" to=")) && d.allows(id(" ")) && !d.allows(id("to=")) && !d.allows(id("\n")) && !d.allows(id("plan")));
+        CHECK(!d.allows(id("<|eom|>")) && !d.allows(id("<|start|>")));
         CHECK(!d.allows(id("assistant")) && !d.allows(id("<")) && !d.allows(id("<|eot|>")) && !d.allows(id("<|end_of_text|>")));
     }
     {
@@ -120,7 +121,7 @@ void guard_calls_cases() {
         CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == id("fact"));
         CHECK(!d.allows(id("<|message|>")) && d.allows(id("fact")) && d.allows(id("user")) && d.allows(id(" ")));
     }
-    for (const Text& tool : {Text{" to=", "fact", " "}, Text{" to=", " ", "fact"}, Text{" ", " to=", "fact", "\n", " "}, Text{"to=", "fact"},
+    for (const Text& tool : {Text{" to=", "fact", " "}, Text{" to=", " ", "fact"}, Text{" to=", "fact", "\n", " "}, Text{" ", "to=", "fact"},
                              Text{" to=", "fact", "\xC2\xA0"}, cat({{" to=", "fact"}, kNote}), cat({{" to=", "fact", " "}, kNote})}) {
         CHECK(refused(cat({tool, kMsg, {"plan"}})) == (int) tool.size() + 1);
         CHECK(refused(cat({kUser, {"plan"}, kNext, tool, kMsg, {"plan"}})) == (int) tool.size() + 8);
