@@ -12,6 +12,7 @@ from serve.prompt import ADAPTER_KEY, PromptText, room_error
 
 
 SLOT_MARGIN = 8       # tokens the engine keeps free in a slot's context beyond prompt and answer
+SLOT_BEAT_S = 10.0    # heartbeat while waiting for admission to a busy batch
 
 
 @dataclass
@@ -160,6 +161,10 @@ class EngineBatch:
             said = stamps.get("goes_on") if stamps is not None else None
             return said is True or said is not None and runs.has_result() and runs.state.last.get("finish") == said
 
+        def wake_slot():
+            with self.slot_cv:
+                self.slot_cv.notify_all()
+
         def pass_room() -> int | None:       # what may still pass this read (None: nothing has)
             return whole - passed if passed else None
 
@@ -200,6 +205,7 @@ class EngineBatch:
         solo_slot, run0, admit0, run_size, ctl_epoch = None, 0, 0, 0, 0
         phase = "none"            # solo -> admit -> slot; "none" once the engine is done with it
         ticket, place = None, None
+        callbacks = hasattr(cancel, "add_callback")
 
         def owns(index, generation):    # caller holds slot_cv through the slot update
             return (index is not None and self._run is run and self.gen == generation
@@ -361,13 +367,17 @@ class EngineBatch:
                         extra = list(out)                   # continues in a batch slot
                 ticket = None
                 yielded_read = None
+                watching = False
+                slot_beat = time.monotonic() + SLOT_BEAT_S
                 try:
                     while True:
                         if slot is None:
                             # prefer the slot holding this prompt's start, else the longest unused
                             refresh = False
-                            with self.slot_cv:
-                                while True:
+                            while True:
+                                with self.slot_cv:
+                                    if cancel.is_set():
+                                        return
                                     if held["gen"] != self.gen or getattr(self, "starting", False):
                                         if ticket is not None:
                                             self.admission.leave(ticket)
@@ -420,9 +430,19 @@ class EngineBatch:
                                         self.ctl.release()
                                         holding = False
                                         self.slot_cv.notify_all()
-                                    self.slot_cv.wait(timeout=self.kept_wait(10.0))
-                                    if cancel.is_set():
-                                        return
+                                    if watching or not callbacks:
+                                        left_s = slot_beat - time.monotonic()
+                                        if left_s > 0:
+                                            self.slot_cv.wait(timeout=self.kept_wait(left_s if watching else min(0.5, left_s)))
+                                            continue
+                                # Neither registration (which may wake immediately) nor a
+                                # heartbeat holds a lock. Recheck eligibility with the same ticket.
+                                if callbacks and not watching:
+                                    cancel.add_callback(wake_slot)
+                                    watching = True
+                                    continue
+                                yield None
+                                slot_beat = time.monotonic() + SLOT_BEAT_S
                             if refresh:
                                 if holding and (held["gen"] != self.gen or getattr(self, "starting", False)):
                                     self._release_control()
@@ -584,6 +604,8 @@ class EngineBatch:
                             self._yielded = None                # gave way, then cancelled: not the next admission's
                         break
                 finally:
+                    if watching:
+                        cancel.remove_callback(wake_slot)
                     with self.slot_cv:
                         if ticket is not None:
                             self.admission.leave(ticket)
