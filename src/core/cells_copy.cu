@@ -4,6 +4,7 @@
 // of very many short rows. The driver's 2D copy towards a card takes some 150 ns a row, whatever its length. Here the card
 // copies the rows itself, between its cells and page-locked memory where they lie end to end, at the link's speed. Two pieces
 // of that memory take turns: the host fills or empties one while the card has the other.
+#include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/pooled_kv.hpp"
 
@@ -124,6 +125,7 @@ bool cells_move(uint8_t* dev, size_t row, int64_t cs, int64_t rows, bool to_host
 }
 
 bool cells_copy(uint8_t* host, uint8_t* dev, size_t at, size_t n, size_t row, int64_t cs, bool to_host) {
+    if (to_host) map_copy_target(host, n);
     const auto one = [&](uint8_t* h, uint8_t* d, size_t k) {
         return device_copy(to_host ? h : d, to_host ? d : h, k, to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice) == cudaSuccess;
     };
