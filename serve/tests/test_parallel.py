@@ -734,8 +734,8 @@ class ParallelService(ParallelCase):
                          ["half", "new", "gave way"])
 
     def test_a_waiting_long_prompt_is_passed_for_its_own_length_only(self):
-        """Short requests keep coming while long ones wait for the control lines. A long one goes next once the reads that
-        passed it add up to its own, the older one first."""
+        """Short requests keep coming while long ones wait for the control lines. The oldest long one goes next once the reads
+        that passed it add up to its own."""
         self.start(2)
         e = self.engine
 
@@ -763,10 +763,8 @@ class ParallelService(ParallelCase):
         short = [(f"short {i}", 100) for i in range(9)]
         got = order([("long", 5000), *short])       # a read counts as at least 2048 tokens: the third one is the last
         self.assertEqual(got.index("long"), 3, got)
-        got = order([("first", 5000), ("second", 6000), *short])
-        self.assertEqual([n for n in got if n in ("first", "second")], ["first", "second"], got)
-        self.assertEqual(got.index("first"), 3, got)
-        self.assertLessEqual(got.index("second"), 5, got)
+        got = order([("first", 5000), ("second", 6000), *short])    # not both in a row: three short ones before each
+        self.assertEqual((got.index("first"), got.index("second")), (3, 7), got)
         got = order([*short[:5], ("late", 5000)])   # whoever was there before does not count
         self.assertEqual(got[-1], "late", got)
 

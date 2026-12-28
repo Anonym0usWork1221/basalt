@@ -371,8 +371,8 @@ class EngineSlots:
                 at = next((i for i, e in enumerate(self.wait_lens) if e is entry), len(self.wait_lens))
                 del self.wait_lens[at:at + 1]
                 if acquired:
-                    # its read passes those that wait longer and the reads that gave way; one that goes on passes nobody
-                    self._tl.passes = [] if entry[1] else [e for i, e in enumerate(self.wait_lens) if i < at or e[1]]
+                    # its read passes the reads that gave way and those that wait longer; one that goes on passes nobody
+                    self._tl.passes = [] if entry[1] else [e for e in self.wait_lens if e[1]] + [e for e in self.wait_lens[:at] if not e[1]]
                     self._tl.passed = entry[4]
                     self.admitting = getattr(self, "admitting", 0) + 1
                     self.ctl_epoch += 1
@@ -385,10 +385,12 @@ class EngineSlots:
         return next((e for e in self.wait_lens if e[4] >= e[0]), None)
 
     def _note_passing(self, size: int) -> None:
-        """This request reads its `size` tokens now: that much has passed the requests it left behind in the line."""
+        """This request reads its `size` tokens now, before others that wait longer. It counts for the first of them only: with
+        several long ones in line each goes after as much of others as it has to read, not all of them one after the other."""
         with self.slot_cv:
-            for e in getattr(self._tl, "passes", ()):
-                e[4] += max(size, self.PASS_MIN)
+            first = next((e for e in getattr(self._tl, "passes", ()) if any(e is x for x in self.wait_lens)), None)
+            if first is not None:
+                first[4] += max(size, self.PASS_MIN)
         self._tl.passes, self._tl.passed = [], 0
 
     def _release_control(self):
