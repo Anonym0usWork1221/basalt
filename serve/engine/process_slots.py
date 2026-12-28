@@ -328,7 +328,9 @@ class EngineSlots:
         whole prompt while the engine has not answered (`asked`, its key in held_tokens). `after_epoch`: this read gave way.
         Requests under half its length pass it until they have read as much as it had to (_note_passing); longer ones wait for a
         read that gave way, so long reads do not take turns."""
-        entry = [plen, int(after_epoch is not None), asked, plen, getattr(self._tl, "passed", 0), getattr(self._tl, "back", False)]
+        place = getattr(self._tl, "place", None)
+        entry = [plen, int(after_epoch is not None), asked, plen, getattr(self._tl, "passed", 0), getattr(self._tl, "back", False),
+                 float("inf") if place is None else place]
 
         def shorter() -> bool:      # a much shorter request waits and may pass (slot_cv held)
             return self._overdue() is not entry and any(e is not entry and e[0] * 2 <= entry[0] for e in self.wait_lens)
@@ -340,7 +342,7 @@ class EngineSlots:
             self.waiting += 1
             if asked is not None:
                 entry[0] = max(1, plen - (getattr(self, "held_tokens", {}).get(asked) or 0))
-            self.wait_lens.append(entry)
+            self.wait_lens.insert(sum(e[6] <= entry[6] for e in self.wait_lens), entry)     # it came here before those behind it
             if entry[1]:            # a shorter request may now pass the longer ones in the slot line
                 self.slot_cv.notify_all()
         beat = time.monotonic()
@@ -577,10 +579,10 @@ class EngineSlots:
         prompt, it is taken instead of the least recently used one (that would wipe another conversation), when it covers
         some of the prompt and is this session's or unowned.
         Read-only: `claim_slot` records the choice."""
+        awaits = self.awaited()
         if pin_session and session is not None:
             if any(self.slot_busy[b] and self.slot_owner.get(b) == session for b in self.slot_order):
                 return None
-        awaits = self.awaited()
         free = [b for b in self.slot_order if not self.slot_busy[b] and
                 (b not in awaits or b in turns or 0 < self.slot_held[b] <= meet[b] or
                  pin_session and session is not None and self.slot_owner.get(b) == session)]
@@ -702,7 +704,7 @@ class EngineSlots:
         others wait for a slot, and only one time in four while fewer than half come back in time (slow tools, a person who
         reads): an empty slot costs about as much then as the moves it saves. Replies that called a tool count by themselves,
         and are taken to be back until they are not; the others have to show it, for some agents write their calls as text."""
-        if len(self.admission) and time.monotonic() - self.slot_since.get(slot, 0.0) >= self.TURNS_S:
+        if (len(self.admission) or self.admission.room) and time.monotonic() - self.slot_since.get(slot, 0.0) >= self.TURNS_S:
             return False
         came = self.__dict__.setdefault("turns_came", {}).setdefault(called, deque(maxlen=16))
         self.turns_asked = getattr(self, "turns_asked", 0) + 1

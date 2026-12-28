@@ -9,6 +9,7 @@ from collections import deque
 from unittest import mock
 
 from serve.engine.process_slots import EngineSlots
+from serve.engine.slots import AdmissionQueue
 from serve.prompt import PromptText
 from serve.tests import test_parallel, test_second_pass_slot
 from serve.tests._fake_batch import FAKE_BATCH
@@ -189,7 +190,7 @@ class Awaited(unittest.TestCase):
         e = EngineSlots()
         e.slot_cv, e.batch = threading.Condition(), len(held)
         e.slot_order, e.slot_held, e.slot_busy = list(range(len(held))), list(held), list(busy)
-        e.slot_used, e.slot_owner, e.slot_kept, e.slot_turn, e.slot_since, e.admission = [1.0, 2.0, 3.0], {}, {}, {}, {}, []
+        e.slot_used, e.slot_owner, e.slot_kept, e.slot_turn, e.slot_since, e.admission = [1.0, 2.0, 3.0], {}, {}, {}, {}, AdmissionQueue()
         e.slot_thread = [None] * len(held)
         return e
 
@@ -261,11 +262,24 @@ class Awaited(unittest.TestCase):
     def test_others_waiting_end_a_long_stay(self):
         e = self.slots()
         with e.slot_cv:
-            for since, line, waits in ((5, [], True), (5, [object()], True), (100, [], True), (100, [object()], False)):
+            for since, line, waits in ((5, None, True), (5, "slot", True), (100, None, True), (100, "slot", False), (100, "room", False)):
                 e.slot_turn.clear()
-                e.slot_since[0], e.admission = time.monotonic() - since, line
+                e.slot_since[0], e.admission = time.monotonic() - since, AdmissionQueue()
+                if line == "slot":
+                    e.admission.join()
+                elif line == "room":
+                    e.admission.room_refused(e.admission.arrive(), 0)
                 e.leave_slot(0, None, ("abc", True))
                 self.assertEqual(0 in e.slot_turn, waits, (since, line))
+
+    def test_nobody_wakes_for_a_wait_that_is_over(self):
+        e = self.slots()
+        e.slot_owner[1] = "s"                               # the slot of its session is busy: it takes no other
+        with e.slot_cv:
+            e.leave_slot(0, None, ("abc", True))
+            e.slot_turn[0] = ("abc", True, time.monotonic() - 1)
+            self.assertIsNone(e.pick_slot([0, 0, 0], 60, session="s", pin_session=True))
+            self.assertEqual(e.kept_wait(10.0), 10.0)
 
     def test_a_slot_taken_by_anybody_waits_no_more(self):
         e = self.slots()
