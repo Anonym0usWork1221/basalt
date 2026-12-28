@@ -825,7 +825,8 @@ class EngineSlots:
         keeps every slot it took: its agents' conversations may run in several at once. `goes_on`: the slot waited for this
         request, whose chat has had it since before."""
         self.slot_thread[slot] = threading.get_ident()
-        getattr(self, "slot_turn", {}).pop(slot, None)
+        if getattr(self, "slot_turn", {}).pop(slot, None) is not None and goes_on:
+            self.turns_came.append(True)
         if not goes_on:
             self.__dict__.setdefault("slot_since", {})[slot] = time.monotonic()
         if session is None:

@@ -419,10 +419,11 @@ class EngineBatch:
                                     if ticket is not None and slot is not None:
                                         busy_sessions = {self.slot_owner[b] for b in self.slot_order
                                                          if self.slot_busy[b] and b in self.slot_owner}
-                                        if self.admission.may_go(ticket, busy_sessions):
+                                        own = slot in self.awaited()    # it waits for this chat: nobody ahead may have it
+                                        if own or self.admission.may_go(ticket, busy_sessions):
                                             self.note_slot_choice(slot, cur_meets, size(), session, turns)
                                             self.slot_busy[slot] = True
-                                            self.claim_slot(slot, session)
+                                            self.claim_slot(slot, session, goes_on=own)
                                             slot_gen, run = self.gen, self._run
                                             self.admission.leave(ticket)
                                             ticket = None

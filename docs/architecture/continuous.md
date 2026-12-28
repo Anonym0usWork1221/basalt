@@ -85,7 +85,8 @@ newest-first preemption with preempted requests resuming before new ones) with f
 - **Slots that wait for their chat.** A reply of several passes (the server closed its thinking) keeps its slot between them.
   After a reply that called a tool the slot is free, but for 1.5 seconds only the next turn of its chat may take it: the tool
   is often done sooner than the conversation could leave the slot and come back, which holds up every slot. The server knows
-  the next turn by its prompt, which begins with the text of the last one. A chat that has had its slot for 15 seconds while
+  the next turn by its prompt, which begins with the text of the last one, else by the engine's match of the slot's latest
+  turn. A chat that has had its slot for 15 seconds while
   others wait for one gives it up when its turn ends. While fewer than a quarter of the chats come back in time (slow tools),
   one slot in four waits. When no slot runs, a free one waits for nobody.
 

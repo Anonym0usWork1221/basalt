@@ -93,6 +93,19 @@ class NextTurnSlot(test_parallel.ParallelCase):
         self.assertTrue(all(end < t.end for t in others[1:]))
         self.assertEqual((came, self.stays), ([True], [True, True]))
 
+    def test_a_chat_that_changed_its_last_message_is_known_by_the_engine(self):
+        """Its prompt does not begin with the last one's text, but the engine finds the slot's latest turn in it."""
+        self.serve()
+        meet = self.engine._meet
+
+        def turns(*a):
+            covered = meet(*a)[0]
+            return covered, {b for b, n in enumerate(covered) if n > 0}
+        self.engine.next_turn, self.engine._meet = lambda *a: False, turns
+        runs, end, others, came = self.two_turns(waits=2)
+        self.assertTrue(all(end < t.end for t in others[1:]), runs)
+        self.assertEqual((came, self.stays), ([True], [True, True]))
+
     def test_a_chat_that_does_not_come_back_in_time_loses_its_slot(self):
         self.serve(wait=0.3)
         runs, end, others, came = self.two_turns(tool_s=0.8)
