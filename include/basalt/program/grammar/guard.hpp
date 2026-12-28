@@ -77,8 +77,10 @@ public:
     /// advanced over every row from `first` before it. Rows before `first` are not generated (a window's prompt
     /// tokens) and are skipped. Pass `count_window = false` when continuing the scan of the same window after redraw().
     int scan(const int32_t* out, int rows, int first, bool count_window = true);
-    /// After begin_watch(), while the guard is off: the tokens out[first..rows) that a window kept.
-    void follow(const int32_t* out, int rows, int first);
+    /// After begin_watch(), while the guard is off: counts the tokens out[first..rows) that a window kept. Returns the last row to
+    /// keep: the one with which a passage has stood there long enough, so that the window's width does not decide where the
+    /// reply is led out, else rows - 1.
+    int follow(const int32_t* out, int rows, int first);
     /// Reads tokens[0..n) that the reply holds already (a pass that goes on with it): false when the grammar does not take
     /// them. A passage that repeats itself in them stands there and is not refused.
     bool reread(const int32_t* tokens, int n);
@@ -183,6 +185,7 @@ private:
 
     // 1: fed, 0: not allowed
     bool feed(int32_t token);
+    void note(int32_t token);
     // A reply that repeats a passage: whether it is led out of it here, the text that would come next if it went on, and
     // whether a token would say it.
     bool leaves_loop() const;
@@ -218,6 +221,7 @@ private:
     PackVocab pv_;
     State state_;
     LoopWatch loop_;
+    int since_end_ = LoopWatch::kPeriod;   // tokens since the grammar could last end the reply
     std::vector<uint32_t> mask_bits_;
     bool on_ = false;
     bool ban_think_ = false;     // a reply of blocks that may not think, outside a grammar of blocks: no thinking block opens

@@ -15,12 +15,13 @@ namespace basalt::program::grammar {
 class LoopWatch {
 public:
     static constexpr int kPeriod = 128;    ///< the longest passage, in tokens, whose repeats count
-    static constexpr int kTokens = 1024;   ///< a run of this many tokens ends: the longest passage stands there eight times then
+    static constexpr int kTokens = 2048;   ///< a run of this many tokens ends. A table of 256 bytes written as 0x00 has 1,300
 
     /// One more token of the reply.
     void note(int32_t token) {
         const int seen = std::min(kPeriod, n_);
         period_ = 0;
+        let_ = false;
         for (int p = seen; p >= 1; --p) {
             int& same = same_[(size_t) p];
             same = back(p) == token ? same + 1 : 0;
@@ -30,13 +31,13 @@ public:
         if (++n_ == 2 * kPeriod) n_ = kPeriod;   // the ring is full, and the next place in it is the first
     }
     /// The run is long enough.
-    bool looping() const { return period_ > 0; }
+    bool looping() const { return period_ > 0 && !let_; }
     int period() const { return period_; }
     int times() const { return period_ > 0 ? same_[(size_t) period_] / period_ + 1 : 0; }
     /// The i-th token from here on, if the run went on.
     int32_t ahead(int i) const { return back(period_ - i % period_); }
-    /// The run may go on, and is counted anew.
-    void forget() { same_.fill(0); period_ = 0; }
+    /// The next token may go on with the run. The one behind it is asked again.
+    void let() { let_ = true; }
 
 private:
     static_assert((kPeriod & (kPeriod - 1)) == 0);
@@ -44,6 +45,7 @@ private:
     std::array<int32_t, (size_t) kPeriod> last_{};      // the reply's last tokens, a ring
     std::array<int, (size_t) kPeriod + 1> same_{};      // [p]: how many tokens in a row equal the one p places before them
     int n_ = 0, period_ = 0;
+    bool let_ = false;
 };
 
 }  // namespace basalt::program::grammar

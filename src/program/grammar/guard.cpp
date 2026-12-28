@@ -227,6 +227,7 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
     windows_ = misses_ = fallbacks_ = drafts_pruned_ = drafts_proposed_ = ns_ = 0;
     state_ = {};
     loop_ = {};
+    since_end_ = LoopWatch::kPeriod;
     RequestGrammar rg = grammar_from_request(grammar_json, err);
     if (!err.empty()) return false;
     // A reply that may not think, outside a grammar that holds the block structure: the guard only keeps the thinking
@@ -815,9 +816,9 @@ bool Guard::mask_bits(const std::vector<float>& user_bias, bool use_cache, const
         std::vector<uint32_t> whole(bits, bits + n_words);
         forbid_loop(n_words, bits);
         if (any()) return true;
-        mask_bits_ = std::move(whole);   // nothing else is allowed here: the passage goes on
+        mask_bits_ = std::move(whole);   // nothing else is allowed here
         bits = mask_bits_.data();
-        loop_.forget();
+        loop_.let();
     }
     return any();
 }

@@ -8,7 +8,7 @@ namespace {
 using Text = std::vector<std::string>;   // a reply as its tokens' texts
 
 const Text kPieces = {"a", "b", "ab", "|", "b|", "x", "|a", "\n", "<tool_call>", "<function=f>", "<parameter=text>", "</parameter>", "</function>",
-                      "</tool_call>", "<|im_end|>"};
+                      "</tool_call>", "<|im_end|>", "\xC3\x83", "\xC2\xA9"};   // the last two: the bytes C3 and A9, a pack's spelling of them
 const Text kOpen = {"<tool_call>", "\n", "<function=f>", "\n", "<parameter=text>", "\n"};
 const Text kClose = {"\n", "</parameter>", "\n", "</function>", "\n", "</tool_call>", "<|im_end|>"};
 constexpr const char* kTextTool = R"({"kind":"tools","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object",)"
@@ -90,7 +90,7 @@ void guard_loop_cases() {
     {   // the watch names the shortest passage
         LoopWatch w;
         for (int32_t t : loop({"ab", "|"}, kMost - 1)) w.note(t);
-        CHECK(!w.looping() && w.period() == 0 && w.times() == 0);
+        CHECK(!w.looping() && w.times() == 0);
         w.note(id("|"));
         CHECK(w.looping() && w.period() == 2 && w.times() == kMost / 2 && w.ahead(0) == id("ab") && w.ahead(3) == id("|"));
     }
@@ -129,14 +129,43 @@ void guard_loop_cases() {
         const std::vector<int32_t> wrong = ids({"a", "x"});
         CHECK(!h.reread(wrong.data(), (int) wrong.size()));
     }
-    {   // nothing else is allowed: by the grammar, or by the request's bias
+    {   // whole calls repeat: the reply is stopped behind one of them, not inside
+        Text call = kOpen;
+        for (const char* p : {"a", "x"}) call.push_back(p);
+        call.insert(call.end(), kClose.begin(), kClose.end() - 1);
+        const int n = (int) call.size();
+        Guard g = guard({"x"});
+        const int miss = scan(g, loop(call, 2 * kMost));
+        CHECK(miss >= kMost && miss < kMost + n && miss % n == 0);
+        Draws d{{id("<|im_end|>")}, {}, {}};
+        int32_t tok = -1;
+        CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == id("<|im_end|>") && !d.allows(id("<tool_call>")));
+    }
+    {   // a call that ended long ago is none of the passage: a loop in the next call's argument is left there
+        Text start = kOpen;
+        start.insert(start.end(), kClose.begin(), kClose.end() - 1);
+        start.push_back("\n");
+        start.insert(start.end(), kOpen.begin(), kOpen.end());
+        Guard g = guard(start);
+        CHECK(scan(g, loop({"|", "ab"}, kMost + 40)) == kMost);
+    }
+    {   // a passage without a word's end is not left inside a character
+        const Text byte = {"\xC3\x83", "\xC2\xA9"};
+        Guard g = guard({"x"});
+        CHECK(scan(g, loop(byte, kMost + 8)) == kMost);
+        Guard h = guard({"x"});
+        CHECK(scan(h, loop({byte[1], byte[0]}, kMost + 8)) == kMost + 1);
+    }
+    {   // nothing else is allowed: by the grammar, or by the request's bias. That token passes, the next one is asked again
         Guard g(pv);
         CHECK(g.begin(R"({"kind":"gbnf","bnf":"root ::= \"a\" root"})", nullptr, 0, err));
         CHECK(scan(g, loop({"a"}, kMost)) == -1 && scan(g, ids({"a"})) == 0);
         Draws d{{id("a")}, {}, {}};
         int32_t tok = -1;
-        CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == id("a") && g.on());
-        CHECK(scan(g, loop({"a"}, kMost / 2)) == -1);
+        for (int i = 0; i < 3; ++i) {
+            CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == id("a") && g.on());
+            CHECK(scan(g, ids({"a"})) == 0);
+        }
         Guard h = guard(kOpen);
         CHECK(scan(h, loop({"|", "ab"}, kMost)) == -1 && scan(h, ids({"|"})) == 0);
         std::vector<float> only(pv.vocab->size(), -INFINITY);
@@ -157,10 +186,10 @@ void guard_loop_cases() {
         const std::vector<int32_t> t = loop({"|", "ab"}, kMost + 1);
         for (int at = 0; at < kMost; at += 16) {
             CHECK(!g.on());
-            g.follow(t.data() + at, 16, 0);
+            CHECK(g.follow(t.data() + at, 16, 0) == 15);
         }
         CHECK(g.on() && g.windows() == 0);
-        g.follow(t.data(), 1, 0);   // a window of the guard's now
+        CHECK(g.follow(t.data(), 1, 0) == 0);   // a window of the guard's now: not counted here
         CHECK(g.scan(t.data() + kMost, 1, 0) == 0);
         Draws d{{id("\n")}, {}, {}};
         int32_t tok = -1;
@@ -175,6 +204,13 @@ void guard_loop_cases() {
         CHECK(!g.on());
         g.follow(t.data(), kMost - 1, 0);
         CHECK(!g.on());
+        for (const int rows : {1, 7, 64, 4 * kMost}) {   // the window ends with the token that makes the run long enough
+            const std::vector<int32_t> v = loop({"|", "ab"}, 4 * kMost);
+            g.begin_watch();
+            int at = 0, last = rows - 1;
+            for (; !g.on(); at += rows) last = g.follow(v.data() + at, rows, 0);
+            CHECK(at - rows + last == kMost - 1);
+        }
         // a pass that waits for a word's end; the first rows of a window are the prompt's
         const std::vector<int32_t> u = loop({"ab", "|"}, kMost + 1);
         g.begin_watch();

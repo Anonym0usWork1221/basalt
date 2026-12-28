@@ -192,10 +192,10 @@ generated token.
 
 A model can fall into a passage that it repeats without end, in a list of words inside a tool call's argument say. After a
 few dozen repeats it is as good as certain of the next token, so no draw leads out of it, and the reply runs to its token cap
-or to the end of the context. A passage of up to 128 tokens may stand word for word and back to back over 1,024 tokens. At the
+or to the end of the context. A passage of up to 128 tokens may stand word for word and back to back over 2,048 tokens. At the
 next end of a word its text is then taken out of the draw, and the model goes on with something else, most often the end of the
-list and of the call. The engine's log says so. Shorter repeats are left alone: a table of 256 zeros takes 800 tokens. With
-`--no-grammar` nothing is watched.
+list and of the call. If whole calls repeat, the reply is stopped behind one of them. The engine's log says so. Shorter repeats
+are left alone: a table of 256 bytes written as `0x00` takes 1,300 tokens.
 
 ## The model file's defaults
 
