@@ -407,6 +407,7 @@ private:
     void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, bool taps, bool kv_only,
                       bool staged = false, int next = 0, bool next_taps = false);
     bool split_sync() const;
+    void drain_split_prompt_error(const char* reason) const;
     // [tensor] tensor_forward.cpp: two-card tensor parallelism
     bool tensor_init(std::string& err);
     bool tensor_sync() const;
