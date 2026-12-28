@@ -33,12 +33,13 @@ class EngineSlots:
             raise EngineError(f"slot {slot} cancelled without BSTOP after {received} tokens")
 
     def _release_slot_when_done(self, slot: int, prompt_size: int | None = None, wait_s: float = 0.0, cancel=None,
-                                born: int | None = None, received: int | None = None, owner=None, on_incomplete=None):
+                                born: int | None = None, received: int | None = None, owner=None, on_incomplete=None,
+                                stamps=None):
         """BSTOP a slot whose consumer left and free it at BDONE. Waits up to `wait_s` (or, while `cancel` is unset, until the
         slot finishes or `cancel` fires) and returns its fields (None when it has not come: the rest is freed in the
         background). When supplied, received includes the entire BT window where the consumer stopped.
         If no BDONE came, on_incomplete settles the known counts on the caller's thread and can return a
-        callback for the background drain."""
+        callback for the background drain. With `stamps` the slot is not freed but kept for the reply's next pass (leave_slot)."""
         with self.slot_cv:
             gone = ((owner is not None and self._run is not owner) or getattr(self, "starting", False)
                     or (born is not None and self.gen != born) or slot >= len(self.slot_q))
@@ -103,8 +104,7 @@ class EngineSlots:
                                cancelled=cancelled)
                     return fields
                 finally:
-                    self.slot_busy[slot] = False
-                    self.slot_cv.notify_all()
+                    self.leave_slot(slot, stamps)
 
         if cancel is not None and not cancel.is_set():
             state, fields = drain(float("inf"), stop_ev=cancel)
@@ -282,6 +282,7 @@ class EngineSlots:
 
     BDONE_WAIT_S = 2.0   # a leaving consumer waits this long for its slot's BDONE (the request's draft counts)
 
+    KEEP_S = 2.0         # a slot waits this long for the next pass of a reply that goes on
     PASS_MIN = 2048   # a prompt read may give way until the reads that passed it, each at least this long, add up to its own
 
     def _ask_left(self, held: dict, size: int, adapter: str | None) -> None:
@@ -630,6 +631,47 @@ class EngineSlots:
                     if candidates:
                         return min(candidates, key=lambda b: self.slot_used[b])
         return place(mine or free)
+
+    def leave_slot(self, slot: int, stamps=None) -> None:
+        """A pass of a request is over in `slot` (caller holds slot_cv): the slot is free. With `stamps`, the request's own
+        dict, its reply goes on at once: the slot stays busy for that next pass, KEEP_S at most. Else a waiting request
+        takes it, wipes the conversation the next pass continues, and that pass waits at the end of the line."""
+        if stamps is not None and not stamps.get("over"):
+            self.slot_kept[slot] = (stamps, time.monotonic() + self.KEEP_S)
+        else:
+            self.slot_busy[slot] = False
+        self.slot_cv.notify_all()
+
+    def kept_slot(self, stamps) -> int | None:
+        """The slot that waits for the next pass of the request of `stamps` (caller holds slot_cv). Slots whose request did
+        not come back in time are free from here on."""
+        mine, now = None, time.monotonic()
+        for b, (owner, until) in list(getattr(self, "slot_kept", {}).items()):
+            if owner is stamps:
+                mine = b
+            elif now >= until:
+                self._free_kept(b)
+        return mine
+
+    def _free_kept(self, slot: int) -> None:
+        del self.slot_kept[slot]
+        self.slot_busy[slot] = False
+        self.slot_cv.notify_all()
+
+    def kept_wait(self, most: float) -> float:
+        """How long a waiting request may sleep: a slot whose request did not come back is free when its time is over."""
+        now = time.monotonic()
+        return min([most, *(max(0.01, until - now) for _, until in getattr(self, "slot_kept", {}).values())])
+
+    def drop_kept(self, stamps) -> None:
+        """The reply of `stamps` is over: no slot waits for its next pass, nor will one whose BDONE is still to come."""
+        if getattr(self, "slot_cv", None) is None:
+            return
+        with self.slot_cv:
+            stamps["over"] = True
+            slot = self.kept_slot(stamps)
+            if slot is not None:
+                self._free_kept(slot)
 
     def stamp_slot(self, stamps, slot: int) -> None:
         """A request's pass ended in `slot` (which `_hold` just updated): the next pass finds its conversation there.

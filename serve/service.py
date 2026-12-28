@@ -261,6 +261,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                         if pin_session:
                             more = {**more, "pin_session": True}
                         if takes_stamps:
+                            if cut_pass:                # a pass that ends on the thinking's cap goes on: its slot waits for it
+                                stamps["goes_on"] = "length"
                             more = {**more, "stamps": stamps}
                         pass_sampling, phase_thinking = phase_sampling(sampling, thinking, may_think)
                         phase_stopped = False
@@ -594,6 +596,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                             leaving = True                  # an unacknowledged STOP below must not replace this
                             raise
                         finally:
+                            if takes_stamps and not leaving and (wrap or opens or ended_thinking or resumed or quoted):
+                                stamps["goes_on"] = True
                             try:
                                 gen.close()             # STOP and drain to this request's DONE under the fifo
                             except EngineError as e:
@@ -785,6 +789,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                 finally:
                     if live is not None:            # generation is over: answer now hears "finished" from here on
                         live.state = "finished"
+                    if (drop := getattr(self.engine, "drop_kept", None)) is not None:
+                        drop(stamps)                # no further pass: a slot that waits for one is free
                     timings = self._settle_request(
                         st, par, path, ids=ids, n=n, finish=finish, cancel=cancel,
                         before=before, reused0=reused0, prompt_ms0=prompt_ms0, arrived=arrived,
