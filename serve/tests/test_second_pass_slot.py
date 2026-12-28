@@ -128,7 +128,7 @@ class KeptSlot(test_parallel.ParallelCase):
         real = self.engine.leave_slot
         lost = []
 
-        def leave_slot(slot, stamps=None):
+        def leave_slot(slot, stamps=None, turn=None):
             if stamps is not None and not lost:
                 lost.append(slot)
                 stamps = None

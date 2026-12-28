@@ -395,6 +395,8 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
         self.slot_epoch = [0] * self.batch
         self.slot_cancelled = [False] * self.batch
         self.slot_kept = {}             # slot -> (the stamps of the reply that goes on there, until when it waits for it)
+        self.slot_turn = {}             # free slot -> (the prompt of its chat's last turn, until when it waits for the next)
+        self.slot_since = {}            # slot -> when its chat took it
         # session identity (a load-balancer header) -> the slots its conversations run in, one owner per slot: a
         # conversation stays in the slot where its K/V sits, so its next turn continues it instead of being admitted
         # wherever and copied in.  A session may hold several slots: parallel agents of one session (a subagent

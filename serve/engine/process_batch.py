@@ -72,7 +72,7 @@ class EngineBatch:
         self._reset_windows()
         # A reply that goes on kept its permit with its slot. The requests ahead of it in the line for either may wait for that slot.
         permit = stamps.pop("permit", None) if stamps is not None else None
-        held = None
+        held, mine = None, False
         try:
             reserved = yield from self._reserve_prompt(cancel, permit)
             if reserved is None:
@@ -80,6 +80,7 @@ class EngineBatch:
             permit = reserved
             with self.slot_cv:                      # its slot, which holds the prompt's start, waits for it from now on
                 back = stamps is not None and self.kept_slot(stamps) is not None
+                mine = back or self.next_turn(ids, stamps)
             self._tl.back = back                    # its turn in the line for the control lines comes first
             held, n = self._begin_prefix(ids, embeddings, sampling, session, pin_session,
                                          expected_gen=self.prompt_permits[permit])
@@ -87,12 +88,14 @@ class EngineBatch:
             if isinstance(ids, PromptText):     # counted: an over-long prompt is refused here, before the stream starts
                 max_new = ids.settle(n, int(max_new), self.max_context)
                 yield None
-            if not back and not (yield from self._wait_prefix(held.get("flight"), cancel)):
+            if not mine and not (yield from self._wait_prefix(held.get("flight"), cancel)):
                 return
             yield from self._generate_batched(ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon,
                                               pin_session=pin_session, stamps=stamps)
         finally:
             self._tl.back = False
+            if mine:
+                self.unused_claim(stamps)
             try:
                 if held is not None:
                     self._prefix_release(held)
@@ -160,6 +163,9 @@ class EngineBatch:
         def goes_on() -> bool:      # the service said it for this pass: for certain (True), or if it ends with that finish
             said = stamps.get("goes_on") if stamps is not None else None
             return said is True or said is not None and runs.has_result() and runs.state.last.get("finish") == said
+
+        def turn() -> str | None:   # the reply called a tool: the text its chat's next prompt begins with
+            return stamps.get("turn") if stamps is not None and not cancel.is_set() else None
 
         def wake_slot():
             with self.slot_cv:
@@ -231,7 +237,7 @@ class EngineBatch:
             covered = max(meets(), default=0)       # what the slots said last, else the engine's answer to LEFT, when it comes
             with self.slot_cv:
                 kept = self.kept_slot(stamps)
-                if kept is not None:                # this reply's last pass: all but what closed the thinking
+                if kept is not None:                # this reply's last pass: all but what closed the thinking; a chat's last turn
                     covered = max(covered, min(self.slot_held[kept], size() - 1))
             return (yield from self._take_prefix_control(cancel, max(1, size() - covered), covered == 0, held, ids, embeddings, sampling,
                                                          session, pin_session, after_epoch=after_epoch,
@@ -355,7 +361,7 @@ class EngineBatch:
                                 if solo_slot is not None:
                                     note(solo_slot)
                                     self.stamp_slot(stamps, solo_slot)
-                                self.leave_slot(reserved, stamps if reserved == solo_slot and goes_on() else None)
+                                self.leave_slot(reserved, stamps if reserved == solo_slot and goes_on() else None, turn())
                         reserved, reserved_gen = None, None
                     if slot is None:
                         finish = runs.state.last.get("finish") if runs.has_result() else None
@@ -387,9 +393,9 @@ class EngineBatch:
                                         self.slot_cv.notify_all()
                                         break
                                     slot = self.kept_slot(stamps)
-                                    if slot is not None:            # this reply's last pass left it a moment ago
+                                    if slot is not None:            # this reply's last pass, or this chat's last turn, left it a moment ago
                                         del self.slot_kept[slot]
-                                        self.claim_slot(slot, session)
+                                        self.claim_slot(slot, session, goes_on=True)
                                         slot_gen, run = self.gen, self._run
                                         if ticket is not None:
                                             self.admission.leave(ticket)
@@ -764,7 +770,7 @@ class EngineBatch:
                             self._hold(slot, 0)
                             drain = SlotDrain(slot, run, slot_gen, size(), received)
                         else:
-                            self.leave_slot(slot, stamps if goes_on() else None)
+                            self.leave_slot(slot, stamps if goes_on() else None, turn())
                     elif phase == "slot" and runs.has_result():
                         # A restart while suspended at yield leaves only the old child's admission and BT windows.
                         runs.state.last = self._slot_result(runs.state.last, received, "cancel")
@@ -776,9 +782,9 @@ class EngineBatch:
             if goes_on():
                 stamps["stays"] = True
             # Wait outside slot_cv. The reader needs it to deliver BDONE.
-            self._finish_batch(runs, drain, cancel, stamp_eff, stamps if stamps is not None and stamps.get("goes_on") is True else None)
+            self._finish_batch(runs, drain, cancel, stamp_eff, stamps if stamps is not None and stamps.get("goes_on") is True else None, turn())
 
-    def _finish_batch(self, runs: BatchRuns, drain: SlotDrain | None, cancel, stamp_eff, stamps=None) -> None:
+    def _finish_batch(self, runs: BatchRuns, drain: SlotDrain | None, cancel, stamp_eff, stamps=None, turn=None) -> None:
         """Settle the request once. A late BDONE owns only the final log, never the caller's next request."""
         if drain is not None:
             self._note_first_reused(runs.first, runs.last0, runs.totals, base=runs.state.last)
@@ -794,6 +800,7 @@ class EngineBatch:
             fields = self._release_slot_when_done(
                 drain.slot, drain.prompt_size, wait_s=self.BDONE_WAIT_S, cancel=cancel,
                 born=drain.generation, received=drain.received, owner=drain.owner, on_incomplete=incomplete, stamps=stamps,
+                turn=turn,
             )
             if fields is not None:
                 runs.state.last = self._bdone_last(fields, base=runs.state.last)

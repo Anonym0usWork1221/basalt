@@ -4,6 +4,7 @@ from __future__ import annotations
 import queue
 import threading
 import time
+from collections import deque
 
 from serve.engine.errors import EngineDied, EngineError
 from serve.prompt import PromptText
@@ -34,12 +35,13 @@ class EngineSlots:
 
     def _release_slot_when_done(self, slot: int, prompt_size: int | None = None, wait_s: float = 0.0, cancel=None,
                                 born: int | None = None, received: int | None = None, owner=None, on_incomplete=None,
-                                stamps=None):
+                                stamps=None, turn=None):
         """BSTOP a slot whose consumer left and free it at BDONE. Waits up to `wait_s` (or, while `cancel` is unset, until the
         slot finishes or `cancel` fires) and returns its fields (None when it has not come: the rest is freed in the
         background). When supplied, received includes the entire BT window where the consumer stopped.
         If no BDONE came, on_incomplete settles the known counts on the caller's thread and can return a
-        callback for the background drain. With `stamps` the slot is not freed but kept for the reply's next pass (leave_slot)."""
+        callback for the background drain. With `stamps` the slot is not freed but kept for the reply's next pass, with
+        `turn` it waits for the chat's next turn (leave_slot)."""
         with self.slot_cv:
             gone = ((owner is not None and self._run is not owner) or getattr(self, "starting", False)
                     or (born is not None and self.gen != born) or slot >= len(self.slot_q))
@@ -104,7 +106,7 @@ class EngineSlots:
                                cancelled=cancelled)
                     return fields
                 finally:
-                    self.leave_slot(slot, stamps)
+                    self.leave_slot(slot, stamps, turn)
 
         if cancel is not None and not cancel.is_set():
             state, fields = drain(float("inf"), stop_ev=cancel)
@@ -283,6 +285,8 @@ class EngineSlots:
     BDONE_WAIT_S = 2.0   # a leaving consumer waits this long for its slot's BDONE (the request's draft counts)
 
     KEEP_S = 2.0         # a slot waits this long for the next pass of a reply that goes on
+    NEXT_TURN_S = 1.5    # ... and this long for the next turn of a chat whose reply called a tool,
+    TURNS_S = 15.0       # until the chat had the slot for so long while others wait for one
     PASS_MIN = 2048   # a prompt waits or gives way until the reads that passed it, each at least this long, add up to its own
 
     def _ask_left(self, held: dict, size: int, adapter: str | None) -> None:
@@ -445,8 +449,9 @@ class EngineSlots:
             back = [e[0] for e in self.wait_lens if e[5]]
             least = min(back or (e[0] for e in self.wait_lens), default=0)
             self.kept_slot(None)
-            kept = getattr(self, "slot_kept", {})
-            slots = sum(1 for b, busy in enumerate(self.slot_busy) if not busy or b in kept and kept[b][1] == float("inf"))
+            kept, awaits = getattr(self, "slot_kept", {}), self.awaited()
+            slots = sum(1 for b, busy in enumerate(self.slot_busy)
+                        if (kept[b][1] == float("inf") if b in kept else not busy and b not in awaits))
             if (0 < least * 2 <= plen and slots >= free and
                     (back or (room is None or max(least, self.PASS_MIN) <= room) and
                      not any(e[1] and e[4] >= e[0] for e in self.wait_lens))):
@@ -567,6 +572,7 @@ class EngineSlots:
         A shared start does not take the slot of a conversation more than twice as long while a slot the
         prompt may take (the session's own included) is empty, or holds next to nothing else and costs far
         less to take.
+        A free slot that waits for its chat's next turn (`awaited`) is that chat's.
         `prefer` (see `slot_hint`): the slot this request's last pass ended in. Where no free slot holds a start of the
         prompt, it is taken instead of the least recently used one (that would wipe another conversation), when it covers
         some of the prompt and is this session's or unowned.
@@ -574,7 +580,10 @@ class EngineSlots:
         if pin_session and session is not None:
             if any(self.slot_busy[b] and self.slot_owner.get(b) == session for b in self.slot_order):
                 return None
-        free = [b for b in self.slot_order if not self.slot_busy[b]]
+        awaits = self.awaited()
+        free = [b for b in self.slot_order if not self.slot_busy[b] and
+                (b not in awaits or b in turns or 0 < self.slot_held[b] <= meet[b] or
+                 pin_session and session is not None and self.slot_owner.get(b) == session)]
         if not free:
             return None
 
@@ -673,15 +682,54 @@ class EngineSlots:
         new_session = session is not None and not mine and len(free) == len(self.slot_order)
         return place(mine or free, new_session=new_session)
 
-    def leave_slot(self, slot: int, stamps=None) -> None:
+    def leave_slot(self, slot: int, stamps=None, turn: str | None = None) -> None:
         """A pass of a request is over in `slot` (caller holds slot_cv): the slot is free. With `stamps`, the request's own
         dict, its reply goes on at once: the slot stays busy for that next pass, KEEP_S at most. Else a waiting request
-        takes it, wipes the conversation the next pass continues, and that pass waits at the end of the line."""
+        takes it, wipes the conversation the next pass continues, and that pass waits at the end of the line.
+        With `turn`, the text of its prompt, the reply called a tool, and its chat is back when the tool has run, often in
+        less time than it takes to move the chat out of the slot and in again: for NEXT_TURN_S the free slot is only for
+        that chat (next_turn)."""
         if stamps is not None and not stamps.get("over"):
             self.slot_kept[slot] = (stamps, time.monotonic() + self.KEEP_S)
         else:
             self.slot_busy[slot] = False
+            if turn is not None and self._turn_pays(slot):
+                self.slot_turn[slot] = (turn, time.monotonic() + self.NEXT_TURN_S)
         self.slot_cv.notify_all()
+
+    def _turn_pays(self, slot: int) -> bool:
+        """Whether `slot` should wait for its chat's next turn (caller holds slot_cv): not when the chat had it for TURNS_S and
+        others wait for a slot, and only one time in four while fewer than a quarter come back in time (slow tools)."""
+        if len(self.admission) and time.monotonic() - self.slot_since.get(slot, 0.0) >= self.TURNS_S:
+            return False
+        came = self.__dict__.setdefault("turns_came", deque(maxlen=16))
+        self.turns_asked = getattr(self, "turns_asked", 0) + 1
+        return sum(came) * 4 >= len(came) or self.turns_asked % 4 == 0
+
+    def awaited(self) -> dict:
+        """The free slots that wait for their chat's next turn, by slot (caller holds slot_cv). None while no request runs:
+        there is nothing to gain by waiting then."""
+        turns, now = getattr(self, "slot_turn", {}), time.monotonic()
+        for b in [b for b, (_, until) in turns.items() if now >= until]:
+            del turns[b]
+            self.turns_came.append(False)
+        return turns if any(self.slot_busy) else {}
+
+    def next_turn(self, ids, stamps) -> bool:
+        """Whether a slot waits for this request: its prompt begins with that slot's last one (caller holds slot_cv). The slot is
+        the request's from here on, as it is for a reply's next pass (kept_slot), whose rules hold: it has its permit, and
+        waits for nothing that a request without a slot holds."""
+        text = getattr(ids, "text", None)
+        if stamps is None or text is None:
+            return False
+        for b, (before, _) in self.awaited().items():
+            if len(text) > len(before) and text.startswith(before):
+                del self.slot_turn[b]
+                self.turns_came.append(True)
+                self.slot_busy[b] = True
+                self.slot_kept[b] = (stamps, float("inf"))
+                return True
+        return False
 
     def kept_slot(self, stamps) -> int | None:
         """The slot that waits for the next pass of the request of `stamps` (caller holds slot_cv). That pass asks, so it is
@@ -696,6 +744,13 @@ class EngineSlots:
                 self._free_kept(b)
         return mine
 
+    def unused_claim(self, stamps) -> None:
+        """A request ended before it took the slot that waited for it: the slot is free."""
+        with self.slot_cv:
+            for b, (owner, until) in list(self.slot_kept.items()):
+                if owner is stamps and until == float("inf"):
+                    self._free_kept(b)
+
     def _free_kept(self, slot: int) -> None:
         del self.slot_kept[slot]
         self.slot_busy[slot] = False
@@ -704,7 +759,8 @@ class EngineSlots:
     def kept_wait(self, most: float) -> float:
         """How long a waiting request may sleep: a slot whose request did not come back is free when its time is over."""
         now = time.monotonic()
-        return min([most, *(max(0.01, until - now) for _, until in getattr(self, "slot_kept", {}).values())])
+        waits = [*getattr(self, "slot_kept", {}).values(), *getattr(self, "slot_turn", {}).values()]
+        return min([most, *(max(0.01, until - now) for _, until in waits)])
 
     def drop_kept(self, stamps) -> None:
         """The reply of `stamps` is over: no slot waits for its next pass, nor will one whose BDONE is still to come."""
@@ -764,10 +820,14 @@ class EngineSlots:
         if line is not None:
             print(f"[server] {line}", flush=True)
 
-    def claim_slot(self, slot: int, session: str | None) -> None:
+    def claim_slot(self, slot: int, session: str | None, goes_on: bool = False) -> None:
         """Bind `slot` to `session` (caller holds slot_cv), dropping whoever held it: one slot, one owner.  A session
-        keeps every slot it took: its agents' conversations may run in several at once."""
+        keeps every slot it took: its agents' conversations may run in several at once. `goes_on`: the slot waited for this
+        request, whose chat has had it since before."""
         self.slot_thread[slot] = threading.get_ident()
+        getattr(self, "slot_turn", {}).pop(slot, None)
+        if not goes_on:
+            self.__dict__.setdefault("slot_since", {})[slot] = time.monotonic()
         if session is None:
             # A sessionless request can replace an owned conversation when every
             # unowned slot is busy. Its work no longer belongs to the old session.

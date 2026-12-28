@@ -58,7 +58,7 @@ one. It builds on [batched decoding](batching.md): the rounds, the driver and th
 ## Where it differs from vLLM
 
 The scheduler follows vLLM's v1 scheduler (FCFS, whole-prompt admission, a 2048-token step with running requests first,
-newest-first preemption with preempted requests resuming before new ones) with three exceptions:
+newest-first preemption with preempted requests resuming before new ones) with four exceptions:
 
 - **Bitwise batch invariance.** A request's tokens are the same alone, batched, drafted or not: row classes (below), the
   canonical prompt grid and row-invariant kernels. vLLM's batch-shape-dependent kernels give no such guarantee. It holds when
@@ -82,6 +82,12 @@ newest-first preemption with preempted requests resuming before new ones) with t
   again when it goes on; with no slot running that part too can leave VRAM, as an idle conversation does.
   When its request ends before the read goes on (the client left), the part read stays in the slot as an idle
   conversation, which the KV pool and `--conversation-idle-seconds` can move out like any other.
+- **Slots that wait for their chat.** A reply of several passes (the server closed its thinking) keeps its slot between them.
+  After a reply that called a tool the slot is free, but for 1.5 seconds only the next turn of its chat may take it: the tool
+  is often done sooner than the conversation could leave the slot and come back, which holds up every slot. The server knows
+  the next turn by its prompt, which begins with the text of the last one. A chat that has had its slot for 15 seconds while
+  others wait for one gives it up when its turn ends. While fewer than a quarter of the chats come back in time (slow tools),
+  one slot in four waits. When no slot runs, a free one waits for nobody.
 
 Swap preemption stands in for vLLM's recompute: the tokens are the same and nothing is read again.
 

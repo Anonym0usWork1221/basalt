@@ -166,6 +166,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
         # when the engine starts reading the prompt; an engine that does not say has no queue of its own, so the
         # request is admitted when the server hands it over
         stamps, takes_stamps = {}, "stamps" in inspect.signature(self.engine.generate).parameters
+        prompt_text = getattr(ids, "body", None)        # this chat's next prompt begins with it
         kv_refused = None                               # "admit" or "grow": the KV pool had no room for it
         with self.status_lock:
             self.status["queued"] += 1
@@ -487,6 +488,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                     evs = []
                                 if not answered and any(ev.kind in ("content", "tool_start", "tool_call") for ev in evs):
                                     answered = True
+                                if parser.state == "call":      # the client runs the tool and is back: its slot waits a moment
+                                    stamps["turn"] = prompt_text
                                 self._note(n, evs, st, rate)
                                 if st.get("reused") is None:    # the prefix reuse, once the engine reports it
                                     run_last = getattr(self.engine, "last", None)
