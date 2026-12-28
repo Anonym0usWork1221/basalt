@@ -13,6 +13,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_ahead.cuh"
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -20,11 +21,10 @@
 
 #include <algorithm>
 #include <climits>
+#include <algorithm>
 #include <cmath>
 #include <map>
 #include <mutex>
-#include <stdexcept>
-#include <string>
 #include <tuple>
 
 namespace basalt::models::museglimmer {
@@ -53,7 +53,7 @@ static_assert(sizeof(MmaArgs) <= 4096, "MmaArgs fits in standard CUDA parameter 
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("museglimmer %s: %s", what, cudaGetErrorString(e));
 }
 
 constexpr int kDecKeys = 16;               // keys a tile
@@ -633,7 +633,7 @@ void launch(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
 void check_shape(const LayerShape& sh) {
     const int G = sh.n_kv > 0 ? sh.n_head / sh.n_kv : 0;
     if (sh.hd != HD || G < 1 || sh.n_head % sh.n_kv || G > kMaxGroup || (G & (G - 1)) || sh.rot < 0 || sh.rot > sh.hd / 2)
-        throw std::invalid_argument("museglimmer attention: unsupported shape");
+        basalt::throw_invalid("museglimmer attention: unsupported shape");
 }
 
 }  // namespace
@@ -642,7 +642,7 @@ int attn_group_rows(int max_seg, int64_t keys) { return max_seg > kDecRows4 && k
 
 void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     check_shape(d.sh);
-    if (rows > kBatchRows) throw std::invalid_argument("museglimmer attention: rows exceed kBatchRows");
+    if (rows > kBatchRows) basalt::throw_invalid("museglimmer attention: rows exceed kBatchRows");
     MmaArgs a;
     a.ahead = d.ahead;
     a.q = d.q, a.pos = d.pos, a.sh = d.sh, a.kv = d.kv, a.kv_type = d.kv_type, a.tree = d.tree;
