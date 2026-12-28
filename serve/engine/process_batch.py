@@ -407,7 +407,10 @@ class EngineBatch:
                                         refresh = True
                                         break
                                     # a request not yet entitled to ask for room holds no place in the slot line
-                                    if self.admission.room_may_ask(place, self.slot_ends, not any(self.slot_busy)):
+                                    if pin_session and session is not None and any(
+                                            self.slot_busy[b] and self.slot_owner.get(b) == session for b in self.slot_order):
+                                        self.admission.room_leave(place)    # its session's slot is taken: the next one asks
+                                    elif self.admission.room_may_ask(place, self.slot_ends, not any(self.slot_busy)):
                                         if ticket is None:
                                             ticket = self.admission.join(session if pin_session else None, behind_read)
                                     elif ticket is not None:
@@ -520,6 +523,7 @@ class EngineBatch:
                         self._start_read(yielded_read if not out else None)
                         resume_synced = False
                         admit0 = len(out)
+                        ends = self.slot_ends                   # a slot may end before a refusal is read here
                         self._send(f"{head} {ref()}")
                         # admitted from here, unless the KV pool sends it back to wait (below)
                         stamped = stamps is not None and "admitted" not in stamps
@@ -564,7 +568,6 @@ class EngineBatch:
                             with self.slot_cv:
                                 if not owns(slot, slot_gen):
                                     raise EngineDied("the engine restarted during the request")
-                                ends = self.slot_ends
                                 self.admission.room_refused(place, ends)
                                 self.slot_busy[slot] = False
                                 self.slot_cv.notify_all()
@@ -590,6 +593,7 @@ class EngineBatch:
                                 old_held = dict(held)
                                 handle, _, generation = self._hold_prompt(ids, embeddings, expected_gen=held["gen"])
                                 held.update(handle=handle, gen=generation)
+                                self._ask_left(held, n, adapter)
                                 self._free_prompt(old_held)
                             continue
                         cont = bool(self._ctl_result and self._ctl_result[1])
