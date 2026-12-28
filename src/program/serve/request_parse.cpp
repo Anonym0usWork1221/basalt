@@ -263,7 +263,7 @@ Flow Request::parse() {
             bool bad = false;
             for (int off = 0; off < (int) done.size(); off += kScanChunk) {
                 const int n_chunk = (std::min)(kScanChunk, (int) done.size() - off);
-                if (gguard->scan(done.data() + off, n_chunk, 0) >= 0) {
+                if (!gguard->reread(done.data() + off, n_chunk)) {
                     bad = true;
                     break;
                 }

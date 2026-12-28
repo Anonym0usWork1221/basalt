@@ -188,6 +188,15 @@ generated token.
   that many fenced code blocks (` ``` `), stopping runaway draft-rewrite loops. The counter resets whenever the parser leaves
   the thinking state.
 
+## Loops in a call or an answer
+
+A model can fall into a passage that it repeats without end, in a list of words inside a tool call's argument say. After a
+few dozen repeats it is as good as certain of the next token, so no draw leads out of it, and the reply runs to its token cap
+or to the end of the context. In a reply that a grammar checks (tools are offered, or JSON is asked for) a passage of up to 128
+tokens may stand word for word and back to back over 1,024 tokens. At the next end of a word the grammar then takes the
+passage's text out of the draw, and the model goes on with something else, most often the end of the list and of the call. The
+engine's log says so. Shorter repeats are left alone: a table of 256 zeros takes 800 tokens.
+
 ## The model file's defaults
 
 The model's GGUF metadata keys `general.sampling.temp`, `top_p`, `top_k`, `min_p`, `penalty_repeat` and `penalty_last_n` are the defaults of

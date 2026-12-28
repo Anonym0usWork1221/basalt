@@ -16,6 +16,7 @@
 
 #include "basalt/platform/clock.hpp"
 #include "basalt/program/grammar/grammar.hpp"
+#include "basalt/program/grammar/loop_watch.hpp"
 #include "basalt/program/grammar/reply_form.hpp"
 
 namespace basalt::program::grammar {
@@ -73,6 +74,9 @@ public:
     /// advanced over every row from `first` before it. Rows before `first` are not generated (a window's prompt
     /// tokens) and are skipped. Pass `count_window = false` when continuing the scan of the same window after redraw().
     int scan(const int32_t* out, int rows, int first, bool count_window = true);
+    /// Reads tokens[0..n) that the reply holds already (a pass that goes on with it): false when the grammar does not take
+    /// them. A passage that repeats itself in them stands there and is not refused.
+    bool reread(const int32_t* tokens, int n);
     /// After a miss from scan(): draws the row again under the grammar's packed bitmask (`user_bias` may be empty; when
     /// non-empty, allowed tokens whose user_bias is -inf or NaN are ruled out). A draw that is still refused is drawn
     /// once more under a mask built without the cache, then the token is the highest logit (plus user_bias) the grammar
@@ -173,7 +177,13 @@ private:
     enum class Hold { pass, refused, started };
 
     // 1: fed, 0: not allowed
-    bool feed(int32_t token) { return feed_state(state_, token); }
+    bool feed(int32_t token);
+    // A reply that repeats a passage: whether it is led out of it here, the text that would come next if it went on, and
+    // whether a token would say it.
+    bool leaves_loop() const;
+    std::string loop_text() const;
+    bool goes_on(int32_t token) const;
+    void forbid_loop(size_t n_words, const uint32_t*& bits);
     bool feed_state(State& s, int32_t token) const;
     bool guard_call_tokens(const State& s) const;
     // A form with call_start: what a token does before the grammar's own trigger sees it, and the text it leaves behind.
@@ -202,6 +212,7 @@ private:
 
     PackVocab pv_;
     State state_;
+    LoopWatch loop_;
     std::vector<uint32_t> mask_bits_;
     bool on_ = false;
     bool ban_think_ = false;     // a reply of blocks that may not think, outside a grammar of blocks: no thinking block opens

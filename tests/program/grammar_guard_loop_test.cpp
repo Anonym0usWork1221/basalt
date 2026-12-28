@@ -1,0 +1,161 @@
+// tests/program/grammar_guard_loop_test.cpp - grammar_guard_test cases: a reply that writes the same passage over and over is
+// led out of it, and one that only looks like it is left alone (CPU only).
+#include "grammar_guard_fixture.hpp"
+
+namespace grammar_guard_test {
+namespace {
+
+using Text = std::vector<std::string>;   // a reply as its tokens' texts
+
+const Text kPieces = {"a", "b", "ab", "|", "b|", "x", "|a", "\n", "<tool_call>", "<function=f>", "<parameter=text>", "</parameter>", "</function>",
+                      "</tool_call>", "<|im_end|>"};
+const Text kOpen = {"<tool_call>", "\n", "<function=f>", "\n", "<parameter=text>", "\n"};
+const Text kClose = {"\n", "</parameter>", "\n", "</function>", "\n", "</tool_call>", "<|im_end|>"};
+constexpr const char* kTextTool = R"({"kind":"tools","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object",)"
+                                  R"("properties":{"text":{"type":"string"}},"required":["text"]}}}],"tool_choice":"auto"})";
+constexpr int kMost = LoopWatch::kTokens;
+
+int32_t id(const std::string& p) { return (int32_t) (std::find(kPieces.begin(), kPieces.end(), p) - kPieces.begin()); }
+
+std::vector<int32_t> ids(const Text& t) {
+    std::vector<int32_t> out;
+    for (const std::string& p : t) out.push_back(id(p));
+    return out;
+}
+
+// The first n tokens of a passage that repeats itself.
+std::vector<int32_t> loop(const Text& passage, int n) {
+    std::vector<int32_t> out;
+    for (int i = 0; i < n; ++i) out.push_back(id(passage[(size_t) i % passage.size()]));
+    return out;
+}
+
+// n tokens without a pattern
+Text noise(int n) {
+    Text out;
+    uint32_t x = 7;
+    for (int i = 0; i < n; ++i) {
+        x = x * 1103515245u + 12345u;
+        out.push_back(kPieces[(x >> 16) % 6]);
+    }
+    return out;
+}
+
+PackVocab load_pieces() {
+    std::string vocab = "{", types = "[";
+    for (size_t i = 0; i < kPieces.size(); ++i) {
+        const std::string key = kPieces[i] == "\n" ? "\xC4\x8A" : kPieces[i];
+        vocab += (i ? ", \"" : "\"") + key + "\": " + std::to_string(i);
+        types += std::string(i ? ", " : "") + (kPieces[i] == "<tool_call>" || kPieces[i] == "</tool_call>" ? "4" : kPieces[i] == "<|im_end|>" ? "3" : "1");
+    }
+    PackVocab pv;
+    std::string err;
+    CHECK(vocab_from_pack(vocab + "}", types + "]", kPieces.size(), {id("<|im_end|>")}, pv, err));
+    return pv;
+}
+
+int scan(Guard& g, const std::vector<int32_t>& t) { return g.scan(t.data(), (int) t.size(), 0); }
+
+}  // namespace
+
+void guard_loop_cases() {
+    const PackVocab pv = load_pieces();
+    std::string err;
+    const auto guard = [&](const Text& start) {
+        Guard g(pv);
+        CHECK(g.begin(kTextTool, nullptr, 0, err) && g.on());
+        CHECK(scan(g, ids(start)) == -1);
+        return g;
+    };
+    // where a run of kMost tokens ends: at the first word's end from there on, if the passage has one
+    const auto end_of = [](const Text& passage) {
+        const int n = (int) passage.size();
+        for (int i = kMost; i < kMost + n; ++i)
+            if (const std::string& p = passage[(size_t) (i % n)]; p == "|" || p == "\n") return i;
+        return kMost;
+    };
+    CHECK(end_of({"ab", "|"}) == kMost + 1 && end_of({"a", "b"}) == kMost);
+    // in a call's argument and in the reply's text: passages of one token up to the longest that counts
+    for (const Text& start : {kOpen, Text{"x"}}) {
+        for (const Text& passage : {Text{"a"}, Text{"ab", "|"}, Text{"a", "x", "b|", "x", "|", "a", "b"}, noise(LoopWatch::kPeriod)}) {
+            Guard g = guard(start);
+            CHECK(scan(g, loop(passage, 2 * kMost)) == end_of(passage));
+            CHECK(g.misses() == 1 && g.on());
+        }
+        Guard g = guard(start);
+        CHECK(scan(g, loop(noise(LoopWatch::kPeriod + 1), 6 * kMost)) == -1);   // a longer passage is not counted
+        Guard h = guard(start);
+        CHECK(scan(h, ids(noise(6 * kMost))) == -1);
+    }
+    {   // the watch names the shortest passage
+        LoopWatch w;
+        for (int32_t t : loop({"ab", "|"}, kMost - 1)) w.note(t);
+        CHECK(!w.looping() && w.period() == 0 && w.times() == 0);
+        w.note(id("|"));
+        CHECK(w.looping() && w.period() == 2 && w.times() == kMost / 2 && w.ahead(0) == id("ab") && w.ahead(3) == id("|"));
+    }
+    {   // the window's borders do not matter
+        for (const int rows : {1, 7, 16}) {
+            Guard g = guard(kOpen);
+            const std::vector<int32_t> t = loop({"|", "ab"}, kMost + 40);
+            int at = 0, miss = -1;
+            for (; miss < 0 && at < (int) t.size(); at += rows) miss = g.scan(t.data() + at, std::min(rows, (int) t.size() - at), 0);
+            CHECK(miss >= 0 && at - rows + miss == kMost);
+        }
+    }
+    {   // the redraw may not say the same text in other tokens; what it says instead ends the run, and the call can close
+        Guard g = guard(kOpen);
+        CHECK(scan(g, loop({"|", "ab"}, kMost)) == -1);
+        for (const char* same : {"|", "|a"}) CHECK(scan(g, ids({same})) == 0);
+        Draws d{{id("x")}, {}, {}};
+        int32_t tok = -1;
+        CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == id("x"));
+        CHECK(!d.allows(id("|")) && !d.allows(id("|a")) && d.allows(id("b|")) && d.allows(id("a")) && d.allows(id("\n")));
+        CHECK(scan(g, loop({"|", "ab"}, kMost - 1)) == -1);   // counted anew
+        CHECK(scan(g, ids(kClose)) == -1);
+    }
+    {   // one other token in every kMost - 1: a long table, not a loop
+        Guard g = guard(kOpen);
+        for (int i = 0; i < 4; ++i) CHECK(scan(g, loop({"a", "|"}, kMost - 1)) == -1 && scan(g, ids({"x"})) == -1);
+    }
+    {   // a reply that goes on: what stands there already is not refused, the next repeat is
+        Guard g = guard(kOpen);
+        const std::vector<int32_t> done = loop({"|", "ab"}, 3 * kMost);
+        CHECK(g.reread(done.data(), (int) done.size()));
+        CHECK(scan(g, ids({"|"})) == 0);
+        CHECK(scan(g, ids({"b"})) == -1);
+        Guard h(pv);   // the grammar holds there as well
+        CHECK(h.begin(R"({"kind":"gbnf","bnf":"root ::= \"a\" \"b\""})", nullptr, 0, err));
+        const std::vector<int32_t> wrong = ids({"a", "x"});
+        CHECK(!h.reread(wrong.data(), (int) wrong.size()));
+    }
+    {   // nothing else is allowed: by the grammar, or by the request's bias
+        Guard g(pv);
+        CHECK(g.begin(R"({"kind":"gbnf","bnf":"root ::= \"a\" root"})", nullptr, 0, err));
+        CHECK(scan(g, loop({"a"}, kMost)) == -1 && scan(g, ids({"a"})) == 0);
+        Draws d{{id("a")}, {}, {}};
+        int32_t tok = -1;
+        CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == id("a") && g.on());
+        CHECK(scan(g, loop({"a"}, kMost / 2)) == -1);
+        Guard h = guard(kOpen);
+        CHECK(scan(h, loop({"|", "ab"}, kMost)) == -1 && scan(h, ids({"|"})) == 0);
+        std::vector<float> only(pv.vocab->size(), -INFINITY);
+        only[(size_t) id("|")] = 0.0f;
+        Draws e{{id("|")}, {}, {}};
+        CHECK(h.redraw(only, e.draw(), e.read(), tok) == Redraw::drawn && tok == id("|") && h.on());
+    }
+    {   // a thinking block is not the grammar's: nothing is refused there, and a draw would get the answer's mask
+        Guard g(load());
+        const int64_t prompt[] = {6};
+        CHECK(g.begin(R"({"kind":"json_object"})", prompt, 1, err) && g.on());
+        CHECK(scan(g, std::vector<int32_t>((size_t) (3 * kMost), 12)) == -1);
+        CHECK(scan(g, {7, 0, 1}) == -1);
+    }
+    {   // the next request begins with nothing counted
+        Guard g = guard(kOpen);
+        CHECK(scan(g, loop({"a"}, kMost)) == -1);
+        CHECK(g.begin(kTextTool, nullptr, 0, err) && scan(g, loop({"a"}, kMost)) == -1);
+    }
+}
+
+}  // namespace grammar_guard_test

@@ -226,6 +226,7 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
     close_string_ = false;
     windows_ = misses_ = fallbacks_ = drafts_pruned_ = drafts_proposed_ = ns_ = 0;
     state_ = {};
+    loop_ = {};
     RequestGrammar rg = grammar_from_request(grammar_json, err);
     if (!err.empty()) return false;
     // A reply that may not think, outside a grammar that holds the block structure: the guard only keeps the thinking
@@ -797,7 +798,8 @@ bool Guard::mask_bits(const std::vector<float>& user_bias, bool use_cache, const
         forbid_dup_keys(n_words, bits);
     }
 
-    if (user_bias.size() == n) {
+    const auto any = [&] {
+        if (user_bias.size() != n) return std::any_of(bits, bits + n_words, [](uint32_t w) { return w != 0u; });
         for (size_t w = 0; w < n_words; ++w) {
             uint32_t m = bits[w];
             while (m) {
@@ -808,11 +810,16 @@ bool Guard::mask_bits(const std::vector<float>& user_bias, bool use_cache, const
             }
         }
         return false;
+    };
+    if (leaves_loop()) {
+        std::vector<uint32_t> whole(bits, bits + n_words);
+        forbid_loop(n_words, bits);
+        if (any()) return true;
+        mask_bits_ = std::move(whole);   // nothing else is allowed here: the passage goes on
+        bits = mask_bits_.data();
+        loop_.forget();
     }
-    for (size_t w = 0; w < n_words; ++w) {
-        if (bits[w] != 0u) return true;
-    }
-    return false;
+    return any();
 }
 
 std::string Guard::describe() const {
@@ -872,6 +879,9 @@ Redraw Guard::redraw(const std::vector<float>& user_bias, const DrawFn& draw, co
         if (any) bits_ptr = buf.data();
     };
     if (!mask_bits(user_bias, true, bits, n_words)) return dead();
+    if (leaves_loop())
+        basalt::log::info("basalt grammar", "the reply wrote a passage of %d tokens %d times in a row: it goes on with another text",
+                          loop_.period(), loop_.times());
     cap_forced_prefix(bits, fp_buf);
     int32_t t = 0;
     if (!draw(bits, n_words, t)) return done(Redraw::failed);

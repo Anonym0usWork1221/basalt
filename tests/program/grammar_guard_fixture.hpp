@@ -141,4 +141,5 @@ void guard_drafts_cases(const PackVocab& pv, const std::string& jo, std::string&
 void guard_calls_cases();
 void guard_replies_cases();
 void guard_keys_cases(std::string& err);
+void guard_loop_cases();
 }  // namespace grammar_guard_test
