@@ -53,9 +53,11 @@ class DateLine(unittest.TestCase):
 
 
 class RepeatedResults(unittest.TestCase):
-    """The same call with the same result, again and again: from the third time on the prompt ends with a line that says so."""
+    """The same call with the same result, again and again: the prompt ends with a line that says so, from the second time on when
+    nothing lies between, else from the third."""
 
     LINE = "Repeating it does not help."
+    SECOND = "Making this call once more will not change that."
 
     def chat(self, *turns, start="go"):
         out = [{"role": "user", "content": start}]
@@ -76,6 +78,25 @@ class RepeatedResults(unittest.TestCase):
                 self.assertIn(f"The last call of Bash was made {n} times and gave the same result", text)
                 self.assertGreater(text.index(self.LINE), text.rindex("error 2"))
 
+    def test_a_gentler_line_stands_behind_the_second_of_two_in_a_row(self):
+        for n in range(1, 6):
+            text = self.render(self.chat(("ls", "a"), *[("make", "error 2")] * n))
+            self.assertEqual(text.count(self.SECOND), int(n == 2))
+        self.assertGreater(self.render(self.chat(*[("make", "error 2")] * 2)).index(self.SECOND), 0)
+        self.assertNotIn(self.SECOND, self.render(self.chat(*[("make", "error 2")] * 2, ("ls", "a"))))
+
+    def test_a_second_run_after_a_change_or_a_wait_is_no_loop(self):
+        for turns in ([("make", "error 2"), ("sed -i s/a/b/ x.c", ""), ("make", "error 2")],
+                      [("sleep 30; cat log", "running")] * 2, [("make", "error 2"), ("make", "ok")]):
+            text = self.render(self.chat(*turns))
+            self.assertNotIn(self.SECOND, text)
+            self.assertNotIn(self.LINE, text)
+
+    def test_tests_that_fail_less_and_less_are_no_loop(self):
+        for n in range(1, 5):
+            text = self.render(self.chat(*[("pytest", f"{9 - i} failed, {i} passed") for i in range(n)]))
+            self.assertNotIn("failed in the same way", text)
+
     def test_other_calls_in_between_do_not_hide_the_loop(self):
         text = self.render(self.chat(("make", "error 2"), ("ls", "a"), ("make", "error 2"), ("ls", "b"), ("make", "error 2")))
         self.assertEqual(text.count(self.LINE), 1)
@@ -86,6 +107,8 @@ class RepeatedResults(unittest.TestCase):
     def test_another_result_another_command_or_two_repeats_stay_as_they_are(self):
         for turns in ([("make", "error 2")] * 2, [("poll", f"{i} %") for i in range(4)], [(f"ls {i}", "") for i in range(5)]):
             self.assertNotIn(self.LINE, self.render(self.chat(*turns)))
+        for turns in ([("poll", f"{i} %") for i in range(4)], [(f"ls {i}", "") for i in range(5)]):
+            self.assertNotIn(self.SECOND, self.render(self.chat(*turns)))
 
     def test_results_that_differ_in_their_numbers_only_count_from_the_fifth_on(self):
         for n in range(1, 8):
@@ -102,6 +125,7 @@ class RepeatedResults(unittest.TestCase):
         for n in range(1, 5):
             text = self.render(self.chat(*guesses[:n]))
             self.assertEqual(text.count("all failed in the same way"), int(n >= 3))
+            self.assertEqual(text.count("The last two calls of Bash failed in the same way"), int(n == 2))
         self.assertIn("The last 4 calls of Bash", text)
 
     def test_what_works_or_fails_in_another_way_ends_the_row(self):
@@ -109,7 +133,7 @@ class RepeatedResults(unittest.TestCase):
         for turns in ([fail("a"), fail("b"), ("ls", "c d"), fail("e")],
                       [fail("a"), fail("b"), ("cat c", "cat: c: Permission denied")],
                       [(f"edit f{w}.py", f"The file /srv/f{w}.py has been updated.") for w in "abcde"]):
-            self.assertNotIn("all failed in the same way", self.render(self.chat(*turns)))
+            self.assertNotIn("failed in the same way", self.render(self.chat(*turns)))
 
     def test_the_chat_itself_is_written_as_without_the_line(self):
         messages = self.chat(*[("make", "error 2")] * 6)

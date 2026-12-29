@@ -709,11 +709,12 @@ def video_text(times: list[float], rows: int) -> str:
     return VID_START + VID_SEP.join(f"Time: {t:.1f}s" + VIDEO_PAD * rows for t in times) + VID_END
 
 
-REPEATS_NOTED = 3    # from this many equal results of one call on, the prompt ends with a line that says so
+REPEATS_NOTED = 3    # from this many equal results of one call on, the prompt ends with a line that says so; directly after each other two are enough
 ALIKE_NOTED = 5      # the same for results that differ in their numbers only (a time, a process id); more, for a call that waits on progress
 
 
-FAILS_NOTED = 3      # the same for one tool whose calls, each another, fail in the same way one after the other
+FAILS_NOTED = 2      # the same for one tool whose calls, each another, fail in the same way one after the other
+_WAITS = re.compile(r"\b(?:sleep|wait|poll|watch)\b", re.I)   # a call that waits for something may give the same result twice
 _FAILURE = re.compile(r"error|fail|not found|no such|not exist|denied|invalid|cannot|can't|unable|exception|timed? ?out|refused"
                       r"|exit (?:code|status):? [1-9]", re.I)
 _PATHLIKE = re.compile(r"[\w.~:-]*[/\\][\w./\\~:-]*")
@@ -735,7 +736,17 @@ def _failure(arguments, content) -> str | None:
     return re.sub(r"\d+", "#", _PATHLIKE.sub("@", text))
 
 
+def _second_notice(name: str) -> dict:
+    return {"role": "system", "content": (
+        f"The last two calls of {name} were the same, and so were their results. Making this call once more will not change that. "
+        "Take the next step with what you know now, or find it out in another way.")}
+
+
 def _failing_notice(name: str, count: int) -> dict:
+    if count == 2:
+        return {"role": "system", "content": (
+            f"The last two calls of {name} failed in the same way. Before you try again, find out what is there, for example by "
+            "listing the folder or searching for the name, or go on in another way.")}
     return {"role": "system", "content": (
         f"The last {count} calls of {name} all failed in the same way. Another guess will not help. Do something different now: "
         "find out what is there first, or tell the user what is blocking you.")}
@@ -754,9 +765,10 @@ class _Renderer:
     and each call's arguments as an object (the template has no JSON parser).
 
     The model copies a long run of equal failed calls instead of leaving it. So a prompt that ends with the result of a
-    call that gave the same one REPEATS_NOTED times (ALIKE_NOTED, if its numbers differ), or of a tool that failed in the
-    same way FAILS_NOTED times running, gets one system line behind it. It stands at the end only: a line behind every such
-    result is copied like the rest."""
+    call that gave the same one REPEATS_NOTED times (ALIKE_NOTED, if its numbers differ) or twice running, or of a tool that
+    failed in the same way FAILS_NOTED times running, gets one system line behind it. It stands at the end only: a line behind
+    every such result is copied like the rest. Many clients end an agent's try at the third failure, so the line comes at the
+    second."""
 
     def __init__(self, source: str):
         self.inner = frontend.ChatTemplate(source)
@@ -765,7 +777,8 @@ class _Renderer:
     def render(self, messages, tools=None, add_generation_prompt=True, **kwargs):
         out, calls, n = [], [], 0
         seen: dict[tuple, int] = {}
-        failing: dict[str, tuple] = {}     # a tool: how its last call failed, and how many in a row did so
+        failing: dict[str, tuple] = {}     # a tool: how its last call failed, how many in a row did so, and that call with its result
+        before, row = None, 0              # the last call with its result, and how many in a row were equal to it
         notice = None                      # what the last turn's results call for
         for m in messages:
             if m.get("role") != "tool":
@@ -778,13 +791,18 @@ class _Renderer:
                     alike = re.sub(r"\d+", "#", result)
                     for key in ((call, result), (call, alike, "#")):
                         seen[key] = seen.get(key, 0) + 1
+                    before, row = (call, result), row + 1 if (call, result) == before else 1
                     if seen[call, result] >= REPEATS_NOTED:
                         notice = _repeat_notice(fn.get("name"), seen[call, result], "the same")
+                    elif row == 2 and not _WAITS.search(call):
+                        notice = _second_notice(fn.get("name"))
                     elif seen[call, alike, "#"] >= ALIKE_NOTED:
                         notice = _repeat_notice(fn.get("name"), seen[call, alike, "#"], "nearly the same")
                     how = _failure(fn.get("arguments"), m.get("content"))
-                    last, count = failing.get(fn.get("name"), (None, 0))
-                    failing[fn.get("name")] = (how, count + 1 if how == last else 1)
+                    last, count, then = failing.get(fn.get("name"), (None, 0, None))
+                    # the same command with other numbers in its failure moves on: fewer tests fail, a later line is wrong
+                    moves = then is not None and then[0] == call and then[1] != result
+                    failing[fn.get("name")] = (how, count + 1 if how == last and not moves else 1, (call, result))
                     if notice is None and how is not None and failing[fn.get("name")][1] >= FAILS_NOTED:
                         notice = _failing_notice(fn.get("name"), failing[fn.get("name")][1])
                 if not m.get("name") and n < len(calls):
