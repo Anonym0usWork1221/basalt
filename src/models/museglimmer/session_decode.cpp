@@ -30,8 +30,12 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         if (words_ > 0) head_logits1_ = window_logits1(head);
         head_gen_ = head_logits_ == sh_->blog ? sh_->blog_gen : 0;
         if (!want) continue;
+        err.clear();
         const int32_t* p = draw(r, t0, head, err, stream_);
-        if (!p || !settled()) return {model::Status::Error, "museglimmer: the pick failed"};
+        if (!p) return {model::Status::Error, model::pick_failure_message("museglimmer", nullptr, err)};
+        if (const cudaError_t se = core::window_sync::host_sync(stream_); se != cudaSuccess)
+            return {model::Status::Error, model::pick_failure_message("museglimmer", "host sync", {}, cudaGetErrorString(se))};
+        if (!cards_met()) return {model::Status::Error, model::pick_failure_message("museglimmer", "the cards' exchange", {})};
         if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
         if (last && r.next_token) *r.next_token = p[head - 1];
         if (last && r.logits &&
@@ -147,7 +151,14 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     head_logits_ = logits_;
     head_logits1_ = logits1_;
     head_gen_ = 0;
-    if (!draw(r, 0, N, err, stream_, x_->tree) || !settled()) return failed("the pick failed");
+    const auto no_pick = [&](const char* step, const std::string& why, const char* card = nullptr) {
+        res = {model::Status::Error, model::pick_failure_message("museglimmer", step, why, card)};
+        return true;
+    };
+    err.clear();
+    if (!draw(r, 0, N, err, stream_, x_->tree)) return no_pick("tree", err);
+    if (const cudaError_t se = core::window_sync::host_sync(stream_); se != cudaSuccess) return no_pick("tree host sync", {}, cudaGetErrorString(se));
+    if (!cards_met()) return no_pick("the cards' exchange", {});
     const int L = keep_path(r, N, pick_h_, path, stream_);
     if (L == 0) return failed("a card's stream failed");
     float* dacc = x_->draft.dacc;
