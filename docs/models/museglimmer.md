@@ -237,9 +237,11 @@ request's tools, read as the parser reads it, or from a message that opens with 
 lose its colon, a value's closing tag included, a framing token cannot stand in a parameter's value, and a message to a tool cannot end
 without its call. With tools offered every message begins with its recipient, as in training: the model may leave it out, and then tends to
 make up a tool's result in place of the call, or writes the call's arguments as its answer. A reply ends only after it has begun a message to
-the user or a tool, and not in an open header, where the model stops now and then after announcing a call. The parser reads a call
-without an address, and with `--no-grammar` one with a lost colon, invoke line or end tag, as the call it is; what stands in a
-parameter's value stays as the model wrote it. The schema of a `json_schema` response format is stated in the system message, as the template
+the user or a tool, and not in an open header, where the model stops now and then after announcing a call. Fine-tunes need this most: in 256
+tasks with a tool an abliterated one broke the form in 135 replies and ended 44 with neither an answer nor a call, and in none with the
+grammar; the release pack keeps the form by itself. The parser reads a call without an address, and with `--no-grammar` one with a lost
+colon, invoke line or end tag, as the call it is; what stands in a parameter's value stays as the model wrote it. The schema of a
+`json_schema` response format is stated in the system message, as the template
 writes it. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
 is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
 
