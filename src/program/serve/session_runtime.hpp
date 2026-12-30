@@ -134,10 +134,8 @@ public:
     bool writes_beside(const basalt::core::ConversationSource& src) const;
     /// Writing between the slots' windows (write_beside): the most the write goes on before they run.
     static constexpr std::chrono::milliseconds kBesideWriteGap{100};
-    static constexpr const char* kBesideFailed = "a batch window beside the disk tier's work failed";
+    static constexpr const char* kBesideFailed = "a batch window beside a disk-tier write failed";
     bool write_beside(basalt::core::ConversationSource& src, std::string& e, bool& failed);
-    bool load_from_disk(const basalt::core::ConversationStore::Match& m, basalt::core::SavedConversation& image, std::string& e,
-                        std::unique_ptr<basalt::core::ConversationKvRead>* kv, bool& failed) override;
     /// The least such a write puts on disk, for the disk tier's checks before anything makes room for it: the running
     /// state and the cells, before adding any checkpoint states.
     size_t least_written(int64_t positions) { return session().running_bytes() + session().cells_bytes(positions); }

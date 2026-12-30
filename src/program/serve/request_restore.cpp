@@ -411,7 +411,6 @@ Flow Request::restore() {
                                   "experts view given back, and it fits", (long long) on_disk.tokens);
         }
         const bool in_files = disk_kv_in_files(admitted);
-        bool window_failed = false;
         const int64_t wanted = on_disk.tokens;
         if (in_files) {   // only the running states come to RAM
             need = runtime_.disk.load_bytes(on_disk, false);
@@ -425,12 +424,8 @@ Flow Request::restore() {
             basalt::log::warn("basalt serve", "conversation cache: %lld tokens on disk not read: %s", (long long) wanted,
                               why ? "the match left the disk tier while RAM was made for it"
                                   : basalt::core::conversation_refusal(why).c_str());
-        } else if (!runtime_.load_from_disk(on_disk, image, de, in_files ? &incoming_kv : nullptr, window_failed)) {
+        } else if (!runtime_.disk.load(on_disk, image, de, in_files ? &incoming_kv : nullptr)) {
             incoming_kv.reset();
-            if (window_failed) {
-                emit_err("%s", de.c_str());
-                return Flow::error;
-            }
             basalt::log::warn("basalt serve", "conversation cache: reading from disk failed (%s); the file is "
                               "dropped", de.c_str());
         } else {

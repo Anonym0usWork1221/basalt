@@ -1,14 +1,11 @@
 // src/program/serve/session_write.cpp - the session server's writes of a conversation: its capture, the streamed write
-// and the one beside the slots' windows, the disk tier's read beside them, parking, the slots' copies and the checkpoints.
+// and the one beside the slots' windows, parking, the slots' copies and the checkpoints.
 #include "card_kv.hpp"
 #include "park_checkpoints.hpp"
 #include "park_mount.hpp"
 #include "session_runtime.hpp"
 
-#include <atomic>
 #include <cstdint>
-#include <exception>
-#include <thread>
 #include <vector>
 
 namespace basalt::program::serve {
@@ -188,53 +185,6 @@ bool SessionRuntime::write_beside(basalt::core::ConversationSource& src, std::st
     if (windows > 0)
         basalt::log::info("basalt batch", "%lld windows (%.0f ms) beside a disk-tier write of %.2f GB", (long long) windows,
                           window_ms, (double) bytes / 1e9);
-    if (failed) e = kBesideFailed;
-    return ok && !failed;
-}
-
-/// disk.load on a thread of its own while the batch slots decode here, as beside a prompt's chunk (read_beside): the drive holds
-/// them back no longer, only the restore after it does.  The match is touched first, so that a window whose slot needs room does
-/// not evict it from a full folder, and no window trims the outgoing conversation's checkpoints, which are parked after this.
-bool SessionRuntime::load_from_disk(const basalt::core::ConversationStore::Match& m, basalt::core::SavedConversation& image, std::string& e,
-                                    std::unique_ptr<basalt::core::ConversationKvRead>* kv, bool& failed) {
-    failed = false;
-    if (!batch_running()) return disk.load(m, image, e, kv);
-    disk.touch(m);
-    int64_t windows = 0;
-    bool ok = false;
-    std::atomic<bool> done{false};
-    std::exception_ptr thrown;
-    {
-        struct Beside {
-            bool& held;
-            std::thread reader{};
-            ~Beside() {   // a window can throw
-                if (reader.joinable()) reader.join();
-                held = false;
-            }
-        } beside{checks_read};
-        checks_read = true;
-        beside.reader = std::thread([&] {
-            try {
-                ok = disk.load(m, image, e, kv);
-            } catch (...) {
-                thrown = std::current_exception();
-            }
-            done.store(true, std::memory_order_release);
-        });
-        while (!done.load(std::memory_order_acquire)) {
-            if (failed || !beside_window_ready()) {
-                std::this_thread::sleep_for(std::chrono::microseconds(100));
-                continue;
-            }
-            failed = !next_batch_window();
-            ++windows;
-            basalt::core::progress_beat();
-        }
-    }
-    trim_check_pool();
-    if (thrown) std::rethrow_exception(thrown);
-    if (windows > 0) basalt::log::info("basalt batch", "%lld windows beside a disk-tier read of %lld tokens", (long long) windows, (long long) m.tokens);
     if (failed) e = kBesideFailed;
     return ok && !failed;
 }

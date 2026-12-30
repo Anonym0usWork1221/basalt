@@ -3,9 +3,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 
-#include <atomic>
 #include <filesystem>
-#include <thread>
 
 using namespace serving_session_test;
 
@@ -254,31 +252,6 @@ void serving_session_edges() {
                                "streamed cells agree with the saved running state");
             reader.reset();
         }
-    }
-    {
-        // A conversation comes back from disk while another slot decodes: its windows run beside the read, which waits here until
-        // three of them have (or two seconds are over).
-        Fixture fixture(false, 0, 2);
-        auto& store = fixture.runtime->disk;
-        check(store.open(dir, 17, 16 << 20, fixture.error) && store.stats().files == 1, "the disk tier finds the shared prompt again");
-        check(fixture.admit(0, fixture.hold(std::vector<int32_t>(64, 5)), false, 64) == 0, "slot 0 decodes");
-        std::atomic<bool> held{false};
-        std::atomic<int> beside{0};
-        std::thread slow([&] {
-            const auto lock = basalt::core::ConversationStoreFixture::hold_loads(store);
-            const int before = fixture.sessions[0]->windows.load();
-            held = true;
-            for (int i = 0; i < 2000 && beside < 3; ++i) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                beside = fixture.sessions[0]->windows.load() - before;
-            }
-        });
-        while (!held) std::this_thread::yield();
-        check(fixture.admit(1, fixture.hold(prompt), false) == 8192, "slot 1 resumes from disk");
-        slow.join();
-        check(beside >= 3, "slot 0 decodes while slot 1's conversation is read from disk");
-        fixture.finish();
-        check(store.stats().restored == 1 && !fixture.runtime->checks_read, "the read leaves the checkpoints free to trim");
     }
     {
         // Concurrent read_beside pacing: a fresh admission reads chunks beside an active decoding slot,
