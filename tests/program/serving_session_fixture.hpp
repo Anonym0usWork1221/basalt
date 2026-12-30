@@ -48,7 +48,7 @@ struct Session final : basalt::model::ModelSession {
     std::atomic<int> beside_calls{0};
     std::atomic<int> windows{0};
     int64_t max_restore_positions = -1;
-    std::function<void()> on_restore, on_read, on_save, on_window;
+    std::function<void()> on_restore, on_read, on_save;
     std::function<int32_t(int64_t)> next_token;
     std::vector<int32_t> cells;
     static constexpr int64_t kWindow = 128;   // window width including the current row
@@ -98,7 +98,6 @@ struct Session final : basalt::model::ModelSession {
     }
     Result decode_window(const basalt::model::DecodeRequest& r) override {
         windows.fetch_add(1, std::memory_order_relaxed);
-        if (on_window) on_window();
         if (r.pos > 0 && r.pos < whole_from) return {Status::Error, "the window needs rows left short"};
         if (r.n_tokens > max_seen_window) max_seen_window = r.n_tokens;
         for (int i = 0; i < r.n_tokens; ++i) {

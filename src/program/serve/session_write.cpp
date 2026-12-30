@@ -194,8 +194,7 @@ bool SessionRuntime::write_beside(basalt::core::ConversationSource& src, std::st
 
 /// disk.load on a thread of its own while the batch slots decode here, as beside a prompt's chunk (read_beside): the drive holds
 /// them back no longer, only the restore after it does.  The match is touched first, so that a window whose slot needs room does
-/// not evict it from a full folder. No window trims the outgoing conversation's checkpoints, which are parked after this, or takes
-/// the RAM that was admitted for the image (load_pending), and none leaves a job on the second card.
+/// not evict it from a full folder, and no window trims the outgoing conversation's checkpoints, which are parked after this.
 bool SessionRuntime::load_from_disk(const basalt::core::ConversationStore::Match& m, basalt::core::SavedConversation& image, std::string& e,
                                     std::unique_ptr<basalt::core::ConversationKvRead>* kv, bool& failed) {
     failed = false;
@@ -207,16 +206,14 @@ bool SessionRuntime::load_from_disk(const basalt::core::ConversationStore::Match
     std::exception_ptr thrown;
     {
         struct Beside {
-            SessionRuntime& rt;
+            bool& held;
             std::thread reader{};
             ~Beside() {   // a window can throw
                 if (reader.joinable()) reader.join();
-                rt.checks_read = false;
-                rt.load_pending = 0;
+                held = false;
             }
-        } beside{*this};
+        } beside{checks_read};
         checks_read = true;
-        load_pending = disk.load_bytes(m, kv == nullptr);
         beside.reader = std::thread([&] {
             try {
                 ok = disk.load(m, image, e, kv);
@@ -234,8 +231,8 @@ bool SessionRuntime::load_from_disk(const basalt::core::ConversationStore::Match
             ++windows;
             basalt::core::progress_beat();
         }
-        if (!failed) failed = !drain_split_pipeline();
     }
+    trim_check_pool();
     if (thrown) std::rethrow_exception(thrown);
     if (windows > 0) basalt::log::info("basalt batch", "%lld windows beside a disk-tier read of %lld tokens", (long long) windows, (long long) m.tokens);
     if (failed) e = kBesideFailed;

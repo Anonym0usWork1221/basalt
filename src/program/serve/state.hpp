@@ -369,11 +369,8 @@ public:
     /// Past the pool (check_pool x check_bytes, or more checkpoints than the chains hold), the least recently used
     /// checkpoint of every chain goes, the strides first.  `strides_only`: after a chain was copied, only those.
     void trim_check_pool(bool strides_only = false, uint64_t saved_turn = 0);
-    /// Windows run while a conversation's checkpoints are read where they lie (write_beside), or before the outgoing one's
-    /// are parked (load_from_disk): no chain is trimmed.
+    /// Windows run while a conversation's checkpoints are read where they lie (write_beside): no chain is trimmed.
     bool checks_read = false;
-    /// The RAM of a conversation that is read from disk beside windows: admitted, and not free for what a window captures.
-    uint64_t load_pending = 0;
     /// The checkpoints of the largest running state every chain holds together: the pool --checkpoint-pool-mib fits
     /// (conv_cache::pool_checkpoints), set by the runtime once it knows that state's bytes (check_bytes).  Shorter
     /// conversations' checkpoints take their own bytes: the chains hold up to check_pool x check_bytes, and at most

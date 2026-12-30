@@ -262,8 +262,6 @@ void serving_session_edges() {
         auto& store = fixture.runtime->disk;
         check(store.open(dir, 17, 16 << 20, fixture.error) && store.stats().files == 1, "the disk tier finds the shared prompt again");
         check(fixture.admit(0, fixture.hold(std::vector<int32_t>(64, 5)), false, 64) == 0, "slot 0 decodes");
-        uint64_t pending = 0;
-        fixture.sessions[0]->on_window = [&] { pending = std::max(pending, fixture.runtime->load_pending); };
         std::atomic<bool> held{false};
         std::atomic<int> beside{0};
         std::thread slow([&] {
@@ -281,7 +279,6 @@ void serving_session_edges() {
         check(beside >= 3, "slot 0 decodes while slot 1's conversation is read from disk");
         fixture.finish();
         check(store.stats().restored == 1 && !fixture.runtime->checks_read, "the read leaves the checkpoints free to trim");
-        check(pending >= 8192 * sizeof(int32_t) && fixture.runtime->load_pending == 0, "RAM for what is being read is not free for a window");
     }
     {
         // Concurrent read_beside pacing: a fresh admission reads chunks beside an active decoding slot,
