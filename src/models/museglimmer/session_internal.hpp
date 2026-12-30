@@ -302,14 +302,14 @@ public:
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     // beside running slots a prompt goes in parts of this many rows. On one card a part runs beside the slots' windows; on
-    // several it uses the windows' own streams, so the windows run between two parts (a split's part is two chunks, which
-    // overlap on its cards)
-    int prefill_window_rows() const override { return (m_.cut().split() ? 2 : 1) * prompt_grid(g_, m_.flags().prompt_cache_every); }
+    // several it uses the windows' own streams, so the windows run between two parts (a split's part is several chunks,
+    // which overlap on its cards)
+    int prefill_window_rows() const override { return m_.cut().split() ? 2 * kChunk : prompt_grid(m_.pack(), m_.cut(), m_.flags().prompt_cache_every); }
     int64_t prompt_checkpoint_rows() const override { return m_.multi_card() ? 0 : m_.flags().prompt_cache_every; }
     int prefill_beside_rows() const override { return m_.multi_card() ? std::numeric_limits<int>::max() : 1; }
     // alone, several cards read a prompt in one part, since a card runs dry at a part's end; the read asks at each chunk's
     // end whether a shorter request waits
-    int prefill_alone_rows() const override { return m_.multi_card() ? 0 : prompt_grid(g_, m_.flags().prompt_cache_every); }
+    int prefill_alone_rows() const override { return m_.multi_card() ? 0 : prompt_grid(m_.pack(), m_.cut(), m_.flags().prompt_cache_every); }
     bool prefill_alone_asks() const override { return m_.multi_card(); }
     bool prefill_pictures_as_text() const override { return !m_.multi_card(); }   // two cards read a picture as one block
     // an STQ chunk's layers compute long for their tokens while the windows wait on memory: small steps overlap the two
