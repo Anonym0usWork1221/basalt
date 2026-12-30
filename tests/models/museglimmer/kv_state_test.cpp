@@ -127,10 +127,10 @@ void split_lookup(model::ModelSession& s, int64_t at, const std::vector<uint8_t>
 
 // Compare one pipelined read to the same grid one piece at a time. Stopping between chunks drains the one in flight.
 void pipelined_read(model::ModelSession& s, const model::PrefillRequest& p, const models::museglimmer::MuseGlimmerModel& m) {
-    const int kChunk = models::museglimmer::chunk_rows(m.geo());
+    const int chunk = models::museglimmer::prompt_grid(m.pack(), m.cut(), 0);
     const bool drafter = m.has_drafter();
     // the first chunk's taps have to wait on the second card only where a draft can reach its rows
-    const bool taps = drafter && kChunk + models::museglimmer::draft_ring_cells(m.drafter().g) > p.n_tokens;
+    const bool taps = drafter && chunk + models::museglimmer::draft_ring_cells(m.drafter().g) > p.n_tokens;
     const bool ahead = m.tensor() || models::museglimmer::split_ahead(m.pack(), m.cut(), taps);
     const auto rings = save(s, p.n_tokens);
     std::vector<core::ConversationKv> cells;
@@ -158,7 +158,7 @@ void pipelined_read(model::ModelSession& s, const model::PrefillRequest& p, cons
     };
     model::PrefillRequest q = p;
     for (int i = 0; i < p.n_tokens; i += q.n_tokens) {
-        q.pos = i, q.tokens = p.tokens + i, q.n_tokens = std::min(kChunk, p.n_tokens - i);
+        q.pos = i, q.tokens = p.tokens + i, q.n_tokens = std::min(chunk, p.n_tokens - i);
         need(s.prefill_chunk(q), "one chunk at a time");
     }
     compare();
@@ -174,7 +174,7 @@ void pipelined_read(model::ModelSession& s, const model::PrefillRequest& p, cons
     q.progress = [&](int n) { reached = n; };
     q.stop = [&] { return reached > 0; };
     need(s.prefill_chunk(q), "stop a read");
-    check(reached == std::min((ahead ? 2 : 1) * kChunk, p.n_tokens), "only the in-flight chunk drains after a stop");
+    check(reached == std::min((ahead ? 2 : 1) * chunk, p.n_tokens), "only the in-flight chunk drains after a stop");
     q = p;
     q.pos = reached, q.tokens += reached, q.n_tokens -= reached;
     need(s.prefill_chunk(q), "resume a read");
