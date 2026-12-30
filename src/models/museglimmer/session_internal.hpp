@@ -181,6 +181,12 @@ public:
     }
     /// The window products' widths (window_gemm.cu).
     int window_rows_full(int rows) const override { return rows <= 32 ? (rows + 7) / 8 * 8 : rows <= 48 ? 48 : std::max(rows, 64); }
+    int packed_draft_rows(int slots) const override {
+        if ((slots != 3 && slots != 4) || m_.cut().split() || m_.adapters() || m_.pack().mx8 || m_.pack().has_stq ||
+            m_.kv_type() != KvType::N4 || max_window() != kRows || m_.flags().spec != kRows ||
+            g_.draft.block != kRows || batch_rows() < 4 * kRows) return 0;
+        return 2 * kRows / slots;
+    }
 
 protected:
     // the hooks of the shared driver (model/batch_driver.hpp)

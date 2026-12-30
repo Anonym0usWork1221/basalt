@@ -343,6 +343,9 @@ public:
     /// be kept, as many as pay on this machine (DraftCost: the windows' and the rounds' measured times); 0: the round shares
     /// its rows by the rules above.
     virtual int priced_drafts(int slots) const;
+    /// Per-slot cap for packed drafts, including history proposals.
+    /// Zero keeps the normal planner.
+    virtual int packed_draft_rows(int) const { return 0; }
     /// The routed experts a layer has and a token picks (0, 0: a dense model), for the round's draft cost model.
     virtual std::pair<int, int> routed_experts() const;
     /// The windows reqs[0..n) of the distinct sessions[0..n) (sessions of one model, this one among them) as one batch, the
