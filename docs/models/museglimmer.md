@@ -77,7 +77,7 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
   which idles through the attention and, on two cards, through their exchanges: these kernels meanwhile call every other
   chunk of the MLP's weights (and of the next layer's first projection) into the L2, as much as it keeps, and the
   product reads the chunks between them from memory while it computes these. That moves reads, not results.
-- **Prompt:** chunks of up to 4,096 positions (or 2,048, below), ending on a grid of that size (a piece that ends within its chunk's
+- **Prompt:** chunks of up to 4,096 positions (or fewer, below), ending on a grid of that size (a piece that ends within its chunk's
   first 16 rows runs as a decode window), so a prompt's rows get the same arithmetic in one call or in parts, unless a
   part ends within a chunk's first 16 rows. Two cards that overlap the chunks of an NVFP4 pack (`--gpu-mode split`) use
   chunks and a grid of 2,048. Every product runs W4A4 on the FP4 tensor cores: the MLP's activations
@@ -85,8 +85,9 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
   projections' (the normed residual, the gated attention) with per-token scales. The attention runs flash style on the
   fp16 tensor cores; its sums run in fp16 and are added up in fp32 as decode's are, but over `--kv int8` cells, whose
   kernel keeps fp32 sums. The chunk does not run the head.
-- **Chunk of a `--kv-resident auto` start:** 4,096 positions, or 2,048 where only the smaller chunk's buffers and rings
-  leave room for every global layer in VRAM. The start log says when it takes the smaller one.
+- **Chunk of a `--kv-resident auto` start:** the engine tries 4,096, 2,048 and 1,024 rows in order. It uses the
+  largest chunk that leaves room for every global layer in VRAM. If all three would spill, it uses 4,096
+  rows for throughput. Available VRAM and the reserve still determine whether the full cache fits.
 - **Prompt precision, measured:** rows whose context was read as a prompt (every 32nd assistant row of the quality
   suite's conversations, 10,151 rows, `--kv int8`), against Meta's BF16 model and against the NVFP4 release
   as vLLM serves it (mean KLD over the top 256 / its p99 / same top-1):
