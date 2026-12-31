@@ -24,7 +24,7 @@ void Session::draft_layers(const int32_t* tok, const int32_t* bpos, const spec::
         TensorShared& ts = *sh_->tensor;
         peer = {ts.devs[1], ts.stream1, {ts.decode_link[0], ts.decode_link[1]}, ts.sh1->act, ts.sh1->act_h, ts.sh1->mlp, &ts.sh1->ws};
     }
-    DraftOps ops{w, g_, d.act, d.xn, sh_->ws, s, d.act_h, &peer, m_.fp16_rows()};
+    DraftOps ops{w, g_, d.act, d.xn, sh_->ws, s, d.act_h, &sh_->stq, nullptr, &peer, m_.fp16_rows()};
     spec::dflash2::block_layers(ops, w.g.layers, draft_shape(g_), sc, seg, S, r0, R, d.att_cells, s);
 }
 
@@ -39,6 +39,10 @@ void Session::draft_head(const void* to_head, const void* packed, int rows, cuda
     // the head's output before the model's multiplier and softcap; those leave the model's argmax as it is, but
     // the selector's walk weighs the logprobs' spread: more drafts from the plain rows are kept); the logprobs
     // read them in place, their first n_vocab of each row
+    if (w.stq_sel_h.blob) {
+        stq_dense_gemm(dense_of(w.stq_sel_h), packed, true, sh.draft.sel, w.g.rank, rows, sh.stq, s);
+        return;
+    }
     wg::Call cs;
     cs.fmt = wg::Format::Bf16;
     cs.K = g_.n_embd;
@@ -245,10 +249,11 @@ void Session::batch_commit(model::BatchSession* const* ss, int n, const int* row
     const DraftWeights& w = m_.drafter();
     const DraftGeometry& dg = w.g;
     const DraftScratch& d = sh_->draft;
-    const CommitScratch c = own ? *own : CommitScratch{d.dacc, d.dact, d.dk, d.dv, d.cpos, &sh_->ws};
+    const CommitScratch c = own ? *own : CommitScratch{d.dacc, d.dact, d.dk, d.dv, d.cpos, &sh_->ws, &sh_->stq};
     const int R = row0[n], E = g_.n_embd;
+    bk::PdlScope pdl(w.has_stq, true);
     wg::norm_pack(c.dacc, w.hidden_norm, dg.eps, E, R, c.dact, nullptr, s, m_.fp16_rows());
-    DraftOps ops{w, g_, c.dact, nullptr, *c.ws, s, nullptr, nullptr, m_.fp16_rows()};
+    DraftOps ops{w, g_, c.dact, nullptr, *c.ws, s, nullptr, c.stq, nullptr, nullptr, m_.fp16_rows()};
     const spec::dflash2::Shape sh = draft_shape(g_);
     kernels::PrepSegs ps{};
     ps.n = n;
