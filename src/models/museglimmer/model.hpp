@@ -37,15 +37,15 @@ constexpr int prompt_grid(int64_t interval, int chunk) {
 }
 
 /// A lone active DFlash session can check a lookup proposal in more target rows than its neural block has: a full batch on
-/// an NVFP4 pack, two blocks on an STQ pack, whose products and decode scratch grow with the rows. The neural block and the
-/// attention scratch keep their own widths. With several slots configured, an NVFP4 pack's wide lone-slot windows write
-/// their head rows into Shared::blog so each slot's pooled logits stay at kRows.
+/// an NVFP4 pack or a two-card STQ split, two blocks on a one-card STQ pack, whose products and decode scratch grow with the
+/// rows. The neural block and the attention scratch keep their own widths. With several slots configured, an NVFP4 pack's
+/// wide lone-slot windows write their head rows into Shared::blog so each slot's pooled logits stay at kRows.
 constexpr int kLookupRows = kBatchRows;
 inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool split) {
     if (split && (req.sessions > 1 || req.gpus.cards.size() != 2 || req.gpus.diag_same || req.gpus.cards[0].device == req.gpus.cards[1].device))
         return kRows;
     if (!req.draft || req.spec != kRows || pack.geo.draft.block != kRows || pack.mx8) return kRows;   // an 8-bit pack keeps the block width
-    if (pack.stq_trunk()) return split || req.sessions > 1 ? kRows : 2 * kRows;   // an STQ trunk is wider only for one slot on one card
+    if (pack.stq_trunk() && !split) return req.sessions > 1 ? kRows : 2 * kRows;   // an STQ trunk on one card is wider only for one slot
     return kLookupRows;
 }
 /// Rows held in each session's own pooled logits buffer: a multi-slot start routes wide lone-slot windows through

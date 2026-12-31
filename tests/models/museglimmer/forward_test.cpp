@@ -81,6 +81,12 @@ int main(int argc, char** argv) {
                   (uint64_t) mg::kRows * g.n_vocab * sizeof(float), "STQ lookup reserves one more block of logits");
         one.sessions = 2;
         check(mg::verify_rows(synthetic, one, false) == mg::kRows, "STQ batch slots keep the block width");
+        {   // a split's STQ pack checks as many rows as an NVFP4 one (split_test): its scratch must follow
+            const auto main_card = [&](int rows) { return mg::shared_bytes(g, 0, mg::KvType::I8, 1, true, true, false, rows, false, -1, false, true); };
+            const auto later_card = [&](int rows) { return mg::later_card_bytes(g, 1, true, true, false, rows); };
+            check(main_card(mg::kLookupRows) > main_card(mg::kRows) && later_card(mg::kLookupRows) > later_card(mg::kRows),
+                  "a split STQ pack's scratch grows with its window on both cards");
+        }
         one.sessions = 1;
         synthetic.has_stq = false, synthetic.mx8 = true;
         check(mg::verify_rows(synthetic, one, false) == mg::kRows, "an 8-bit pack keeps the block width");

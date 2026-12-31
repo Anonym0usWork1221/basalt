@@ -166,7 +166,8 @@ pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); 
 so greedy output is the target's token for token. With the NVFP4 pack, a lone active request at `--spec 16` can check up to 32 rows of
 repeated text or up to 64 rows of a series in one pass: on one card or on two in tensor mode, including on `--max-running > 1` servers
 when no other slot is active (multi-slot rounds keep the 16-row per-slot window), and with one slot on a two-card split when both cards
-have room for the wider windows at the same layer cut. An STQ pack on one card with one slot checks up to 32 rows of either. These copies
+have room for the wider windows at the same layer cut. An STQ pack with one slot checks up to 32 rows of either on one card, and on a two-card split the same
+widths as the NVFP4 pack. These copies
 stay within the KV pages a regular 16-row block would need on each card. On a split, a partial series leaves the choice between a
 repeated passage and the neural drafts to the usual policy. Where the two differ, the drafts keep a window while their last one was
 accepted to its end. When a whole series window matches and the series fills another window, the
