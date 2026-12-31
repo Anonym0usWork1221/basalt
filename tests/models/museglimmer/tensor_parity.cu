@@ -258,14 +258,14 @@ void cpu_ffn_end(const float* x, const float* p0, const float* p1, const float* 
 // a decode layer launches them, against the same two one after the other. Both cards' residuals and next inputs, bit for bit, over
 // `kTimes` runs a shape (what could differ is what the exchange reads too early). Both cards plan their products as card `plan`, as the
 // engine makes them plan as its main one: planned each by its own size, unlike cards would wait for early values the other never sends.
-// Returns the most early values a product had.
-int beside_product(TestLinks& tl, cudaStream_t* st, std::mt19937& rng, int plan) {
+// `sms`: as a card of so many SMs instead (wgemm::plan_sms). Returns the most early values a product had.
+int beside_product(TestLinks& tl, cudaStream_t* st, std::mt19937& rng, int plan, int sms = 0) {
     namespace wg = bk::wgemm;
     namespace np = bk::nvfp4p;
     constexpr int kTimes = 12, kMost = 64;
     static uint32_t seq = 0;
     int most_early = 0;
-    wg::plan_device(plan);
+    wg::plan_device(plan), wg::plan_sms(sms);
     for (const int kind : {0, 1, 2}) {   // the attention's output, the MLP's down; it over fp16 rows, the next input in fp16 too
         const int64_t K = kind ? 9984 : 2048;
         const bool fp16 = kind == 2;
@@ -295,7 +295,7 @@ int beside_product(TestLinks& tl, cudaStream_t* st, std::mt19937& rng, int plan)
             for (uint8_t& b : h) b = (uint8_t) rng();
             for (size_t i = np::scale_offset(kWidth, K); i < wb; ++i) h[i] = (uint8_t) (0x30 + (h[i] & 15));
             check_cuda(cudaMalloc(&w[r], wb), "malloc w");
-            check_cuda(cudaMemcpy(w[r], h.data(), wb, cudaMemcpyHostToDevice), "copy w");
+            check_cuda(cudaMemcpyAsync(w[r], h.data(), wb, cudaMemcpyHostToDevice, st[r]), "copy w");
             check_cuda(cudaMalloc(&act[r], wg::act_bytes(K)), "malloc act");
             for (float** p : {&y[r], &x[r]}) check_cuda(cudaMalloc(p, h_x.size() * 4), "malloc rows");
             check_cuda(cudaMalloc(&out[r], h_x.size() * 2), "malloc out");
@@ -303,7 +303,7 @@ int beside_product(TestLinks& tl, cudaStream_t* st, std::mt19937& rng, int plan)
             check_cuda(cudaMemset(ready[r], 0, (kWidth / 128 + kTileRows) * 4), "memset ready");
             for (float** p : {&nw[r], &next[r]}) {
                 check_cuda(cudaMalloc(p, kWidth * 4), "malloc weights");
-                check_cuda(cudaMemcpy(*p, h_w.data(), kWidth * 4, cudaMemcpyHostToDevice), "copy weights");
+                check_cuda(cudaMemcpyAsync(*p, h_w.data(), kWidth * 4, cudaMemcpyHostToDevice, st[r]), "copy weights");
             }
             wg::workspace_need(call(r), ws[r].partial_floats, ws[r].tickets_n);
             if (ws[r].tickets_n) {
@@ -313,7 +313,7 @@ int beside_product(TestLinks& tl, cudaStream_t* st, std::mt19937& rng, int plan)
             }
             float* d_a;
             check_cuda(cudaMalloc(&d_a, h_a.size() * 4), "malloc a");
-            check_cuda(cudaMemcpy(d_a, h_a.data(), h_a.size() * 4, cudaMemcpyHostToDevice), "copy a");
+            check_cuda(cudaMemcpyAsync(d_a, h_a.data(), h_a.size() * 4, cudaMemcpyHostToDevice, st[r]), "copy a");   // before the pack
             wg::pack(d_a, K, K, kMost, act[r], st[r], fp16);
             check_cuda(cudaStreamSynchronize(st[r]), "pack");
             cudaFree(d_a);
@@ -356,8 +356,8 @@ int beside_product(TestLinks& tl, cudaStream_t* st, std::mt19937& rng, int plan)
                 if (!t) sym = want_x[0] == want_x[1] && want_a[0] == want_a[1] && want_x[0] != h_x;
             }
             if (!same || !sym) ++fails;
-            std::printf("%s exchange beside its product     10bit rows=%3d K=%5lld %s planned as card %d early values=%4d sym=%d bitwise=%d over %d runs\n",
-                        same && sym ? "ok" : "FAIL", rows, (long long) K, fp16 ? "fp16" : "bf16", plan, early, sym, same, kTimes);
+            std::printf("%s exchange beside its product     10bit rows=%3d K=%5lld %s planned as card %d (%d SMs) early values=%4d sym=%d bitwise=%d over %d runs\n",
+                        same && sym ? "ok" : "FAIL", rows, (long long) K, fp16 ? "fp16" : "bf16", plan, sms, early, sym, same, kTimes);
         }
         for (int r = 0; r < 2; ++r) {
             cudaSetDevice(r);
@@ -366,7 +366,7 @@ int beside_product(TestLinks& tl, cudaStream_t* st, std::mt19937& rng, int plan)
                 if (p) cudaFree(p);
         }
     }
-    wg::plan_device(-1);
+    wg::plan_device(-1), wg::plan_sms(0);
     return most_early;
 }
 
@@ -802,14 +802,15 @@ int main(int argc, char** argv) {
             fails += !ok;
             prev_x = g0;
         }
-    {   // unlike cards plan as either one: a large one's products may have no early values, a smaller one's do
+    {   // unlike cards plan as either one. A large one may have no early values; at 4/3 to 2 blocks a tile the MLP's down must
         int sms[2] = {};
         for (int r = 0; r < 2; ++r) check_cuda(cudaDeviceGetAttribute(&sms[r], cudaDevAttrMultiProcessorCount, r), "SM count");
         int early = beside_product(tl, st, rng, 0);
         if (sms[1] != sms[0]) early = std::max(early, beside_product(tl, st, rng, 1));
-        if (early == 0) std::printf("note: no product had early values on these cards\n");
+        beside_product(tl, st, rng, 0, 84);   // every tile of the MLP's down in slices: what goes early must be summed
+        const bool must = std::any_of(sms, sms + 2, [](int n) { return 3 * n >= 4 * (kWidth / 128) && n < 2 * (kWidth / 128); });
+        if (early == 0) fails += must, std::printf("%s: no product had early values on these cards\n", must ? "FAIL" : "note");
     }
-
     if (bench) {
             // a whole prompt chunk in buffers of its own, one launch a sync: past the L2 and with no launch beside it
             constexpr int rows = 2048;

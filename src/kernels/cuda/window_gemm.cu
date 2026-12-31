@@ -231,9 +231,11 @@ struct Plan {
 };
 
 std::atomic<int> plan_dev{-1};   // plan_device
+std::atomic<int> plan_count{0};  // plan_sms
 
 // the SM count of the device that plans (plan_device's, else the current one)
 int sm_count() {
+    if (const int n = plan_count.load(std::memory_order_relaxed); n > 0) return n;
     const int dev = plan_dev.load(std::memory_order_relaxed);
     const int sms = cuda_launch::device_sms(dev);
     return sms > 0 ? sms : 1;
@@ -508,6 +510,7 @@ void norm_pack(const uint16_t* x, const float* w, float eps, int64_t K, int T, v
 }
 
 void plan_device(int device) { plan_dev.store(device, std::memory_order_relaxed); }
+void plan_sms(int sms) { plan_count.store(sms, std::memory_order_relaxed); }
 
 void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tickets) {
     const Plan p = plan_for(c);
@@ -519,7 +522,11 @@ void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tic
 int64_t early_rows(const Call& c) {
     if (c.fmt != Format::Nvfp4 || c.n != 1) return 0;
     const Plan p = plan_for(c);
-    return p.whole < c.m[0].rows ? p.whole : 0;
+    if (p.whole > 0 || p.ks == 1) return p.whole < c.m[0].rows ? p.whole : 0;
+    // Every tile in slices: the items go to the blocks in the tiles' order, so the tiles whose slices all lie in the rounds
+    // before the last are out while the last one runs.
+    const int64_t R = resident(*p.k), items = (int64_t) p.tiles * p.ks, before = (items - 1) / R * R;
+    return before / p.ks * 128;
 }
 
 int64_t cut_rows(const Call& c, int64_t from) {

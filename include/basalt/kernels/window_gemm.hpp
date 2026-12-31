@@ -95,6 +95,8 @@ struct Call {
 /// The device whose SM count plans every call (its K slices, so its rounding); -1 (the default): the current one.  A card
 /// that runs some of the main card's layers plans as the main card, so its rows are the main card's.
 void plan_device(int device);
+/// Plans every call as a card of so many SMs would (0, the default: plan_device's count), so a test sees the plans of cards it does not have.
+void plan_sms(int sms);
 
 /// The workspace a call needs for each group of kRows rows (its shape and the planning device).
 void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tickets);
@@ -106,7 +108,8 @@ void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tic
 void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stream);
 
 /// The first rows of a Call::ready product, which come well before the rest (0: all come at its end): the tiles that go over the
-/// whole K in whole rounds of the card's blocks, before those cut into slices.
+/// whole K in whole rounds of the card's blocks, before those cut into slices; where every tile is cut into slices, the tiles whose
+/// slices all run before the last round.
 int64_t early_rows(const Call& c);
 
 /// Where an NVFP4 matrix can be cut so that the rows before the cut and those from it on, each a product of its own, keep the bits
