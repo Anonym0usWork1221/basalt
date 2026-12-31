@@ -129,7 +129,7 @@ bool cells_copy(uint8_t* host, uint8_t* dev, size_t at, size_t n, size_t row, in
     const auto one = [&](uint8_t* h, uint8_t* d, size_t k) {
         return device_copy(to_host ? h : d, to_host ? d : h, k, to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice) == cudaSuccess;
     };
-    if (cs == 0) return one(host, dev + at, n);
+    if (cs == 0 || (size_t) cs == row) return one(host, dev + at, n);
     const auto addr = [&](size_t x) { return dev + (x / row) * (size_t) cs + x % row; };
     if (at % row != 0) {   // the rest of a cell
         const size_t k = std::min(n, row - at % row);
