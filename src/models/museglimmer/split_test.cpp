@@ -64,7 +64,20 @@ int main() {
         req.gpus.diag_same = false, pack.mx8 = true;
         check(rows() == kRows, "MXFP8 stays narrow");
         pack.mx8 = false, pack.has_stq = true;
-        check(rows() == kRows, "STQ stays narrow");
+        check(rows() == kLookupRows, "STQ uses wide lookup on a pair");
+        {   // every width by pack, cards and slots
+            const auto width = [&](bool stq, bool split, int sessions) {
+                pack.has_stq = stq, req.sessions = sessions;
+                return verify_rows(pack, req, split);
+            };
+            check(width(false, false, 1) == 64 && width(false, false, 4) == 64 && width(false, true, 1) == 64 && width(false, true, 4) == 16,
+                  "NVFP4 checks 64 rows, but 16 with several slots on a pair");
+            check(width(true, false, 1) == 32, "STQ on one card checks 32 rows with one slot");
+            check(width(true, false, 4) == 16, "STQ on one card checks 16 rows with several slots");
+            check(width(true, true, 1) == 64, "STQ on a pair checks 64 rows with one slot");
+            check(width(true, true, 4) == 16, "STQ on a pair checks 16 rows with several slots");
+            req.sessions = 1;
+        }
         pack.has_stq = false;
         req.gpus.cards.resize(3);
         check(rows() == kRows, "a longer split stays narrow");
