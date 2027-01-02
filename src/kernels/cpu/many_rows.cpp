@@ -81,7 +81,8 @@ bool ManyRows::fits(const NativeFmt& f) {
            f.n_embd % many::kBlock == 0 && f.n_ff % many::kBlock == 0 && f.gu_row == (size_t) (f.n_embd / many::kBlock) * many::block_bytes(g) && f.d_row == (size_t) (f.n_ff / many::kBlock) * many::block_bytes(d);
 }
 
-void ManyRows::run(const NativeFmt& f, const std::vector<Expert>& experts, int k, const float* x, int T, const float* w, bool sum, float* out, ExpertPool& pool) {
+void ManyRows::run(const NativeFmt& f, const std::vector<Expert>& experts, int k, const float* x, int T, const float* w, bool sum, float* out, ExpertPool& pool, const std::function<void()>& packed,
+                   const std::function<void()>& hold) {
     const int64_t N = f.n_embd, F = f.n_ff;
     many::Form gu, down;
     (void) form_of(f.gu_type, gu), (void) form_of(f.d_type, down);
@@ -89,7 +90,10 @@ void ManyRows::run(const NativeFmt& f, const std::vector<Expert>& experts, int k
     std::vector<int> first;   // each expert's first pair
     int pairs = 0;
     for (const Expert& e : experts) first.push_back(pairs), pairs += (int) e.pairs.size();
-    if (pairs == 0) return;
+    if (pairs == 0) {
+        if (packed) packed();
+        return;
+    }
     std::vector<uint8_t> asked((size_t) T, 0);
     for (const Expert& e : experts)
         for (int32_t p : e.pairs) asked[(size_t) (p / k)] = 1;
@@ -101,6 +105,7 @@ void ManyRows::run(const NativeFmt& f, const std::vector<Expert>& experts, int k
         for (int t = j * kSome; t < std::min(T, (j + 1) * kSome); ++t)
             if (asked[(size_t) t]) many::pack_row(x + (size_t) t * (size_t) N, N, xq + (size_t) t * xb);
     });
+    if (packed) packed();
     // gate and up: a strip of the rows of a few experts a task, so that a thread knows what it reads next
     const int strips = (int) ((F + many::kStrip - 1) / many::kStrip);
     constexpr int kFew = 4;
@@ -125,6 +130,7 @@ void ManyRows::run(const NativeFmt& f, const std::vector<Expert>& experts, int k
     Impl::all(pool, (pairs + kSome - 1) / kSome, [&](int j, many::Scratch&, std::vector<float>&) {
         for (int i = j * kSome; i < std::min(pairs, (j + 1) * kSome); ++i) many::pack_row(h + (size_t) i * (size_t) F, F, hq + (size_t) i * hb);
     });
+    if (hold) hold();
     // down: a strip of the outputs a task, over all experts, so that no two threads add to the same values
     constexpr int kOut = 64;
     Impl::all(pool, (int) ((N + kOut - 1) / kOut), [&](int j, many::Scratch& s, std::vector<float>& sums) {

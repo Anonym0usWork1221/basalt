@@ -29,6 +29,7 @@
 #include <memory>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <mutex>
 #include <semaphore>
@@ -172,6 +173,23 @@ public:
     /// its group's, two of them on one core and one of them beside the host's thread.
     bool split_by_groups(const std::vector<std::vector<int>>& groups, const std::vector<std::vector<int>>& cores = {});
     static constexpr int kMaxGroups = 4;
+    /// lab: LAB_TENSOR: worker i stands on `cores[i]` alone (two pools at work at once, each on its own half of the processor)
+    void stand_on(const std::vector<int>& cores);
+    /// lab: LAB_TENSOR: the live_ lists below for a pool whose workers share one cache (no split_by_groups): parked workers read them while neither this pool nor the one it helps has a batch. Before the first batch.
+    void read_ahead();
+    /// lab: LAB_TENSOR: while this pool has no batch its parked workers take tasks of `other`'s (one queue a batch, mode 8) and leave them as soon as a batch of their own begins. Null: no longer
+    /// (before either of the two goes).
+    void help(std::shared_ptr<ExpertPool> other);
+    /// lab: LAB_TENSOR_HALVES: one of two pools that help each other, each on the cores of one cache (`rank` 0 or 1): every batch of either is cut in two, half of each expert's rows a cache, and the workers of a cache read ahead and
+    /// compute its half of both pools' experts, so what they need lies in their own cache; whoever is free at the end takes what the other side has left. The same rows by the same kernels. Before read_ahead().
+    void halves(int rank);
+    /// lab: the batches that start_split_multi_native left running: how many, their experts and rows, and the time from the start to the last task's end (the host may ask for it later)
+    struct Runs {
+        int64_t n = 0, experts = 0, rows = 0, tasks = 0;
+        double ms = 0, host_ms = 0;
+        int64_t by[6] = {};   ///< under 100, 200, 300, 500, 1000 us, longer
+    } runs;
+    int64_t helped() const { return helped_.load(std::memory_order_relaxed); }   ///< tasks done for the other pool
     int groups() const { return n_groups_; }
     /// The group of the processor the calling thread runs on (0 without split_by_groups).
     int group_here() const;
@@ -184,6 +202,21 @@ public:
     void warm_expert(const NativeFmt& f, const uint8_t* blob, int list = 0);
     void warm_start(int list = 0);
     void warm_stop() { idle_stop(); }
+    /// lab: after read_ahead(): warming without a batch of its own: a parked worker takes the next piece of its group's rows itself, of the driver's list (0 or 1) whose
+    /// layer comes sooner, and drops it for a batch within some 100 ns. A driver begins a list, adds its layers' experts in order as they come into sight, and says
+    /// which layer it has reached: what lies before is passed by, and more than `most` experts after it wait. Nothing is read twice, and the two lists do not end each other's work.
+    bool live_on() const { return live_on_.load(std::memory_order_acquire); }
+    void live_begin(int list, int layer, int most);
+    void live_add(int list, int layer, const NativeFmt& f, const uint8_t* blob);
+    void live_reach(int list, int layer);
+    /// How much of an expert on `list` has been read, 0 to 1; -1: it is not on the list. Its driver asks.
+    double live_seen(int list, const uint8_t* blob) const;
+    /// The grouped batches so far by how much of them had been read ahead (none, a part, over 90%): how many, their bytes and ms; and the bytes read ahead, and those a batch then used.
+    struct LiveCount {
+        int64_t n[3] = {}, bytes[3] = {}, read = 0, used = 0;
+        int64_t jobs[4] = {};   ///< the batches' experts: not named, named and not begun, read in part, read
+        double ms[3] = {};
+    } live_count;
     /// Rows [lo, hi) of `rows` that group g of `groups` takes.
     static void group_rows(int g, int groups, int rows, int& lo, int& hi) {
         lo = (int) ((int64_t) rows * g / groups);
@@ -257,6 +290,17 @@ public:
 private:
     ExpertPool(int n_workers, int low_workers, PoolAffinity affinity);
     void worker(int id);
+    void lend(ExpertPool& other, uint32_t own, uint32_t& theirs);
+    int pair_rank_ = -1;                       ///< halves(): the cache this pool stands on, -1: off
+    std::atomic<uint32_t> gu_tasks_{0};        ///< a grouped batch: the gate/up tasks at the head of each list
+    int cuts() const { return pair_rank_ >= 0 ? 2 : n_groups_; }
+    bool pair_task(bool host);                 ///< halves(): one task of either pool's batch; false: none is left
+    void fused_task(int i);   ///< task i of a batch of mode 8
+    std::shared_ptr<ExpertPool> other_;
+    std::atomic<ExpertPool*> helps_{nullptr};
+    std::atomic<int64_t> helped_{0};
+    std::atomic<int64_t> last_task_{0};   ///< the steady clock when the last task of the batch ended
+    void task_done();
     void drain(int id, uint32_t epoch);
     void run_phase(int mode, int n_tasks);
     /// Rows [r0, r1) of expert `e` of the native batch: gate/up with SwiGLU into the split buffer, the intermediate's
@@ -398,6 +442,37 @@ private:
         std::vector<WarmSpan> spans[kMaxGroups];
         std::atomic<int> next[kMaxGroups] = {};
     } warm_[2];
+    // lab: read_ahead()
+    static constexpr uint32_t kLivePiece = 8u << 10, kLiveRing = 1u << 15, kLiveItems = 256;
+    struct LivePiece {
+        const uint8_t* p;
+        uint32_t n, item;
+    };
+    struct alignas(64) LiveWord {
+        std::atomic<uint32_t> v{0};
+    };
+    struct LiveItem {
+        const uint8_t* blob = nullptr;
+        int layer = 0;
+        uint32_t pieces = 0, first[kMaxGroups] = {};
+        LiveWord read[kMaxGroups];   // pieces read, a group each
+        uint32_t so_far() const { uint32_t n = 0; for (const LiveWord& w : read) n += w.v.load(std::memory_order_relaxed); return n; }
+    };
+    struct LiveList {
+        LiveWord next[kMaxGroups], tail[kMaxGroups];   // pieces: the next to claim, the end
+        LiveWord to;                                   // the items before it may be read now
+        alignas(64) std::atomic<int> at{0};            // the layer that comes
+        uint32_t items = 0, from = 0;                  // the driver's: added so far, the first that is still of use
+        int most = 0;
+        std::vector<LivePiece> ring[kMaxGroups];
+        std::unique_ptr<LiveItem[]> item;
+    };
+    std::unique_ptr<LiveList[]> live_;
+    std::atomic<bool> live_on_{false};
+    bool live_piece(int g, uint32_t seen, const uint32_t* theirs);
+    int live_class(const ExpertJobMulti* jobs, int n);
+    int live_groups() const { return cuts() > 1 ? cuts() : 1; }
+    int pend_live_ = 0;
     mutable std::atomic<uint64_t> warm_sink_{0};
     static void warm_work(void* ctx, int worker, int workers, const std::atomic<bool>& stop);
     int fused_n_ = 0, fused_gu_parts_ = 1, fused_d_parts_ = 1, fused_tail_ = 1, fused_d_tail_ = 1;
@@ -410,7 +485,8 @@ private:
     static int part_row_gran_tail(int part, int parts, int rows, int gran, int tail);
     /// Sets up one batch of at most kMaxSplitMulti experts: its parts per expert; the tasks it makes and the gate/up
     /// share of its bytes.
-    int split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int n, double& gu_share);
+    /// `halved` (lab: halves()): both pools' threads work on it.
+    int split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int n, double& gu_share, bool halved = false);
     // a started batch: its epoch, tasks (0: none), experts, gate/up share and start
     uint32_t pend_epoch_ = 0;
     int pend_tasks_ = 0, pend_n_ = 0;

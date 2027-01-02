@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -22,8 +23,10 @@ public:
     /// IQ1_S, IQ1_M or IQ2_XXS gate, up and down rows of whole blocks without a tail, on a processor with AVX-512 VNNI.
     static bool fits(const NativeFmt& f);
     /// The experts' outputs for the rows `x` [T][n_embd]. `sum`: out [T][n_embd] = each token's outputs times their weights w[pair]; else out holds a row a pair, one expert's after the other's.
-    /// `out` may be `x`: every input is packed before the first output is written. The caller's thread works along with the pool's.
-    void run(const NativeFmt& f, const std::vector<Expert>& experts, int k, const float* x, int T, const float* w, bool sum, float* out, ExpertPool& pool);
+    /// `out` may be `x`: every input is packed before the first output is written. The caller's thread works along with the pool's. `packed` is called when nothing of `x` is needed any more, `hold` before the first output is
+    /// written: for two pools that read the same rows.
+    void run(const NativeFmt& f, const std::vector<Expert>& experts, int k, const float* x, int T, const float* w, bool sum, float* out, ExpertPool& pool, const std::function<void()>& packed = {},
+             const std::function<void()>& hold = {});
 
 private:
     struct Impl;

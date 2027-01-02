@@ -15,6 +15,7 @@
 // look the grid up with one gather; the grids indexed by a plain byte keep scalar loads, which are faster there.
 #include "basalt/kernels/cpu/iq_avx512.hpp"
 #include "basalt/kernels/cpu/lab_read.hpp"
+#include "iq1s_planes.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -27,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <type_traits>
 
 namespace basalt::kernels::cpu {
 namespace {
@@ -283,11 +285,60 @@ void exact_rows_k(int k, const uint8_t* w, size_t row_bytes, int nb, const void*
     }
 }
 
+// lab: LAB_IQ1_PLANES (iq1s_planes.hpp)
+const planes::Planes& iq1s_planes() { static const planes::Planes p(iq1s_grid); return p; }
+struct PlaneActs {
+    planes::Act a[planes::kMostTokens];
+    const planes::Act* at[planes::kMostTokens];
+    PlaneActs(const void* const* act, int nt, int nb) {
+        for (int t = 0; t < nt; ++t) planes::prep((const block_q8_K*) act[t], nb, a[t]), at[t] = &a[t];
+    }
+};
+template <int NT>
+void plane_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int nb, float sg, float su, bool scaled, float limit, const void* const* act, float* const* ff, int r0, int r1) {
+    const PlaneActs y(act, NT, nb);
+    const planes::Planes& T = iq1s_planes();
+    const planes::Consts& K = planes::consts();
+    float g[NT], u[NT];
+    for (int r = r0; r < r1; ++r) {
+        planes::row<NT, planes::kGroup<NT>>(blob + (size_t) r * gu_row, nb, T, K, y.at, g);
+        planes::row<NT, planes::kGroup<NT>>(blob + up_off + (size_t) r * gu_row, nb, T, K, y.at, u);
+        for (int t = 0; t < NT; ++t) {
+            if (scaled) g[t] *= sg, u[t] *= su;
+            if (limit > 0.f) g[t] = std::fmin(g[t], limit), u[t] = std::fmax(std::fmin(u[t], limit), -limit);
+            ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
+        }
+    }
+}
+template <int NT>
+void plane_rows(const uint8_t* w, size_t row_bytes, int nb, const void* const* act, float* const* out, int r0, int r1) {
+    const PlaneActs y(act, NT, nb);
+    const planes::Planes& T = iq1s_planes();
+    const planes::Consts& K = planes::consts();
+    float res[NT];
+    for (int r = r0; r < r1; ++r) {
+        planes::row<NT, planes::kGroup<NT>>(w + (size_t) r * row_bytes, nb, T, K, y.at, res);
+        for (int t = 0; t < NT; ++t) out[t][r] = res[t];
+    }
+}
+bool use_planes(int type, int nb) { return type == 19 && nb <= 2 * planes::kMaxChunks && planes::on(); }
+template <class F>
+void by_planes(int nt, F&& f) {   // f(first token, tokens as a constant)
+    for (int t0 = 0; t0 < nt; t0 += planes::kMostTokens) switch (nt - t0) {
+            case 1: f(t0, std::integral_constant<int, 1>{}); break;
+            case 2: f(t0, std::integral_constant<int, 2>{}); break;
+            case 3: f(t0, std::integral_constant<int, 3>{}); break;
+            default: f(t0, std::integral_constant<int, 4>{}); break;
+        }
+}
+
 // tokens in register-resident groups (6 for IQ1_M's dual accumulators, 8 for single-accumulator formats)
 void exact_gu_rows_nt(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg, float su, bool scaled,
                       float limit, const void* const* act, int nt, float* const* ff, int r0, int r1) {
     if (nt <= 0 || r0 >= r1) return;
     const int nb = n / QK_K;
+    if (use_planes(type, nb))   // lab
+        return by_planes(nt, [&](int t0, auto k) { plane_gu_rows<k.value>(blob, gu_row, up_off, nb, sg, su, scaled, limit, act + t0, ff + t0, r0, r1); });
     const int step = (type == 29) ? 6 : 8;
     for (int t0 = 0; t0 < nt; t0 += step) {
         const int k = nt - t0 < step ? nt - t0 : step;
@@ -308,6 +359,8 @@ void exact_rows_nt(int type, const uint8_t* w, size_t row_bytes, int n, const vo
                    int r0, int r1) {
     if (nt <= 0 || r0 >= r1) return;
     const int nb = n / QK_K;
+    if (use_planes(type, nb))   // lab
+        return by_planes(nt, [&](int t0, auto k) { plane_rows<k.value>(w, row_bytes, nb, act + t0, out + t0, r0, r1); });
     const int step = (type == 29) ? 6 : 8;
     for (int t0 = 0; t0 < nt; t0 += step) {
         const int k = nt - t0 < step ? nt - t0 : step;
