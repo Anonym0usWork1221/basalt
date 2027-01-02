@@ -20,9 +20,11 @@ struct RoutedWeights {
     int n_exp = 0;
 };
 
+/// `own`: the kept experts whose matrices this card holds (null: all of them); the router keeps a row for every kept one.
 bool dspark_place_routed(RoutedWeights& weights, const std::string& prefix, const std::vector<int>& kept,
                          const std::function<const TensorInfo*(const std::string&)>& find,
                          const std::function<bool(void**, size_t)>& alloc,
-                         const std::function<void(uint64_t, size_t, void*)>& queue, std::string& err);
+                         const std::function<void(uint64_t, size_t, void*)>& queue, std::string& err,
+                         const std::vector<int>* own = nullptr);
 
 }  // namespace basalt::models::deepseek41::dspark_detail

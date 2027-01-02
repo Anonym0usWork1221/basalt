@@ -155,7 +155,8 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     }
 
     // query path; its latent is also the indexer's input
-    QPathWeights qw{qa->ptr, qa->type, (const float*) qan->ptr, qb->ptr, qb->type, g_.rms_eps};
+    const TensorPart& part = m_.part();   // lab: LAB_TENSOR: this card's heads
+    QPathWeights qw{qa->ptr, qa->type, (const float*) qan->ptr, qb->ptr, qb->type, g_.rms_eps, part.heads()};
     if (touched(il, At::Qa)) {   // the step comes before the latent's norm
         kernels::native_mmvq(qa->type, qa->ptr, xq_, qr_, kAttnEmbd, kAttnQRank, R, stream);
         adapt(il, {{At::Qa, qr_}}, x, R, 0, stream);
@@ -187,6 +188,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         const int32_t* dp = dpos(0);
         MqaArgs a;
         a.n_tokens = nr[0];
+        a.heads = part.heads();
         a.q = q_;
         a.win = seg[0]->ring_[il];
         a.win_type = fmt_ == CacheFormat::Fp8 ? LatentType::Fp8 : LatentType::F16;
@@ -200,7 +202,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
             a.n_sel = sel;
             a.comp_limit = dp + 3 * kMaxT;
         }
-        a.sinks = (const float*) sk->ptr;
+        a.sinks = (const float*) sk->ptr + part.head0();
         a.pos = dp;
         a.rope = rope_[kind];
         a.xq_out = xq_;
@@ -208,6 +210,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     } else {
         MqaBatchArgs ba;
         ba.n_rows = R;
+        ba.heads = part.heads();
         ba.n_segs = n_segs;
         ba.pos_stride = kMaxT;
         ba.win_cap = kWindowSlots;
@@ -216,7 +219,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         ba.n_sel = sel;
         ba.q = q_;
         ba.sel = ratio ? ids_ : nullptr;
-        ba.sinks = (const float*) sk->ptr;
+        ba.sinks = (const float*) sk->ptr + part.head0();
         ba.qpos = qpos;
         ba.rope = rope_[kind];
         ba.xq_out = xq_;
@@ -233,7 +236,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         sparse_mqa_batch(ba, kMaxT, mws_, stream);
     }
 
-    AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};
+    AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type, part.groups()};
     attn_out_q8(xq_, ow, R, xq_, oa_, out, stream);
     adapt(il, {{At::Out, out}}, oa_, R, 0, stream);
     adapt(il, {{At::OutAfter, out}}, out, R, 0, stream);
@@ -269,6 +272,10 @@ bool KernelOps::ensure_staging(std::string& err) {
             return false;
         }
         for (int k = 0; k < kLookupK; ++k) c.h_ids[k] = c.h_wants[k] = kIdPending;
+        if (core::ExpertTier::hot_from() > 0.f && !c.h_rw && (!c.host((void**) &c.h_rw, kLookupK * 4, kMapped) || cudaHostGetDevicePointer((void**) &c.d_rw_host, c.h_rw, 0) != cudaSuccess)) {
+            err = "deepseek41: cannot allocate the lab's weights";
+            return false;
+        }
         if (plan_late()) {
             const size_t late = (size_t) kLateRows * g_.n_embd * 4;
             bool ok = c.host((void**) &c.h_rw, kLookupK * 4, kMapped) && cudaHostGetDevicePointer((void**) &c.d_rw_host, c.h_rw, 0) == cudaSuccess;

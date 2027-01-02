@@ -74,6 +74,7 @@ struct CardPlan {
     int32_t start[kMax + 1], ng, dst[kMax], tok[kMax];
 };
 void make_card_plan(const int32_t* ids, const kernels::ResidentTabs& held, const unsigned long long* addr, int n, int k, CardPlan* plan, void* stream);
+constexpr size_t kCachePiece = 32768;   ///< lab: CacheAhead's pieces (tensor_sum.hpp)
 /// weighted_sum_window with the same choice: an entry's row stands in card_rows where the card has its expert, else in host_rows; one left out counts nothing.
 void weighted_sum_choices(const int32_t* ids, const kernels::ResidentTabs& held, const float* card_rows, const float* host_rows, const float* w, int n_tokens,
                           int n_rows, int n, float* out, void* stream, const float* add);
@@ -94,6 +95,9 @@ inline bool comes_late(const float* w, int r, int n_rows, float most) {
 constexpr int kLateRows = 96;   // the most entries of a window (rows times experts a token) that may come a layer later
 /// lab: the weights, then the ids of a window to mapped host memory: whoever sees an id sees its weight.
 void stage_routes(const int32_t* ids, const float* w, int32_t* to_ids, float* to_w, int n, void* stream);
+/// lab: LAB_TENSOR: the experts of `layer` that belong to the other card of the pair (TensorPart::owner) get the id -1, as one that is left out; all weights stay.
+/// `close`: an own expert gets its place among the own ones.
+void keep_own(int32_t* ids, int n, int layer, int rank, void* stream, bool close = false);
 
 /// out[r] = index of the first largest of x[r][0..n) for r < n_rows; `ws` is device scratch of argmax_workspace_bytes().
 void argmax_rows(const float* x, int n_rows, int n, int32_t* out, void* ws, void* stream);

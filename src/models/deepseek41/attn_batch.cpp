@@ -94,7 +94,7 @@ public:
                 return false;
             };
             if (!fits("attn_kv.weight", kLatent) || !fits("attn_q_a.weight", kAttnQRank) ||
-                !fits("attn_q_b.weight", kAttnHeads * kAttnHeadDim) || !fits("attn_output_a.weight", kAttnOutRank) ||
+                !fits("attn_q_b.weight", heads_ * kAttnHeadDim) || !fits("attn_output_a.weight", kAttnOutRank) ||
                 !fits("attn_output_b.weight", kAttnEmbd)) return false;
         }
         const size_t C = (size_t) cap_, S = (size_t) sub_;
@@ -146,6 +146,10 @@ public:
             if (!dense_in(il, s0, S, xs, stream, err)) return false;
             if (!sub(il, pos0, s0, S, xs, stream, err)) return false;
             if (!dense_out(il, S, out + (size_t) s0 * kAttnEmbd, stream, err)) return false;
+            if (after && !after(out + (size_t) s0 * kAttnEmbd, S)) {
+                err = "deepseek41: the other card does not take part in the attention's rows";
+                return false;
+            }
         }
         return true;
     }
@@ -319,12 +323,12 @@ private:
         if (f.S != S) {
             f.S = S;
             int32_t* h = f.host;
-            for (int g = 0; g < kAttnGroups; ++g)
-                for (int t = 0; t < S; ++t) h[(size_t) g * S + t] = t * kAttnGroups + g;
+            for (int g = 0; g < groups_; ++g)
+                for (int t = 0; t < S; ++t) h[(size_t) g * S + t] = t * groups_ + g;
             int32_t* bd = h + (size_t) kAttnGroups * S;
             bd[0] = 0;
             bd[1] = S;
-            for (int g = 0; g <= kAttnGroups; ++g) bd[2 + g] = g * S;
+            for (int g = 0; g <= groups_; ++g) bd[2 + g] = g * S;
             cudaMemcpyAsync(f.dev, h, (size_t) (kAttnGroups * S + 16) * 4, cudaMemcpyHostToDevice, (cudaStream_t) stream);
         }
         wo_ids_ = f.dev;
@@ -368,9 +372,9 @@ private:
         adapt(il, {{At::Kv, kvraw_}, {At::Qa, qr_}}, x, S, stream);
         rms_norm_rows(qr_, (const float*) qan->ptr, kAttnQRank, g_.rms_eps, S, stream);
         mmq::quantize(qr_, nullptr, xq_, qb->type, kAttnQRank, kAttnQRank, S, stream);
-        gemm(qb, kAttnHeads * kAttnHeadDim, kAttnQRank, xq_, S, q_, stream);
+        gemm(qb, heads_ * kAttnHeadDim, kAttnQRank, xq_, S, q_, stream);
         adapt(il, {{At::Qb, q_}}, qr_, S, stream);
-        rope_rows(q_, S * kAttnHeads, kAttnHeadDim, kAttnHeads, slots_[slot_].d_pos + s0, c_.rope[g_.compress_ratio[(size_t) il] ? 1 : 0],
+        rope_rows(q_, S * heads_, kAttnHeadDim, heads_, slots_[slot_].d_pos + s0, c_.rope[g_.compress_ratio[(size_t) il] ? 1 : 0],
                   false, stream);
         return true;
     }
@@ -383,24 +387,24 @@ private:
             return false;
         }
         // wo_a is block-diagonal: group g multiplies column g of every token's [8][4096] attention row
-        mmq::quantize(attn_, wo_ids_, xq_, oa->type, kAttnGroupIn, kAttnGroupIn, (int64_t) kAttnGroups * S, stream);
+        mmq::quantize(attn_, wo_ids_, xq_, oa->type, kAttnGroupIn, kAttnGroupIn, (int64_t) groups_ * S, stream);
         mmq::Product p;
         p.w = oa->ptr;
         p.type = oa->type;
         p.w_rows = kAttnOutRank;
         p.w_cols = kAttnGroupIn;
         p.expert_bytes = mmq::matrix_bytes(oa->type, kAttnOutRank, kAttnGroupIn);
-        p.n = kAttnGroups;
+        p.n = groups_;
         p.xq = xq_;
         p.bounds = bounds_ + 2;
         p.ids = wo_ids_;
-        p.total_rows = (int64_t) kAttnGroups * S;
+        p.total_rows = (int64_t) groups_ * S;
         p.max_rows = S;
         p.dst = oa_;
         p.ld_dst = kAttnOutRank;
         ctx_.run(p, stream);
-        mmq::quantize(oa_, nullptr, xq_, ob->type, kAttnGroups * kAttnOutRank, kAttnGroups * kAttnOutRank, S, stream);
-        gemm(ob, kAttnEmbd, kAttnGroups * kAttnOutRank, xq_, S, out, stream);
+        mmq::quantize(oa_, nullptr, xq_, ob->type, groups_ * kAttnOutRank, groups_ * kAttnOutRank, S, stream);
+        gemm(ob, kAttnEmbd, groups_ * kAttnOutRank, xq_, S, out, stream);
         adapt(il, {{At::Out, out}}, oa_, S, stream);
         adapt(il, {{At::OutAfter, out}}, out, S, stream);
         return true;
@@ -500,7 +504,8 @@ private:
         for (int l0 = 0; l0 < S; l0 += sub_) {
             MqaArgs a;
             a.n_tokens = std::min(sub_, S - l0);
-            a.q = q_ + (size_t) l0 * kAttnHeads * kAttnHeadDim;
+            a.heads = heads_;
+            a.q = q_ + (size_t) l0 * heads_ * kAttnHeadDim;
             a.win = stage_;
             a.win_type = c_.format == CacheFormat::Fp8 ? LatentType::Fp8 : LatentType::F16;
             a.win_cap = stage_slots(sub_);
@@ -513,10 +518,10 @@ private:
                 a.n_sel = sel;
                 a.comp_limit = d_lim + l0;
             }
-            a.sinks = (const float*) sk->ptr;
+            a.sinks = (const float*) sk->ptr + m_.part().head0();
             a.pos = d_pos + l0;
             a.rope = c_.rope[kind];
-            a.out = attn_ + (size_t) l0 * kAttnHeads * kAttnHeadDim;
+            a.out = attn_ + (size_t) l0 * heads_ * kAttnHeadDim;
             sparse_mqa_tc(a, mws_, stream);
         }
         return true;
@@ -537,6 +542,7 @@ private:
     AttnCaches c_;
     int dev_ = 0;
     int cap_, sub_, max_pos_;
+    const int heads_ = m_.part().heads(), groups_ = m_.part().groups();   // lab: LAB_TENSOR: this card's half
     ChunkSlot slots_[2];
     int slot_ = 0;
     size_t part_ = 0;   // lab: whose rows the next calls are for, and where they begin in the chunk

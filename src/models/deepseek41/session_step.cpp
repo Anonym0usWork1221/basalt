@@ -3,6 +3,8 @@
 #include "models/deepseek41/session_internal.hpp"
 #include "basalt/kernels/pdl.hpp"
 
+#include <array>
+#include <cstdlib>
 #include <cstring>
 
 namespace basalt::models::deepseek41 {
@@ -45,23 +47,33 @@ void Session::finish_read(ngram::PleReader::Ticket& t) {
 }
 
 // Layer k's Engram rows of the window's `T` rows: both reads landed, dequantized into the mapped rows.
-bool Session::engram_rows_of(size_t k, int T, std::string& err) {
+bool Session::engram_rows_of(size_t k, int T, std::string& err, float* to) {
     const EngramInfo& en = m_.pack().engram;
     for (ngram::PleReader::Ticket& t : eread_[k]) {
         if (t.id && !m_.engram_reader().collect(t, err)) return false;
         t = {};
     }
     for (int r = 0; r < en.hash.n_cols() * T; ++r)
-        engram_row_f32(en.type, en.row_values, eraw_[k].data() + (size_t) r * en.row_bytes, erow_h_[k] + (size_t) r * 256);
+        engram_row_f32(en.type, en.row_values, eraw_[k].data() + (size_t) r * en.row_bytes, (to != nullptr ? to : erow_h_[k]) + (size_t) r * 256);
     return true;
 }
 
 // Their projection by layer il's Engram matrix into `ekv`: the mapped rows `erow` and its scratch `q8`, all on the
 // card current (in a batch, resolved from the session that owns this layer's rows).
-bool Session::engram_project_of(int il, int T, void* s, float* erow, void* q8, float* ekv) {
+bool Session::engram_project_of(int il, int T, void* s, float* erow, void* q8, float* ekv, int group) {
     const DevTensor* kvw = m_.tensor(il, "engram_kv.weight");
     if (!kvw) return false;
     const int n_cols = m_.pack().engram.hash.n_cols();
+    if (halves_ != nullptr && T <= kHalvesRows) {   // lab: LAB_TENSOR: each card makes half of the outputs (157 MB to read for all), and they cross beside the layer's experts
+        const std::vector<int>& el = m_.pack().engram.layers;
+        const int place = (int) (std::find(el.begin(), el.end(), il) - el.begin());
+        DevTensor part = *kvw;
+        part.ptr = (uint8_t*) kvw->ptr + (size_t) m_.part().rank * (size_t) (kvw->bytes / 2);
+        float* const half = halves_ + (size_t) place * kHalvesRows * kHalvesWidth;
+        dense_f32(part, erow, q8, half, n_cols * 256, kHalvesWidth, T, s);
+        tensor_halves(half, ekv, T, place + group * (int) el.size(), m_.pair()->link(m_.part().rank), s);
+        return true;
+    }
     dense_f32(*kvw, erow, q8, ekv, n_cols * 256, (int) (5 * g_.n_embd), T, s);
     op_[(size_t) m_.card_of(il)]->adapt_chunk(il, At::Engram, erow, ekv, T, s);
     return true;
@@ -106,10 +118,10 @@ void Session::drop_row0() {
 
 // The layer's work up to the router and the expert inputs' copy to the host, optionally behind the previous
 // layer's tail. Everything here is capturable: positions are read from device memory.
-bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool with_prev_tail, int T) {
+bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool with_prev_tail, int T, const model::BatchView* v) {
     const size_t n = (size_t) g_.n_embd;
     if (with_prev_tail && !enqueue_tail(il - 1, pos, st, T)) return false;
-    if (with_prev_tail && engram_ahead(il)) {
+    if (with_prev_tail && v == nullptr && engram_ahead(il)) {
         const std::vector<int>& el = m_.pack().engram.layers;
         for (size_t k = 0; k < el.size(); ++k) {
             if (el[k] != il) continue;
@@ -122,7 +134,8 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     }
     if (drafter_) {
         const int slot = drafter_->feature_slot(il);
-        if (slot >= 0) dspark_hc_mean(x_, T, (int) n, dfeat_ + (size_t) slot * n, drafter_->feature_floats(), st);
+        if (slot >= 0 && v != nullptr) batch_taps(*v, slot, st);
+        else if (slot >= 0) dspark_hc_mean(x_, T, (int) n, dfeat_ + (size_t) slot * n, drafter_->feature_floats(), st);
     }
     const float* pre_prev = il > 0 ? coef_f_[(il - 1) & 1] : nullptr;
     float* coef_f = coef_f_[il & 1];
@@ -163,9 +176,11 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
         DS_CUDA(cudaEventRecord(mix_ev_[1], mix_st_));
     }
     dump("hc_attn_pre", il, pos, cur_, n * sizeof(float));
-    if (T == 1 && !one_row_half(T) ? !ops_->attention(il, pos, token, normed_, attn_out_, st, err_)
-               : !ops_->attention_window(il, T, normed_, attn_out_, st, err_))
+    if (v != nullptr ? !batch_attention(*v, il, st)
+        : alone(T)   ? !ops_->attention(il, pos, token, normed_, attn_out_, st, err_)
+                     : !ops_->attention_window(il, T, normed_, attn_out_, st, err_))
         return false;
+    sum_up(attn_out_, T, st, il, false);
     dump("attn_out", il, pos, attn_out_, n * sizeof(float));
     DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[1], 0));
     hc_post(attn_out_, x_, coef_a_, kHcCoef, T, (int) n, x2_, st);
@@ -185,33 +200,72 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
                     dump_dir_.empty() ? nullptr : cur_, normed_, st);
     dump("hc_ffn_pre", il, pos, cur_, n * sizeof(float));
     // the routed experts' rows go out beside the router; the ids follow both
+    const bool beside = shared_beside(), names = beside && name_st_ != nullptr && names_next(il);
     {
         const kernels::PdlScope pdl_off(false);
         DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
         DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
+        if (names) DS_CUDA(cudaStreamWaitEvent(name_st_, row_ev_[0], 0));
         if (!ops_->stage_rows(T, normed_, row_st_, err_)) return false;
         DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
     }
-    route_tokens(m_, il, normed_, wf(il, "exp_probs_b.bias"), T, ra, rlogits_, ids_, rw_, st);
+    // lab: LAB_TENSOR: the shared expert asks for no routing: it begins with the norm, beside the router and the small kernels that follow it one by one
+    if (names) {   // lab: LAB_WARM: the next layer's first choices that only RAM holds: the processor reads them into its cache while it has nothing else to do
+        static const auto names_drive = [](int far) {   // LAB_NAMES_DRIVE=x[:y]: those of the next layer (y: of the one behind it) that only the drive holds and that would weigh this part or more: they are read at once
+            static const std::array<float, 2> v = [] { std::array<float, 2> o{}; if (const char* e = std::getenv("LAB_NAMES_DRIVE")) { char* end = nullptr; o[0] = std::strtof(e, &end); o[1] = *end == ':' ? std::strtof(end + 1, nullptr) : o[0]; } return o; }();
+            return v[(size_t) far];
+        };
+        const kernels::PdlScope pdl_off(false);
+        if (const Names8* const eight = m_.names8(il)) eight->logits(normed_, T, nlogits_, name_st_);
+        else router_logits_bf16(normed_, m_.early_gate(il), T, ra, nlogits_, name_st_);
+        kernels::route_wants(nlogits_, wf(il + 1, "exp_probs_b.bias"), lossy_ ? lossy_->held_tabs(il + 1 - m_.tier_lo(card_)) : kernels::ResidentTabs{}, T, g_.n_expert, LayerOps::kEarlyIds,
+                             (int32_t*) ops_->early_out(il), name_st_, lossy_ != nullptr, 0.0f, g_.n_used, names_drive(0));
+        if (const Names8* const far = m_.names_far(il)) {   // LAB_NAMES: the layer behind the next as well
+            far->logits(normed_, T, nlogits_, name_st_);
+            kernels::route_wants(nlogits_, wf(il + 2, "exp_probs_b.bias"), lossy_ ? lossy_->held_tabs(il + 2 - m_.tier_lo(card_)) : kernels::ResidentTabs{}, T, g_.n_expert, LayerOps::kEarlyIds,
+                                 (int32_t*) ops_->early_out(il) + LayerOps::kEarlyFar, name_st_, lossy_ != nullptr, 0.0f, g_.n_used, names_drive(1));
+        }
+        DS_CUDA(cudaEventRecord(name_ev_, name_st_));
+    }
+    if (beside) {
+        const kernels::PdlScope pdl_branch(true, true);
+        if (alone(T) ? !ops_->shared_expert(il, normed_, sh_out_, row_st_, err_) : !ops_->shared_expert_window(il, T, normed_, sh_out_, row_st_, err_)) return false;
+        DS_CUDA(cudaEventRecord(row_ev_[0], row_st_));
+    }
     const bool learns = lossy_ && lossy_->learning();   // lab
     const bool by_weight = lossy_ && lossy_->route_tail_skip() > 0 && ra.held.wait > 0.0f;   // lab: LAB_WAIT
     const bool chosen = learns && by_weight && ra.prior == 0.0f && T * g_.n_used <= kernels::kRouteByWeightMax;   // the wishes are the router's own ids
-    if (learns && !chosen)
-        kernels::route_wants(rlogits_, wf(il, "exp_probs_b.bias"), ra.held, T, g_.n_expert, g_.n_used, ops_->wants_out(), st);
-    if (by_weight)
-        kernels::route_by_weight(ids_, rw_, ra.held, T * g_.n_used, g_.n_used, g_.n_expert, lossy_->route_counts(), st, chosen ? ops_->wants_out() : nullptr);
-    else if (lossy_ && lossy_->route_tail_skip() > 0)
-        kernels::route_tail_skip(ids_, rw_, ra.held, T * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
-                                 lossy_->route_counts(), st, lossy_->route_file_frac());
-    dump("ffn_moe_logits", il, pos, rlogits_, (size_t) g_.n_expert * sizeof(float));
-    dump("ffn_moe_topk", il, pos, ids_, (size_t) g_.n_used * sizeof(int32_t));
-    dump("ffn_moe_weights_scaled", il, pos, rw_, (size_t) g_.n_used * sizeof(float));
-    DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
-    ops_->stage_routes(T, ids_, rw_, st);
+    // lab: LAB_TENSOR: behind the scores one kernel does what five small ones did one after the other: the host has the choices some 9 us earlier, in every layer
+    const LayerOps::RoutesOut to = ops_->routes_out();
+    if (tp_ != nullptr && chosen && decide_turn_ != nullptr && to.ids != nullptr && dump_dir_.empty() && T * g_.n_used <= kernels::kRouteDecideMax) {
+        const DevTensor& gate = *m_.tensor(il, "ffn_gate_inp.weight");
+        if (gate.type == 30) router_logits_bf16(normed_, (const uint16_t*) gate.ptr, T, ra, rlogits_, st);
+        else kernels::router_logits(normed_, (const float*) gate.ptr, T, ra, rlogits_, st);
+        DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));   // the host reads the rows once it sees the choices
+        kernels::RouteDecide d;
+        d.ids = ids_, d.w = rw_, d.layer = il, d.rank = m_.part().rank, d.tail_rank = lossy_->route_tail_skip(), d.counts = lossy_->route_counts(), d.wants = ops_->wants_out(), d.to_ids = to.ids, d.to_w = to.w, d.turn = decide_turn_;
+        kernels::route_decide(rlogits_, wf(il, "exp_probs_b.bias"), T, ra, d, st);
+    } else {
+        route_tokens(m_, il, normed_, wf(il, "exp_probs_b.bias"), T, ra, rlogits_, ids_, rw_, st);
+        if (tp_ != nullptr) keep_own(ids_, T * g_.n_used, il, m_.part().rank, st);
+        if (learns && !chosen)
+            kernels::route_wants(rlogits_, wf(il, "exp_probs_b.bias"), ra.held, T, g_.n_expert, g_.n_used, ops_->wants_out(), st);
+        if (by_weight)
+            kernels::route_by_weight(ids_, rw_, ra.held, T * g_.n_used, g_.n_used, g_.n_expert, lossy_->route_counts(), st, chosen ? ops_->wants_out() : nullptr);
+        else if (lossy_ && lossy_->route_tail_skip() > 0)
+            kernels::route_tail_skip(ids_, rw_, ra.held, T * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
+                                     lossy_->route_counts(), st, lossy_->route_file_frac());
+        dump("ffn_moe_logits", il, pos, rlogits_, (size_t) g_.n_expert * sizeof(float));
+        dump("ffn_moe_topk", il, pos, ids_, (size_t) g_.n_used * sizeof(int32_t));
+        dump("ffn_moe_weights_scaled", il, pos, rw_, (size_t) g_.n_used * sizeof(float));
+        DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
+        ops_->stage_routes(T, ids_, rw_, st);
+    }
+    if (beside && !mark_routed(il)) return false;
     bool named = false;
     if (const uint16_t* gate = m_.early_gate(il); gate != nullptr && ops_->early_out(il) != nullptr) {   // lab: which experts will a later layer ask for?
         if (core::ExpertTier::lab_warm() > 0) {   // LAB_WARM: the next layer's first choices that RAM holds, named beside the shared expert
-            if (names_next(il)) {
+            if (names_next(il) && !names) {
                 const kernels::PdlScope pdl_off(false);
                 DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
                 DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
@@ -229,8 +283,37 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
     // it needs no routing: it runs while the host finds the routed experts' places
     if (!fused_) return true;
-    if (T == 1 && !one_row_half(T) ? !ops_->shared_expert(il, normed_, sh_out_, st, err_) : !ops_->shared_expert_window(il, T, normed_, sh_out_, st, err_)) return false;
+    if (beside) {
+        if (names) DS_CUDA(cudaStreamWaitEvent(stream_, name_ev_, 0));
+        DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[0], 0));
+        return true;
+    }
+    if (alone(T) ? !ops_->shared_expert(il, normed_, sh_out_, st, err_) : !ops_->shared_expert_window(il, T, normed_, sh_out_, st, err_)) return false;
     if (named) DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
+    return true;
+}
+
+bool Session::shared_beside() const {
+    return tp_ != nullptr && fused_;
+}
+
+// The event behind what the stream holds up to here; in a capture a node of the graph that nothing later waits for.
+bool Session::mark_routed(int il) {
+    cudaEvent_t& ev = routed_ev_[il & 1];
+    if (ev == nullptr) DS_CUDA(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+    cudaStreamCaptureStatus s = cudaStreamCaptureStatusNone;
+    cudaGraph_t g = nullptr;
+    const cudaGraphNode_t* deps = nullptr;
+    const cudaGraphEdgeData* edges = nullptr;
+    size_t n = 0;
+    DS_CUDA(cudaStreamGetCaptureInfo(stream_, &s, nullptr, &g, &deps, &edges, &n));
+    if (s != cudaStreamCaptureStatusActive) {
+        DS_CUDA(cudaEventRecord(ev, stream_));
+        return true;
+    }
+    const std::vector<cudaGraphNode_t> from(deps, deps + n);
+    cudaGraphNode_t node = nullptr;
+    DS_CUDA(cudaGraphAddEventRecordNode(&node, g, from.data(), n, ev));
     return true;
 }
 
@@ -244,6 +327,7 @@ bool Session::enqueue_tail(int il, int64_t pos, void* st, int T) {
         dump("ffn_shexp", il, pos, sh_out_, n * sizeof(float));
         add(moe_out_, sh_out_, ffn_sum_, (int) n, st);
     }
+    sum_up(ffn_sum_, T, st, il, true);
     hc_post(ffn_sum_, x2_, coef_f_[il & 1], kHcCoef, T, (int) n, x_, st);
     ops_->adapt_window(il, At::Stream, x_, x_, T, st);
     dump("l_out", il, pos, x_, 4 * n * sizeof(float));
@@ -252,7 +336,7 @@ bool Session::enqueue_tail(int il, int64_t pos, void* st, int T) {
 
 // lab: LAB_WARM: does layer il's head name the experts the next layer will want?
 bool Session::names_next(int il) const {
-    return core::ExpertTier::lab_warm() > 0 && fused_ && il + 1 < g_.n_layers && m_.card_of(il + 1) == m_.card_of(il) && m_.early_gate(il) != nullptr && ops_->early_out(il) != nullptr;
+    return core::ExpertTier::lab_warm() > 0 && fused_ && il + 1 < g_.n_layers && m_.card_of(il + 1) == m_.card_of(il) && (m_.early_gate(il) != nullptr || m_.names8(il) != nullptr) && ops_->early_out(il) != nullptr;
 }
 
 cudaGraphExec_t& Session::head_graph(int il, bool with_prev_tail, int T) {
@@ -307,17 +391,18 @@ void Session::take_before() {
         basalt::log::info("basalt deepseek41", "lab before the step: asked %ld times; %.1f names, %.2f of them not at hand, %.2f reads begun a time", before_n_[0], (double) before_n_[1] / before_n_[0], (double) before_n_[2] / before_n_[0], (double) before_n_[3] / before_n_[0]);
 }
 
-// lab: LAB_FORESEE: at layer k's experts the learned map is asked for the later layers' heavy ones; when its names are here, those that nobody holds are read, at most 8 a window (Foresee::kReads),
+// lab: LAB_FORESEE: at layer k's experts the learned map is asked for the later layers' heavy ones; when its names are here, those that nobody holds are read, at most LAB_FORESEE_MOST (8) a window,
 // the best scored ones, the nearest layer first. They come behind every read a layer waits for (LabQueueReads::Job::patient).
 bool Session::foresee(int il, int T, void* stream) {
     if (m_.see() == nullptr || !lossy_ || T > kMaxT) return true;
     if (half_ == Half::Whole) take_before();
     else if (half_ == Half::Second) take_sent(il);
-    std::vector<Foresee::Name> sent;   // LAB_PAIR: for the other card, whose store is the other thread's
+    std::vector<Foresee::Name> sent;   // for the other card, whose store is the other thread's
     for (const SeeShared::Rows& r : m_.see()->kept)
         if (il == r.layer && T <= SeeShared::kRows) DS_CUDA(cudaMemcpyAsync(r.at, normed_, (size_t) T * g_.n_embd * sizeof(float), cudaMemcpyDeviceToHost, (cudaStream_t) stream));
     std::string err;
     core::ExpertTier* tier[2] = {nullptr, nullptr};
+    static const int most = [] { const char* v = std::getenv("LAB_FORESEE_MOST"); return v != nullptr ? std::clamp(std::atoi(v), 1, 32) : 8; }();
     for (const auto& see : m_.see()->maps) {
         if (half_ != Half::Whole && m_.card_of(see->layer()) != card_) continue;
         if (il == see->layer()) {
@@ -330,26 +415,27 @@ bool Session::foresee(int il, int T, void* stream) {
         if (n < 0) continue;
         seen_[1] += n, seen_[5] += il > see->layer() + 4;
         if (tier[0] == nullptr) tier[0] = op_[0]->expert_tier(err), tier[1] = nc_ > 1 ? op_[1]->expert_tier(err) : nullptr;
-        std::vector<int32_t> pick;
-        for (int i = 0; i < n && (int) pick.size() < Foresee::kReads; ++i) {
+        int32_t pick[32];
+        int k = 0;
+        for (int i = 0; i < n && k < most; ++i) {
             const int l = names[i].id / g_.n_expert, e = names[i].id % g_.n_expert, c = m_.card_of(l);
             if (half_ == Half::First && c != card_) {
                 sent.push_back(names[i]);
                 continue;
             }
-            if (l <= il || tier[c] == nullptr) continue;
+            if (l <= il || tier[c] == nullptr || !m_.part().owns(l, e)) continue;
             if (tier[c]->at_hand_or_coming(l - m_.tier_lo(c), e)) {
                 tier[c]->keep_for_now(l - m_.tier_lo(c), e, c != card_);
                 continue;
             }
-            if (l > il + 1) pick.push_back(names[i].id);
+            if (l > il + 1) pick[k++] = names[i].id;
         }
-        seen_[2] += (long) pick.size();
-        std::sort(pick.begin(), pick.end());
-        for (const int32_t id : pick) {
-            const int l = id / g_.n_expert, c = m_.card_of(l);
+        seen_[2] += k;
+        std::sort(pick, pick + k);
+        for (int i = 0; i < k; ++i) {
+            const int l = pick[i] / g_.n_expert, c = m_.card_of(l);
             ToCard there(*this, c);
-            const bool begun = tier[c]->early(l - m_.tier_lo(c), id % g_.n_expert, nullptr, 0, c != 0 && card_ == 0 ? 1 : 2);   // 1: the second card's part of the window is still to come
+            const bool begun = tier[c]->early(l - m_.tier_lo(c), pick[i] % g_.n_expert, nullptr, 0, c != 0 && card_ == 0 ? 1 : 2);   // 1: the second card's part of the window is still to come
             seen_[3] += begun, seen_[4] += begun && c == 0;
         }
     }
@@ -414,7 +500,13 @@ bool Session::step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, cons
 bool Session::step(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, std::string& err) {
     err_.clear();
     kv_valid_ = std::min(kv_valid_, pos);
+    if (mate_ != nullptr) {
+        head_share_ = m_.head_divided() && T <= kScanCols && (want_out || next != nullptr || logits_out != nullptr);   // lab: LAB_TENSOR_HEAD
+        head_share_ = head_share_ && can_use_vhead(T, logits_out != nullptr);
+        lead_step(tokens, T, pos);
+    }
     bool ok = flush_features(pos, err_) && step_impl(tokens, T, pos, want_out, next, logits_out);
+    ok = together(ok, err_);
     if (ok) kv_valid_ = (int64_t) hist_.size();
     if (ok && drafter_) {
         feat_pos0_ = pos;
@@ -434,6 +526,14 @@ bool Session::step(const int32_t* tokens, int T, int64_t pos, bool want_out, int
         err = err_.empty() ? "deepseek41: step failed" : err_;
     }
     return ok;
+}
+
+// lab: LAB_TENSOR_HEAD: the second half of the output table for this window's rows, which both cards hold: its approximate logits go to the first card while they are made.
+void Session::share_head(int T, void* st) {
+    const kernels::PdlScope pdl_head(true, true);
+    hc_pre_rms_norm(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, (const float*) m_.tensor("output_norm.weight")->ptr, T, (int) g_.n_embd, g_.rms_eps, nullptr, normed_, st);
+    kernels::native_quantize_q8_1(normed_, head_q8_, (int) g_.n_embd, T, st);
+    m_.divided_head(head_q8_, nullptr, T, kScanModel, m_.vhead_ws(), st);
 }
 
 // Rows of a window past `pos` were not accepted: the compressor state keeps only the ones before it. A later position
@@ -536,6 +636,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
 
     const int32_t token = tokens[0];
     bool tail_pending = false, went = false;   // went: the layer's head is out already, behind the last layer's sum
+    uint32_t projected = 0;   // the Engram layers whose projection is out before its layer comes
     std::string err;
 
     // A layer's rows are dequantized into mapped memory that its projection reads, so no copy waits behind the
@@ -546,7 +647,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
 
     // not with STQ experts: they read their rows from normed_, which the layers of the look ahead write
     const bool stq = std::any_of(m_.pack().experts.begin(), m_.pack().experts.end(), [](const ExpertLayer& e) { return layer_is_exl3(e); });
-    const bool ghost = core::ExpertTier::lab_ghost() && T <= kMaxT && graphs && !stq;
+    const bool ghost = core::ExpertTier::lab_ghost() && T <= kMaxT && graphs && !stq && tp_ == nullptr;
     ghost_pos_ = pos, ghost_token_ = token, ghost_T_ = T;
     const auto hand_ghost = [&] {
         LayerOps::Ghost& g = ghost_[card_];
@@ -559,7 +660,8 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     int planned = 0;
     for (int c = card_lo; c < card_hi; ++c) {   // lab: LAB_PLAN
         ToCard there(*this, c);
-        const bool plan = core::ExpertTier::lab_plan() && graphs && T > 1 && T * g_.n_used <= CardPlan::kMax && lossy_ && lossy_->card_addrs(0) != nullptr && !lossy_->waits_for_reads() && adapter_ < 0;   // (an adapter's steps go by the host's plan)
+        const bool plan = core::ExpertTier::lab_plan() && graphs && !alone(T) && T * g_.n_used <= CardPlan::kMax && lossy_ && lossy_->card_addrs(0) != nullptr && !lossy_->waits_for_reads() && adapter_ < 0;   // (an adapter's steps go by the host's plan)
+        if (tp_ != nullptr) ops_->warm_ready();
         ops_->set_plan(plan ? ids_ : nullptr);
         ops_->set_two_windows(false);
         if (lossy_) lossy_->set_published(plan);
@@ -650,10 +752,13 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
                 }
             }
             size_t deferred_eng = en.layers.size();
+            if (tp_ != nullptr && half == Half::Whole && !en.layers.empty() && il >= en.layers[efirst_])   // lab: LAB_TENSOR: a later Engram layer's projection (157 MB to read) as soon as its rows are there, while this layer waits for the processor
+                for (size_t k = 0; k < en.layers.size() && deferred_eng == en.layers.size(); ++k)
+                    if (en.layers[k] > il + 1 && !(projected >> k & 1u) && engram_ahead(en.layers[k]) && engram_ready(k)) deferred_eng = k, projected |= 1u << k;
             if (half == Half::Whole || il + 1 < il_end) {
                 ToCard ahead(*this, m_.card_of(il + 1));   // the projection's rows, scratch and wait stand on the card that runs the layer
                 for (size_t k = 0; k < en.layers.size(); ++k) {
-                    if (en.layers[k] != il + 1 || !engram_ahead(il + 1)) continue;
+                    if (en.layers[k] != il + 1 || !engram_ahead(il + 1) || (projected >> k & 1u)) continue;
                     if (il == 0 && !engram_ready(k)) {
                         // Layer 1's SSD reads may still be in flight: avoid blocking layer 0's MoE dispatch; collect
                         // and launch the projection on eng_st_ once layer 0's GPU/peer/CPU experts are already running.
@@ -678,7 +783,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
                 std::string* err;
                 bool ran;
                 bool failed;
-            } def_eng{this, deferred_eng, il + 1, T, &err, false, false};
+            } def_eng{this, deferred_eng, deferred_eng < en.layers.size() ? en.layers[deferred_eng] : il + 1, T, &err, false, false};
             const auto run_deferred = [](void* ctx) -> bool {
                 auto* d = static_cast<DeferredEngram*>(ctx);
                 d->ran = true;
@@ -709,7 +814,8 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
                 ops_->set_next_head([](void* c) { auto* h = static_cast<Next*>(c); return *h->went = h->self->run_head(h->il, h->pos, h->token, true, h->T); }, &next_layer);
             if (names_next(il)) ops_->set_named();
             ops_->set_staged_act(normed_);
-            const bool routed_ok = T == 1 && !one_row_half(T) ? ops_->routed_and_shared_staged(il, normed_, ids_, rw_, ffn_sum_, sh_out_, st, err_)
+            ops_->set_routed(shared_beside() ? routed_ev_[il & 1] : nullptr);
+            const bool routed_ok = alone(T) ? ops_->routed_and_shared_staged(il, normed_, ids_, rw_, ffn_sum_, sh_out_, st, err_)
                                           : ops_->routed_shared_window(il, T, rw_, ffn_sum_, sh_out_, st, err_);
             ops_->set_routed_overlap(nullptr, nullptr);
             ops_->set_next_head(nullptr, nullptr);
@@ -733,7 +839,13 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         }
     } lab_ends{lab, lab_in, lab_out};
     if (tail_pending && !run_tail(g_.n_layers - 1, pos, T)) return false;
+    if (static const bool mem = std::getenv("LAB_MEM") != nullptr; mem) {
+        static int windows[2] = {};
+        const int n = ++windows[m_.part().rank & 1];
+        if (n == 1 || n == 5 || n == 20 || n == 100 || n % 500 == 0) lab_mem(("window " + std::to_string(n)).c_str());
+    }
     if (!want_out && !next && !logits_out) {
+        if (head_share_ && mate_ == nullptr) share_head(T, st);
         for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
         for (int c = 0; c < nc_; ++c) DS_CUDA(core::window_sync::host_sync(stream_on(c)));
         return true;
@@ -751,11 +863,14 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         if (!head || !head->ptr) return fail("deepseek41: missing output.weight");
         if (can_use_vhead(T, logits_out != nullptr)) {
             kernels::native_quantize_q8_1(normed_, head_q8_, (int) n, T, st);
-            kernels::q6k_vhead(m_.vhead_proxy(), head->ptr, head_q8_, logits_, (int) n, g_.n_vocab, T, m_.vhead_ws(),
-                               st);
+            if (head_share_) {   // LAB_TENSOR_HEAD: each card looks through half of the table; the exact pass is this one's alone
+                m_.divided_head(head_q8_, logits_, T, kScanModel, m_.vhead_ws(), st);
+            } else kernels::q6k_vhead(m_.vhead_proxy(), head->ptr, head_q8_, logits_, (int) n, g_.n_vocab, T, m_.vhead_ws(), st);
             head_vstate_.record(true, T);
+            ++head_looks_[0];
         } else {
             dense_f32(*head, normed_, q8_, logits_, (int) n, g_.n_vocab, T, st);
+            ++head_looks_[1];
             head_vstate_.record(false, T);
         }
     }

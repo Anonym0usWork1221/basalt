@@ -11,6 +11,7 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/elastic_kv.hpp"
 #include "basalt/core/head_draws.hpp"
+#include "basalt/core/lab_clock.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
@@ -82,11 +83,13 @@ struct WindowRows {
     std::vector<void*> dev_allocs, host_allocs;
     float *x = nullptr, *x2 = nullptr, *cur = nullptr, *normed = nullptr, *attn_out = nullptr, *moe_out = nullptr,
           *sh_out = nullptr, *ffn_sum = nullptr, *coef_a = nullptr, *coef_f[2] = {nullptr, nullptr}, *hc_ws = nullptr,
-          *rlogits = nullptr, *rw = nullptr, *blogits = nullptr, *lp_buf = nullptr;
+          *rlogits = nullptr, *nlogits = nullptr, *rw = nullptr, *blogits = nullptr, *lp_buf = nullptr;
     int32_t *ids = nullptr, *am_dev = nullptr;
     void *am_ws = nullptr, *q8 = nullptr;
     std::vector<float*> ekv;
     std::vector<void*> eq8;
+    float *table_h = nullptr, *table_d = nullptr;   // lab: LAB_TENSOR_BATCH: [n-gram layer][rows][columns]: the word table's rows of a window of several chats, page-locked, as the host and the card see them
+    std::vector<uint64_t> ran;                      // ... the kinds of such windows that went through once
     // host, on the first card's: the drafter's feature rows on their way to it
     float *h_feat = nullptr, *h_dfeat = nullptr;
     // The split hand-off's two slots, on the first card's: device memory where the head card reads it directly, else
@@ -121,7 +124,7 @@ using namespace session_detail;
 
 class Session final : public model::BatchSession {
 public:
-    explicit Session(DsModel& m) : m_(m), g_(m.geo()) {}
+    explicit Session(DsModel& m) : tp_(m.pair() != nullptr ? &m.pair()->sync(m.part().rank) : nullptr), m_(m), g_(m.geo()) {}
     // session.cpp
     ~Session() override;
     void free_card(int c);
@@ -181,8 +184,11 @@ public:
     bool grows_alone(int64_t positions) const override { return pairs() && (positions > op_[0]->backed_positions() || positions > op_[(size_t) head_]->backed_positions()); }
     /// lab: LAB_WAIT_START: how long the rows of the next window wait for missing experts, on the cards from `lo` to `hi`. Bit r: row r waits for all of them; `pos`: the window's first position.
     void set_care(uint32_t rows, int64_t pos, int lo = 0, int hi = 2);
-    void batch_care(const model::BatchView& v);   ///< the same for a window that several chats share
+    struct Care;
+    std::optional<Care> batch_care(const model::BatchView& v);   ///< the same for a window that several chats share, on the cards whose rules are on
     static const std::vector<std::pair<float, int>>& wait_start();
+    /// lab: how the drafter draws the guesses behind the anchor at `pos` for a request with `p`, in `dm`; null: its best tokens.
+    const DsparkDrawMeta* draft_draw(const kernels::SamplerParams& p, int64_t pos, DsparkDrawMeta& dm) const;
     int64_t reply_from_ = -1;     ///< where the reply began: the first window behind a prompt
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
@@ -191,7 +197,7 @@ public:
     bool disk_identity_extra(std::string& out) const override {
         const char *const skip = std::getenv("LAB_PROMPT_SKIP"), *const start = std::getenv("LAB_PROMPT_START");
         const auto part = [](const char* v) { return v != nullptr && std::atof(v) > 0 ? std::string(v) : std::string("whole"); };
-        out = "prompts " + part(skip) + " start " + part(start != nullptr ? start : skip);
+        out = "prompts " + part(skip) + " start " + part(start != nullptr ? start : skip) + (tp_ != nullptr ? " tensor" : "");
         return true;
     }
     size_t running_bytes() const override;
@@ -218,7 +224,7 @@ public:
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     std::string info_words() const override;
     size_t cells_bytes(int64_t positions) const override;
-    bool copies_cells() const override { return m_.single_gpu() && m_.sessions() > 1; }
+    bool copies_cells() const override { return m_.single_gpu() && m_.sessions() > 1 && tp_ == nullptr; }
     bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
     model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
     void cells_restored(int64_t positions);
@@ -253,16 +259,17 @@ public:
     // second cards' shares with the windows, so every chunk reads on the serving thread and the windows run between chunks.
     // While no other slot is decoding, keep the wider kHomeChunk grid (8192) so solo reads on slots >= 1 do not stream
     // RAM experts twice as often while still honouring BYIELD boundaries.
+    int prompt_chunk_most() const { return prefillp::max_chunk(nc_ > 1 || m_.part().on()); }   // lab: LAB_MAX_CHUNK
     int prefill_window_rows() const override { return prefillp::kGridChunk; }
-    int prefill_alone_rows() const override { return prefillp::max_chunk(split_) > prefillp::kMaxChunk ? prefillp::max_chunk(split_) : prefillp::kHomeChunk; }   // lab: LAB_MAX_CHUNK
+    int prefill_alone_rows() const override { return prompt_chunk_most() > prefillp::kMaxChunk ? prompt_chunk_most() : prefillp::kHomeChunk; }   // lab: LAB_MAX_CHUNK
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
     // lab: LAB_GROUP_READ=1: what several slots have yet to read runs as one pass: an expert that more than one of them needs is read once
     bool prefill_groups() const override {
         static const bool on = [] { const char* v = std::getenv("LAB_GROUP_READ"); return v != nullptr && v[0] == '1'; }();
-        return on && m_.sessions() > 1;
+        return on && m_.sessions() > 1 && tp_ == nullptr;   // (LAB_TENSOR reads one prompt at a time)
     }
     model::Result prefill_group(model::ModelSession* const* ss, const model::PrefillRequest* rq, int n) override;
-    void turn_begins() override { reply_from_ = -1; }   // its first tokens wait for their experts again (LAB_WAIT_START)
+    void turn_begins() override { reply_from_ = -1; if (mate_ != nullptr) mate_->reply_from_ = -1; }   // its first tokens wait for their experts again (LAB_WAIT_START)
     int prompt_fold_window() const override { return prefill_groups() ? max_window() : 1; }
     bool prompt_fold_with_company() const override { return true; }
 
@@ -335,10 +342,19 @@ private:
     bool ensure_positions(int64_t positions, std::string& err);
     // session_pair.cpp
     enum class Half { Whole, First, Second };   ///< the layers of both cards, of the first alone (the rows go into a hand-off slot), of the second alone (from there to the picks)
+    struct DrawnPack {
+        int32_t ids[kDsparkBlock];
+        int32_t q_ids[kDsparkBlock * kDsparkQMax];
+        float q_p[kDsparkBlock * kDsparkQMax];
+    };
     Half half_ = Half::Whole;   ///< what step_impl is at
     bool paired_ = false;       ///< lab: LAB_PAIR: its windows are two halves beside another chat's
     /// A half of one row goes the way of a window of several (its kernels are the faster ones); its graphs are its own.
     bool one_row_half(int T) const { return T == 1 && half_ != Half::Whole; }
+    /// A step of one token that goes through the kernels made for one. lab: LAB_TENSOR: it goes as a window of one row, so that the card plans its experts and the shared one runs beside them.
+    bool alone(int T) const {
+        return T == 1 && half_ == Half::Whole && !(tp_ != nullptr && fused_);
+    }
     std::vector<cudaGraphExec_t> half_head_g_, half_tail_g_;   ///< [lossy][layer][with previous tail], [layer]: of one card, the one whose half this session runs
     void half_graphs();   ///< places for the graphs of halves of one row
     void take_sent(int il);
@@ -359,7 +375,11 @@ private:
     // session_decode.cpp
     core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }   // on the head card
     bool can_use_vhead(int ncols, bool want_logits) const;
+    void share_head(int T, void* st);   ///< lab: LAB_TENSOR_HEAD: the second card's half of a window's head
+    bool head_share_ = false;           ///< ... this window's head is divided (the first card decides)
     bool ensure_exact_head(std::string& err);
+    long long head_looks_[3] = {};   ///< lab: windows whose head was the quick one, the whole exact table, and quick ones made again in full
+    bool drawn_buffers(std::string& err);   ///< room for drafts that were drawn
     bool prepare_draw(const model::DecodeRequest& r, std::string& err);
     bool fail(const std::string& s);
     const float* wf(int layer, const char* suffix);
@@ -375,12 +395,12 @@ private:
     void engram_issue_prev(const int32_t* tokens, int n, int64_t pos, int from, int slot, bool first, const int32_t* prev);
     void engram_issue(const int32_t* tokens, int n, int64_t pos, int from, int slot, bool first);
     void finish_read(ngram::PleReader::Ticket& t);
-    bool engram_rows_of(size_t k, int T, std::string& err);
-    bool engram_project_of(int il, int T, void* s, float* erow, void* q8, float* ekv);
+    bool engram_rows_of(size_t k, int T, std::string& err, float* to = nullptr);   ///< `to` (lab): a place of a window of several chats instead of this session's own
+    bool engram_project_of(int il, int T, void* s, float* erow, void* q8, float* ekv, int group = 0);   ///< `group` (lab): which eight rows of such a window
     void prepare_row0(int32_t token, int64_t pos);
     bool take_row0(int32_t token, int64_t pos);
     void drop_row0();
-    bool enqueue_head(int il, int64_t pos, int32_t token, void* st, bool with_prev_tail, int T = 1);
+    bool enqueue_head(int il, int64_t pos, int32_t token, void* st, bool with_prev_tail, int T = 1, const model::BatchView* v = nullptr);   ///< `v` (lab): the rows are several chats' (session_tensor.cpp)
     bool enqueue_tail(int il, int64_t pos, void* st, int T = 1);
 
     // Captures `body` once into a graph and launches it; later calls launch the instance.
@@ -494,17 +514,65 @@ private:
     bool hand_off_rows(int R);
     bool carry_feature_slots(Session& s, int T, int src_card, int dst_card);
 
+    // ---- lab: LAB_TENSOR=1 (tensor_pair.hpp): each card has a model and a session of its own. The first card's leads: what it does to the conversation the second card's does as well, on the pair's thread.
+    friend model::Result prepare_pair(model::ModelSession& lead, model::ModelSession& mate);
+    friend void pair_sessions(model::ModelSession& lead, model::ModelSession& mate);
+    Session* mate_ = nullptr;                ///< the leader's: the other card's session
+    const kernels::TpSync* const tp_;        ///< this card's end of the exchange; null without a pair
+    struct Care {
+        uint32_t rows = 0;
+        float fast = -1.0f, slow = -1.0f;
+    } care_now_;                             ///< the limits the store was given last (ExpertTier::set_care)
+    void care(uint32_t rows, float fast, float slow) {
+        care_now_ = {rows, fast, slow};
+        if (lossy_) lossy_->set_care(rows, fast, slow);
+    }
+    /// Both cards' partial rows [T][n_embd] become their sum on both.
+    void sum_up(float* rows, int T, void* st, int il, bool experts) const {
+        if (tp_ == nullptr) return;
+        tensor_sum(rows, T, (int) g_.n_embd, m_.pair()->link(m_.part().rank), st, experts ? ops_->cache_ahead(il + 1) : ops_->cache_ahead_ffn(il));
+    }
+    /// The other card's session does `f` (returning whether it went well); together() waits for it.
+    template <class F>
+    void also(F f) {
+        if (mate_ != nullptr) m_.pair()->begin([s = mate_, f = std::move(f)]() mutable { return f(*s); });
+    }
+    void lead_step(const int32_t* tokens, int T, int64_t pos);
+    // session_tensor.cpp - lab: LAB_TENSOR_BATCH=1: the windows of several chats as one, on both cards
+    bool batch_attention(const model::BatchView& v, int il, void* st);
+    void batch_taps(const model::BatchView& v, int slot, void* st);
+    bool batch_table(const model::BatchView& v, size_t k, int il, void* st);
+    bool batch_layers_pair(const model::BatchView& v);
+    void batch_head_rows(int R, void* st);
+    bool batch_pair(const model::BatchView& v, const std::optional<Care>& care);
+    bool follow_batch(const model::BatchView& lead, const std::vector<model::BatchSession*>& mine, const std::optional<Care>& care, bool loose, bool share);
+    const int32_t* batch_pos_ = nullptr;   ///< the window's rows' positions, on the card
+    bool pair_open_ = false;               ///< the second card is at such a window
+    bool together(bool ok, std::string& err);
+    /// An entry point that changes the conversation alike on both cards: `f` on the other one meanwhile, `own` here.
+    template <class Own, class F>
+    model::Result on_both(Own own, F f) {
+        if (mate_ == nullptr) return own();
+        also([f = std::move(f)](Session& m) mutable {
+            const model::Result r = f(m);
+            if (!r.ok()) basalt::log::warn("basalt deepseek41", "lab tensor: the second card: %s", r.message.c_str());
+            return r.ok();
+        });
+        model::Result r = own();
+        std::string err = r.message;
+        if (!together(r.ok(), err) && r.ok()) r = {model::Status::Error, err};
+        return r;
+    }
+    model::Result read_windows(const model::PrefillRequest& r);   ///< a prompt through decode windows, on both cards
+    model::Result prefill_pair(const model::PrefillRequest& r);
+    model::Result prefill_own(const model::PrefillRequest& r, bool* windows);
+
     DsModel& m_;
     const Geometry& g_;
     std::vector<cudaGraphExec_t> head_g_, tail_g_;
     int adapter_ = adapter::Bank::kBase;  ///< the conversation's (set_adapter)
     core::ExpertTier* lossy_ = nullptr;   ///< in a decode window with --route-tail-skip / --route-prior on: the tier
     static constexpr int kHistoryCap = 4096;
-    struct DrawnPack {
-        int32_t ids[kDsparkBlock];
-        int32_t q_ids[kDsparkBlock * kDsparkQMax];
-        float q_p[kDsparkBlock * kDsparkQMax];
-    };
     kernels::SamplerParams sampling_{};
     bool has_sampling_ = false, draw_kernel_ = false;
     int history_len_ = 0;
@@ -517,6 +585,11 @@ private:
     cudaEvent_t mix_ev_[4] = {};      // its fork and join points: attention sublayer, FFN sublayer
     cudaStream_t row_st_ = nullptr;   // the routed experts' rows, a branch beside the router
     cudaEvent_t row_ev_[2] = {};      // its fork and join
+    cudaEvent_t routed_ev_[2] = {};   // lab: LAB_TENSOR: the choices of an even and an odd layer are made
+    cudaStream_t name_st_ = nullptr;  // lab: LAB_TENSOR with LAB_WARM: the next layer's router beside this one's
+    cudaEvent_t name_ev_ = nullptr;
+    bool mark_routed(int il);
+    bool shared_beside() const;
     LayerOps* ops_ = nullptr;         // the layer state of the card that is current
     std::unique_ptr<LayerOps> op_[2]; // one per card, bound to its device and tier
     int nc_ = 1;                      // the cards the run divides its layers over
@@ -546,7 +619,7 @@ private:
     static constexpr const char* kSkippedRows = "deepseek41: a prompt read skipped window rows that this position needs";
     float *x_ = nullptr, *x2_ = nullptr, *cur_ = nullptr, *normed_ = nullptr, *attn_out_ = nullptr, *moe_out_ = nullptr,
           *sh_out_ = nullptr, *ffn_sum_ = nullptr, *coef_a_ = nullptr, *coef_f_[2] = {nullptr, nullptr},
-          *hc_ws_ = nullptr, *rlogits_ = nullptr, *rw_ = nullptr, *logits_ = nullptr;
+          *hc_ws_ = nullptr, *rlogits_ = nullptr, *nlogits_ = nullptr, *rw_ = nullptr, *logits_ = nullptr;
     float* blogits_ = nullptr;  // a batch window's logits (the card's WindowRows), which each segment's take copies out
     std::shared_ptr<WindowRows> rows_[2];   // [card] the window rows every session shares there
     float* lp_buf_ = nullptr;   // row_logprobs: its scratch, kLogprobStride floats a row, then the picks
@@ -554,6 +627,8 @@ private:
     // q8_1 scratch and result; the stream a projection one layer ahead runs on, its start and its end per layer
     std::vector<float*> erow_h_, erow_d_, ekv_;
     std::vector<void*> eq8_;
+    uint32_t* decide_turn_ = nullptr;   ///< lab: kernels::RouteDecide::turn
+    float* halves_ = nullptr;   ///< lab: LAB_TENSOR (LAB_TABLE_HALF=0: off): [n-gram layer][kHalvesRows][kHalvesWidth]: this card's half of their projection
     cudaStream_t eng_st_ = nullptr;
     cudaEvent_t eng_go_ = nullptr;
     std::vector<cudaEvent_t> eng_ev_;

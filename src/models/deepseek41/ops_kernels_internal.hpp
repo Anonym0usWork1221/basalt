@@ -5,6 +5,7 @@
 
 #include "basalt/adapter/apply.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/lab_clock.hpp"
 #include "basalt/kernels/adapter.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/elementwise.hpp"
@@ -246,6 +247,8 @@ public:
     bool attention_batch(int il, int64_t pos0, int n_tokens, const int32_t*, const float* x, float* out, int,
                          void* stream, std::string& err) override;
     bool attention_part(LayerOps& lead, int part, int r0, int il, int64_t pos0, int n_tokens, const float* x, float* out, void* stream, std::string& err) override;
+    void rows_done(std::function<bool(float* rows, int n)> f) override { rows_done_ = std::move(f); }
+    std::function<bool(float* rows, int n)> rows_done_;
     AttnCaches caches();
     bool open_batch(int max_tokens, std::string& err, void* loan = nullptr) override;
     void close_batch() override;
@@ -261,6 +264,7 @@ public:
     }
     bool stage_token(int64_t pos, int T, void* stream, std::string& err) override;
     void commit_window(int64_t next_pos, void* stream) override;
+    void stage_ahead(int64_t pos, void* stream) override;
     int64_t backed_positions() const override { return backed_positions_; }
     bool attention_window(int il, int T, const float* x, float* out, void* stream, std::string& err) override;
 
@@ -324,11 +328,32 @@ public:
     int32_t* wants_out() override { return sc_->d_wants_host; }
     float* early_out(int il) override { return sc_->d_early_host ? sc_->d_early_host + (size_t) il * sc_->early_rows * g_.n_expert : nullptr; }
     void ask_early(int il, int T);   // lab
+    void ask_named(int il, int T);
+    void read_named(int layer, int e, bool far);   ///< lab: LAB_NAMES_DRIVE
     void set_named() override { named_ = true; }
+    void warm_far(int layer, const std::vector<int32_t>& ids) override;
     void set_plan(const int32_t* ids) override;
     bool plan_loaded_ = false;
+    void set_routed(void* event) override { routed_ = static_cast<cudaEvent_t>(event); }
     void set_two_windows(bool on) override { two_windows_ = on; }
     bool two_windows_ = false;
+    cudaEvent_t routed_ = nullptr, ex_ev_ = nullptr;   // lab: set_routed; the experts' end
+    cudaStream_t ex_st_ = nullptr;
+    // lab: LAB_L2_MB=N: while a card waits for the processor's word or for the other card's experts it reads the first N MB of what the next layer's attention multiplies with into its second-level cache
+    CacheAhead cache_ahead(int il) const override { return l2_most_ > 0 && il < g_.n_layers ? CacheAhead{l2_pieces_ + (size_t) il * l2_most_, l2_n_[(size_t) il], l2_state_, l2_sink_} : CacheAhead{}; }
+    bool warm_open();
+    // LAB_L2_FFN_MB=N: while the halves of a layer's attention cross, the first N MB of what its second half begins with: the router's gate, the mixes, the names' matrix, the shared expert
+    CacheAhead cache_ahead_ffn(int il) const override { return l2_ffn_most_ > 0 ? CacheAhead{l2_ffn_ + (size_t) il * l2_ffn_most_, l2_ffn_n_[(size_t) il], l2_state_ + kAheadWords, l2_sink_, true} : CacheAhead{}; }
+    void warm_ready() override { (void) warm_open(); }
+    unsigned long long* l2_ffn_ = nullptr;
+    std::vector<int> l2_ffn_n_;
+    int l2_ffn_most_ = 0;
+    uint32_t* l2_state_ = nullptr;
+    unsigned long long* l2_pieces_ = nullptr;   ///< device [layer][l2_most_]
+    uint32_t* l2_sink_ = nullptr;
+    std::vector<int> l2_n_;
+    int l2_most_ = 0;
+    bool l2_tried_ = false;
     const int32_t* plan_ids_ = nullptr;   // lab: LAB_PLAN
     bool planned_window(int il, int T, const float* w, float* out, float* shared_out, void* stream, std::string& err);
     /// lab: LAB_PLAN_LATE=1: in planned windows the experts that RAM holds join the next layer's sum. The processor then has a layer's time for them and the card waits for none of
@@ -345,6 +370,7 @@ public:
     bool named_ = false;   // lab: LAB_WARM: this layer's head names the next layer's experts
     void set_ghost(const Ghost* g) override { ghost_ = g; }
     void end_late() override;
+    RoutesOut routes_out() override { return sc_->d_rw_host != nullptr ? RoutesOut{d_ids_host_, sc_->d_rw_host} : RoutesOut{}; }
     void stage_routes(int T, const int32_t* ids, const float* w, void* stream) override {
         if (sc_->d_rw_host == nullptr) return stage_ids(T, ids, stream);
         staged_ids_ = ids;
@@ -441,6 +467,7 @@ private:
     int32_t *h_ids_ = nullptr, *h_pos_ = nullptr, *d_ids_host_ = nullptr;
     uint32_t *h_join_ = nullptr, *d_join_ = nullptr, *d_peer_join_ = nullptr;   // weighted-sum join words (mapped host / local VRAM)
     int64_t staged_pos_ = -1;
+    bool staged_early_ = false;   ///< dpos_ holds kMaxT rows from staged_pos_ on already (stage_ahead)
     std::shared_ptr<core::ExpertTier> tier_;
     static constexpr int kMaxK = 8;                 // routed experts of a token
     float *sh_g_ = nullptr, *sh_u_ = nullptr, *sh_h_ = nullptr;

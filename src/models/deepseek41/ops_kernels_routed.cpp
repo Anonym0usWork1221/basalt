@@ -1,6 +1,7 @@
 // src/models/deepseek41/ops_kernels_routed.cpp - KernelOps routed and shared experts: window lookup, id waits and the shared-expert graphs.
 #include "models/deepseek41/ops_kernels_internal.hpp"
 #include "basalt/core/lab_clock.hpp"
+#include "basalt/core/one_room.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -927,7 +928,7 @@ bool KernelOps::shared_impl(int il, int T, const float* x, float* out, void* str
         err = "deepseek41: layer " + std::to_string(il) + " lacks shared expert tensors";
         return false;
     }
-    const int nf = g_.n_ff_exp * std::max(g_.n_shared, 1);
+    const int nf = m_.part().width(g_.n_ff_exp * std::max(g_.n_shared, 1));   // lab: LAB_TENSOR: this card's part of the width
     kernels::native_quantize_q8_1(x, sh_q1_, kAttnEmbd, T, stream);
     if (gt->type == 46 && up->type == 46) {
         kernels::native_mxfp8_mmvq_pair(gt->ptr, up->ptr, sh_q1_, sh_g_, sh_u_, kAttnEmbd, nf, T, stream);
@@ -951,12 +952,12 @@ bool KernelOps::shared_iws(size_t bytes) {
     std::shared_ptr<void>& w = m_.decode_iws(card_);
     if (!w) {
         void* v = nullptr;
-        if (cudaMalloc(&v, bytes) != cudaSuccess) return false;
+        if (core::one_room::take(&v, bytes) != cudaSuccess) return false;
         cudaMemset(v, 0, bytes);
         const int dev = dev_;
         w = std::shared_ptr<void>(v, [dev](void* q) {
             core::OnDevice here(dev);
-            cudaFree(q);
+            core::one_room::give(q);
         });
     }
     iws_hold_ = w;
@@ -966,7 +967,7 @@ bool KernelOps::shared_iws(size_t bytes) {
 
 bool KernelOps::alloc(void** p, size_t bytes) {
     void* v = nullptr;
-    if (cudaMalloc(&v, bytes) != cudaSuccess) return false;
+    if (core::one_room::take(&v, bytes) != cudaSuccess) return false;
     cudaMemset(v, 0, bytes);
     allocs_.push_back(v);
     *p = v;

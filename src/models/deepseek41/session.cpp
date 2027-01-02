@@ -1,10 +1,14 @@
 // src/models/deepseek41/session.cpp - Session construction, card setup, the drafter, the split hand-offs and the carried feature slots.
 #include "basalt/core/card_link.hpp"
 #include "models/deepseek41/session_internal.hpp"
+#include "basalt/core/lab_clock.hpp"
+#include "basalt/core/one_room.hpp"
 
 namespace basalt::models::deepseek41 {
 
 Session::~Session() {
+    if (head_looks_[0] + head_looks_[1] > 0)
+        basalt::log::info("basalt deepseek41", "lab head: %lld windows by the quick look, %lld by the whole exact table, %lld quick ones made again in full", head_looks_[0], head_looks_[1], head_looks_[2]);
     if (m_.half_stream() == stream_on(0)) m_.half_stream() = nullptr;
     for (const auto* graphs : {&half_head_g_, &half_tail_g_})
         for (size_t i = 0; i < graphs->size(); ++i)
@@ -51,7 +55,7 @@ Session::~Session() {
 // card whose layer it replays, and a buffer to the device it was allocated on.
 void Session::free_card(int c) {
     set_card(c);
-    for (void* p : allocs_) cudaFree(p);
+    for (void* p : allocs_) core::one_room::give(p);
     allocs_.clear();
     for (cudaGraphExec_t e : head_g_)
         if (e) cudaGraphExecDestroy(e);
@@ -67,10 +71,16 @@ void Session::free_card(int c) {
     eng_ev_.clear();
     if (eng_go_) cudaEventDestroy(eng_go_);
     if (eng_st_) cudaStreamDestroy(eng_st_);
+    if (halves_) cudaFree(halves_);
+    if (decide_turn_) cudaFree(decide_turn_);
     if (feat_ev_) cudaEventDestroy(feat_ev_);
     if (feat_xfer_ev_) cudaEventDestroy(feat_xfer_ev_);
     for (cudaEvent_t e : row_ev_)
         if (e) cudaEventDestroy(e);
+    for (cudaEvent_t e : routed_ev_)
+        if (e) cudaEventDestroy(e);
+    if (name_ev_) cudaEventDestroy(name_ev_);
+    if (name_st_) cudaStreamDestroy(name_st_);
     if (row_st_) cudaStreamDestroy(row_st_);
     if (stream_) cudaStreamDestroy(stream_);
 }
@@ -82,7 +92,7 @@ bool Session::init(std::string& err) {
     head_ = m_.head_card();
     draws_.init((int) g_.n_vocab, [this](size_t bytes) -> void* {
         void* v = nullptr;
-        if (cudaMalloc(&v, bytes) != cudaSuccess) return nullptr;
+        if (core::one_room::take(&v, bytes) != cudaSuccess) return nullptr;
         allocs_.push_back(v);
         return v;
     });
@@ -200,7 +210,7 @@ bool Session::init_card(int card, std::string& err) {
                   w->buf(w->attn_out, n * B) && w->buf(w->moe_out, n * B) && w->buf(w->sh_out, n * B) &&
                   w->buf(w->ffn_sum, n * B) && w->buf(w->coef_a, kHcCoef * B) && w->buf(w->coef_f[0], kHcCoef * B) &&
                   w->buf(w->coef_f[1], kHcCoef * B) && w->buf(w->hc_ws, hc_mixes_workspace_floats(B)) &&
-                  w->buf(w->rlogits, (size_t) g_.n_expert * B) && w->buf(w->rw, (size_t) 8 * B) && w->buf(w->ids, (size_t) 8 * B);
+                  w->buf(w->rlogits, (size_t) g_.n_expert * B) && w->buf(w->nlogits, (size_t) g_.n_expert * B) && w->buf(w->rw, (size_t) 8 * B) && w->buf(w->ids, (size_t) 8 * B);
         if (card == head_) {   // the head and its draws stand on the card that runs the last layer
             ok = ok && w->buf(w->blogits, (size_t) g_.n_vocab * B) &&
                  w->buf(w->lp_buf, kernels::row_logprobs_scratch_floats(W, (int) g_.n_vocab) + (size_t) W * (kernels::kLogprobStride + 1)) &&
@@ -240,6 +250,7 @@ bool Session::init_card(int card, std::string& err) {
     coef_f_[1] = wr.coef_f[1];
     hc_ws_ = wr.hc_ws;
     rlogits_ = wr.rlogits;
+    nlogits_ = wr.nlogits;
     rw_ = wr.rw;
     ids_ = wr.ids;
     q8_ = wr.q8;
@@ -259,9 +270,13 @@ bool Session::init_card(int card, std::string& err) {
         eng_ev_.push_back(nullptr);
         ok = ok && cudaEventCreateWithFlags(&eng_ev_.back(), cudaEventDisableTiming) == cudaSuccess;
     }
+    if (ok && tp_ != nullptr) ok = cudaMalloc((void**) &decide_turn_, 64) == cudaSuccess && cudaMemset(decide_turn_, 0, 64) == cudaSuccess;
+    if (ok && tp_ != nullptr && !en.layers.empty() && en.layers.size() <= (size_t) kHalvesPlaces && 5 * g_.n_embd == 2 * kHalvesWidth)
+        ok = cudaMalloc((void**) &halves_, (size_t) kHalvesPlaces * kHalvesRows * kHalvesWidth * 4) == cudaSuccess;
     ok = ok && cudaStreamCreateWithFlags(&eng_st_, cudaStreamNonBlocking) == cudaSuccess &&
          cudaEventCreateWithFlags(&eng_go_, cudaEventDisableTiming) == cudaSuccess &&
          cudaStreamCreateWithFlags(&row_st_, cudaStreamNonBlocking) == cudaSuccess &&
+         (core::ExpertTier::lab_warm() == 0 || tp_ == nullptr || (cudaStreamCreateWithFlags(&name_st_, cudaStreamNonBlocking) == cudaSuccess && cudaEventCreateWithFlags(&name_ev_, cudaEventDisableTiming) == cudaSuccess)) &&
          cudaEventCreateWithFlags(&row_ev_[0], cudaEventDisableTiming) == cudaSuccess &&
          cudaEventCreateWithFlags(&row_ev_[1], cudaEventDisableTiming) == cudaSuccess;
     if (!ok) {
@@ -493,5 +508,63 @@ void Session::attach_vhead() {
 }
 
 void attach_session_vhead(model::ModelSession& session) { static_cast<Session&>(session).attach_vhead(); }
+
+void pair_sessions(model::ModelSession& lead, model::ModelSession& mate) { static_cast<Session&>(lead).mate_ = &static_cast<Session&>(mate); }
+
+model::Result prepare_pair(model::ModelSession& lead, model::ModelSession& mate) {
+    Session* const s[2] = {&static_cast<Session&>(lead), &static_cast<Session&>(mate)};
+    std::string e;
+    for (Session* x : s)
+        if (!x->op_[0]->ensure_staging(e)) return {model::Status::Error, e};
+    std::shared_ptr<core::ExpertTier> built[2];
+    std::vector<core::ExpertTier::SplitStage> stages;
+    for (int c = 0; c < 2; ++c) {
+        DsModel& m = s[c]->m_;
+        const core::OnDevice here(m.card_device(0));
+        built[c] = std::make_shared<core::ExpertTier>(m.tier_spec(0));
+        stages.push_back({built[c].get(), m.tier_reserve(0), m.shared_tier(0).h_rows, m.card_device(0)});
+    }
+    core::LoadPlan* const reads = s[0]->m_.planning();
+    if (reads == nullptr) return {model::Status::Error, "deepseek41: the expert tier opens only while the model starts"};
+    core::PeerExperts::set_capacity((int64_t) s[0]->m_.batch_rows() * s[0]->g_.n_used);
+    if (!core::ExpertTier::open_split(stages, *reads, e)) return {model::Status::Error, e};
+    for (int c = 0; c < 2; ++c) s[c]->m_.shared_tier(0).tier = std::move(built[c]);
+    for (Session* x : s) {
+        const core::OnDevice here(x->m_.card_device(0));
+        if (!x->op_[0]->expert_tier(e) && !e.empty()) return {model::Status::Error, e};
+    }
+    return {};
+}
+
+// lab: LAB_TENSOR: the other card computes its part of this window by the same rules, on its own thread
+void Session::lead_step(const int32_t* tokens, int T, int64_t pos) {
+    std::array<int32_t, kMaxWindow> t{};
+    std::copy_n(tokens, std::min(T, kMaxWindow), t.begin());
+    also([t, T, pos, care = care_now_, loose = lossy_ != nullptr, reply = reply_from_, share = head_share_](Session& m) {
+        m.reply_from_ = reply;
+        m.head_share_ = share;
+        std::optional<LossyWindow> rules;
+        if (loose) rules.emplace(m);
+        if (m.lossy_ != nullptr) m.lossy_->set_care(care.rows, care.fast, care.slow);
+        std::string e;
+        if (m.step(t.data(), T, pos, false, nullptr, nullptr, e)) return true;
+        basalt::log::error("basalt deepseek41", "lab tensor: the second card's window of %d at %lld: %s", T, (long long) pos, e.c_str());
+        return false;
+    });
+}
+
+// Both cards have done what was asked of them. After a failure nothing waits any longer and the exchange starts anew.
+bool Session::together(bool ok, std::string& err) {
+    if (mate_ == nullptr) return ok;
+    TensorPair& p = *m_.pair();
+    if (!ok) p.abort();
+    if (!p.wait() && ok) ok = false, err = "deepseek41: the second card's part failed";
+    if (p.failed()) {
+        ok = false;
+        if (err.empty()) err = "deepseek41: the two cards' sums did not meet";
+        if (std::string e; !p.recover(e)) err += "; " + e;
+    }
+    return ok;
+}
 
 }  // namespace basalt::models::deepseek41

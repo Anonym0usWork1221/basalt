@@ -186,6 +186,8 @@ void PrefillFfnImpl::chunk_layers(const std::vector<int>& tokens) {
         cudaEventSynchronize(ids1_ev_out_);
         ids1_staged_layer_ = -1;
     }
+    lend_settle();   // lab
+    up_waits_ = false;
     run_layers_ = (int) tokens.size();
     layer_tokens_ = tokens;
     early_layer_ = -1;
@@ -355,19 +357,26 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         ahead_ = false;
     }
     int32_t* const map_h = h_map_[buf];
+    const bool lend = lends();
+    lent_at_.clear();
     std::vector<std::vector<int32_t>>& by = by_;   // pair = t * K + slot
     by.resize((size_t) g_.n_expert);
     for (auto& v : by) v.clear();
     for (int e = 0; e < T * K; ++e) {
+        if (h_ids_[e] == -1 && m_.part().on()) {   // lab: LAB_TENSOR: the other card's
+            map_h[(size_t) e] = -1;
+            continue;
+        }
         if (h_ids_[e] < 0 || h_ids_[e] >= g_.n_expert) {
             err = "deepseek41: router returned a bad expert id";
             return false;
         }
         by[(size_t) h_ids_[e]].push_back(e);
+        if (lend && !m_.part().owns(il, h_ids_[e])) map_h[(size_t) e] = -1;
     }
     std::vector<int> used;
     for (int e = 0; e < g_.n_expert; ++e)
-        if (!by[(size_t) e].empty()) used.push_back(e);
+        if (!by[(size_t) e].empty() && (!lend || m_.part().owns(il, e))) used.push_back(e);
     const int tl = il - tier_lo_;
     // Keep launch order for every miss the attention-time reads did not cover.
     const bool primed = blob_reads_.finish(il);
@@ -411,7 +420,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         }
         by.swap(local);
         used.erase(std::remove_if(used.begin(), used.end(), [&](int e) { return by[e].empty(); }), used.end());
-    } else if (!ed && tier_ && !plan_share(il, T, x, w, by, used, share, map_h, stream, err, input_ready)) return false;
+    } else if (lend ? !lend_share(il, T, x, w, by, used, share, map_h, err) : !ed && tier_ && !plan_share(il, T, x, w, by, used, share, map_h, stream, err, input_ready)) return false;
     const int remote = split ? (int) (share.cpu_at + share.cpu.pair.size()) : 0;
     float* const down_rows = rows_ + (size_t) remote * g_.n_embd;
     if (split) {
@@ -426,6 +435,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     }
     lab_stays(by, used, ll);
     const bool ups = up_layer_ == il && !up_.empty();
+    if (ups && !up_send(up_.size(), err)) return false;   // lab: LAB_UP_TURNS: what has not crossed yet goes now
     if (!peer_windows_) lab_order(il, by, used);
     if (!rolling && reorders && !start_layer()) return false;
     next_need(il, used);
@@ -490,7 +500,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
             const int e = used[b0 + (size_t) q];
             uint8_t* dst = destination(q);
             core::ExpertTier::Source src;
-            if (tier_) src = tier_->locate(tl, e);
+            if (tier_) src = where(il, e);
             if (src.dev && zero_copy) {
                 B.h_w_gu[q] = src.dev;
                 B.h_w_dn[q] = src.dev + L.down_off;
@@ -639,15 +649,15 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     }
     if ((primed || files.reader) && !stage_ok(cudaEventRecord(ring_free_, copy_), err)) return false;
     // The other card reuses the pinned staging once these copies finish.
-    if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1) {
+    if ((m_.cards() > 1 || m_.part().on()) && il == tier_lo_ + run_layers_ - 1) {
         if (!stage_ok(cudaStreamSynchronize(copy_), err) || !stage_ok(cudaStreamSynchronize(back_), err)) return false;
         next_end();
     }
     // lab: LAB_EARLY_UP: the lists that the sum waits for go over the copies' own stream, before the next layer's experts: the card's copy engine takes the streams' copies as they come, and a few KB stood behind 16 experts
     const bool lists_first = ll.heat && early_up_most() > 0;
     if (lists_first && !stage_ok(cudaStreamWaitEvent(copy_, sum_done_, 0), err)) return false;   // the sum before reads the map and the rows
-    if (!finish_share(share, stream, err, lists_first ? (void*) copy_ : stream)) return false;
-    if (m_.cards() > 1 && (run_layers_ <= 0 || il == tier_lo_ + run_layers_ - 1) && !wait_cpu_rows(err))
+    if (lend ? !lend_home(share, lists_first ? (void*) copy_ : stream, err) : !finish_share(share, stream, err, lists_first ? (void*) copy_ : stream)) return false;
+    if ((m_.cards() > 1 || m_.part().on()) && (run_layers_ <= 0 || il == tier_lo_ + run_layers_ - 1) && !wait_cpu_rows(err))
         return false;
     if (split) {
         weighted_sum_tokens(rows_, map_, w, split, K, g_.n_embd, out, st, leading.peer_acc);
@@ -660,9 +670,15 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         !stage_ok(cudaEventRecord(h_done_[buf], lists_first ? copy_ : st), err)) return false;
     if (lists_first && !stage_ok(cudaStreamWaitEvent(st, h_done_[buf], 0), err)) return false;
     weighted_sum_tokens(rows_, map_, w, T, K, g_.n_embd, out, st, share.peer_acc);
+    if (share.mate_acc != nullptr) add(out, share.mate_acc, out, T * g_.n_embd, st);
     if (lists_first && !stage_ok(cudaEventRecord(sum_done_, st), err)) return false;
     if (ll.heat) tier_->heat_stamp(tl);
-    if (lists_first) return early_up(il, err);
+    if (lend && m_.part().rank == 1) {   // lab: its pool's rows went to the first card
+        share.join();
+        lend_count(share);
+        if (!share.many_ok) return err = "deepseek41: the other card gave up the prompt", false;
+    }
+    if (lists_first) return (up_waits_ = up_late()) || early_up(il, err);
     return stage_next(il, err);
 }
 
@@ -674,7 +690,7 @@ bool PrefillFfnImpl::shared(int il, int T, const float* x, float* out, void* str
         err = "deepseek41: layer " + std::to_string(il) + " lacks shared expert tensors";
         return false;
     }
-    const int n = g_.n_embd, nf = g_.n_ff_exp * std::max(g_.n_shared, 1);
+    const int n = g_.n_embd, nf = m_.part().width(g_.n_ff_exp * std::max(g_.n_shared, 1));
     namespace mmq = basalt::prefill::mmq;
     if (!mmq::fits(gt->type, nf) || !mmq::fits(up->type, nf) || !mmq::fits(dn->type, n)) {
         err = "deepseek41: the prompt MMQ path does not cover a shared expert format of this pack";

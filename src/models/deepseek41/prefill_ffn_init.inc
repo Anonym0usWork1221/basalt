@@ -133,6 +133,7 @@ bool PrefillFfnImpl::init(std::string& err, bool peer_windows) {
              cudaEventCreateWithFlags(&h_done_[i], cudaEventDisableTiming) == cudaSuccess;
     }
     stage_n_ = prefillp::stage_experts(cap_);
+    if (static const bool over = std::getenv("LAB_SWAP_OVER") != nullptr; over && ok && !dev(swap_, slot_)) swap_ = nullptr;   // lab
     const size_t stage_cap = all_stq_ ? 1 : (size_t) stage_n_;
     for (int i = 0; i < 2; ++i) {
         Stage& b = stage_[i];
@@ -145,7 +146,7 @@ bool PrefillFfnImpl::init(std::string& err, bool peer_windows) {
         if (tiles_on_) ok = ok && dev(b.plan, prefill::iq1s::plan_bytes((int64_t) R, kStageExperts)) && pin(b.h_plan, prefill::iq1s::plan_bytes((int64_t) R, kStageExperts));
     }
     ok = ok && cudaStreamCreateWithFlags(&back_, cudaStreamNonBlocking) == cudaSuccess;
-    for (cudaEvent_t* e : {&out_ev_, &in_ev_, &sum_done_, &stage_[0].back, &stage_[1].back}) ok = ok && cudaEventCreateWithFlags(e, cudaEventDisableTiming) == cudaSuccess;
+    for (cudaEvent_t* e : {&out_ev_, &in_ev_, &sum_done_, &over_ev_, &stage_[0].back, &stage_[1].back}) ok = ok && cudaEventCreateWithFlags(e, cudaEventDisableTiming) == cudaSuccess;
     ok = ok && cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) == cudaSuccess &&
          cudaStreamCreateWithFlags(&ids_st_, cudaStreamNonBlocking) == cudaSuccess &&
          cudaEventCreateWithFlags(&ids_ev_in_, cudaEventDisableTiming) == cudaSuccess &&

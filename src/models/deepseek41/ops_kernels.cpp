@@ -3,6 +3,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/adapter/apply.hpp"
 #include "basalt/core/alloc_granule.hpp"
+#include "basalt/core/one_room.hpp"
 #include "basalt/core/vmm.hpp"
 
 namespace basalt::models::deepseek41 {
@@ -14,7 +15,11 @@ KernelOps::~KernelOps() {
         if (e) cudaEventDestroy(e);
     for (cudaStream_t s : br_)
         if (s) cudaStreamDestroy(s);
-    for (void* p : allocs_) cudaFree(p);
+    if (ex_ev_) cudaEventDestroy(ex_ev_);
+    if (ex_st_) cudaStreamDestroy(ex_st_);
+    for (void* q : {(void*) l2_pieces_, (void*) l2_ffn_, (void*) l2_state_, (void*) l2_sink_})
+        if (q) cudaFree(q);
+    for (void* p : allocs_) core::one_room::give(p);
 }
 
 bool KernelOps::init(uint64_t extra_fixed, std::string& err) {
@@ -381,6 +386,7 @@ bool KernelOps::attention_batch(int il, int64_t pos0, int n_tokens, const int32_
                      void* stream, std::string& err) {
     if (!ensure_positions(pos0 + n_tokens, err) || !batch_open(err)) return false;
     batch_->part(0, 0, caches());
+    batch_->after = rows_done_;
     return batch_->run(il, pos0, n_tokens, x, out, stream, err);
 }
 
@@ -656,7 +662,18 @@ uint64_t KernelOps::kv_growth(int64_t positions) const {
     return n;
 }
 
+void KernelOps::stage_ahead(int64_t pos, void* stream) {
+    if (win_n_ != 0 || pos + kMaxT > ctx_) return;
+    (void) stage_positions(pos, kMaxT, stream);
+    staged_early_ = true;
+}
+
 bool KernelOps::stage_positions(int64_t pos0, int T, void* stream) {
+    if (staged_early_ && staged_pos_ == pos0 && T <= kMaxT) {
+        staged_T_ = T;
+        return true;
+    }
+    staged_early_ = false;
     for (int il = 0; il < g_.n_layers; ++il) {
         const int ratio = g_.compress_ratio[(size_t) il];
         int32_t* h = h_pos_ + il * kPosStride;
@@ -700,8 +717,8 @@ core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
     // lab: LAB_MODULE_ROOM=MiB is kept instead (after every kernel has loaded nearly all of the room is still free); LAB_VHEAD=1 adds the
     // verify head's copy on the head card
     static const char* const lab_room = std::getenv("LAB_MODULE_ROOM");
-    uint64_t mod_room = lab_room != nullptr ? (uint64_t) std::atoll(lab_room) << 20 : d.stq_dq_bytes > 0 ? kStqModuleRoom : kModuleRoom;
-    if (lab_vhead() && card == head_card()) mod_room += 224ull << 20;
+    uint64_t mod_room = lab_room != nullptr ? (uint64_t) std::max(0ll, std::atoll(core::ExpertTier::lab_by_card(lab_room, part_.rank))) << 20 : d.stq_dq_bytes > 0 ? kStqModuleRoom : kModuleRoom;   // (a:b: the second card's of LAB_TENSOR apart)
+    if (lab_vhead() && card == head_card() && !(head_divided() && part_.rank != 0)) mod_room += (head_divided() ? 120ull : 224ull) << 20;   // (the second card's half is there before its store opens)
     // lab: LAB_CTX_ROOM=N: only the caches of N positions stay free from the start. A conversation that grows past them takes the
     // memory from the tier's copies then (ensure_positions), which hold experts until that day
     static const int64_t lab_ctx = [] { const char* v = std::getenv("LAB_CTX_ROOM"); return v != nullptr ? (int64_t) std::atoll(v) : (int64_t) 0; }();
@@ -715,7 +732,7 @@ core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
     // beside the homes a prompt keeps the full context's caches and a kHomeChunk chunk, and a shorter prompt (whose
     // caches are small) the largest chunk the context allows
     const uint64_t prompt_room = std::max(caches + prefillp::workspace_bytes(d, prefillp::kHomeChunk),
-                                          prefillp::workspace_bytes(d, (int) std::min<int64_t>(prefillp::max_chunk(cards() > 1), context())));
+                                          prefillp::workspace_bytes(d, (int) std::min<int64_t>(prefillp::max_chunk(cards() > 1 || part().on()), context())));
     // the projector's room rides on vision being on as well as the pack carrying one: with vision off the
     // encoder holds no memory of its own at rest -- its image buffers open with the flag alone -- so the homes take
     // the room back and a text-only start plans what it always planned minus the room.

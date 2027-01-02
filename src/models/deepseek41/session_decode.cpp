@@ -4,6 +4,15 @@
 
 namespace basalt::models::deepseek41 {
 
+// How the drafter's guesses are drawn: as the request draws its tokens, or not at all (nullptr).
+const DsparkDrawMeta* Session::draft_draw(const kernels::SamplerParams& p, int64_t pos, DsparkDrawMeta& dm) const {
+    dm = {};
+    dm.pos = pos, dm.seed = p.seed;
+    if (!has_sampling_ || p.greedy || !(p.temperature > 0.0f) || !p.draw_drafts) return nullptr;
+    dm.top_k = p.top_k, dm.min_keep = p.min_keep, dm.temperature = p.temperature, dm.top_p = p.top_p, dm.min_p = p.min_p;
+    return &dm;
+}
+
 model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     if (!drafter_) return {model::Status::NotImplemented, "deepseek41: no drafter is loaded"};
     holding_ = false;   // drafts a batch left unread are another round's
@@ -11,24 +20,29 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     const int cap = std::min(max_window() - 1, kDsparkBlock);
     if (cap < 1) return {model::Status::Error, "deepseek41: drafting requires a decode window of at least 2"};
     DsparkDrawMeta dm{};
-    const bool use_drawn = has_sampling_ && !sampling_.greedy && sampling_.temperature > 0.0f && sampling_.draw_drafts;
-    if (use_drawn) {
-        dm.pos = pos;
-        dm.seed = sampling_.seed;
-        dm.top_k = sampling_.top_k;
-        dm.min_keep = sampling_.min_keep;
-        dm.temperature = sampling_.temperature;
-        dm.top_p = sampling_.top_p;
-        dm.min_p = sampling_.min_p;
-    }
+    const DsparkDrawMeta* const draw = draft_draw(sampling_, pos, dm);
     std::string err;
+    also([anchor, pos, n = std::clamp(n, 1, cap)](Session& m) {   // lab: LAB_TENSOR
+        if (std::string e; m.drafter_ && (!m.flush_features(pos, e) || !m.drafter_->draft_begin(m.dwin_, anchor, pos, n, e, nullptr))) {
+            basalt::log::warn("basalt deepseek41", "lab tensor: the second card's half of the drafter: %s", e.c_str());
+            return false;
+        }
+        m.op_[0]->commit_window(pos, m.stream_);
+        m.op_[0]->stage_ahead(pos, m.stream_);
+        m.op_[0]->end_window();
+        m.prepare_row0(anchor, pos);
+        return true;
+    });
     if (!flush_features(pos, err) ||
-        !drafter_->draft_begin(dwin_, anchor, pos, std::clamp(n, 1, cap), err, use_drawn ? &dm : nullptr))
+        !drafter_->draft_begin(dwin_, anchor, pos, std::clamp(n, 1, cap), err, draw)) {
+        if (mate_ != nullptr) (void) together(false, err);   // lab: the other card does not wait for this one
         return {model::Status::Error, err};
+    }
     const int c_end = split_ && split_pipe_overlap_ ? 1 : nc_;
     for (int c = 0; c < c_end; ++c) {   // the compressor commits the drafter does not read run beside it (on their cards)
         ToCard there(*this, c);
         op_[(size_t) c]->commit_window(pos, stream_);
+        op_[(size_t) c]->stage_ahead(pos, stream_);
         op_[(size_t) c]->end_window();   // what is still queued runs while it drafts
     }
     prepare_row0(anchor, pos);
@@ -71,37 +85,44 @@ model::Result Session::draft_batch(ModelSession* const* peers, const int32_t* an
         s->last_drawn_.drawn = false;
         const int cap = std::min(s->max_window() - 1, kDsparkBlock);
         if (cap < 1) return {model::Status::Error, "deepseek41: drafting requires a decode window of at least 2"};
-        const bool use_drawn =
-            s->has_sampling_ && !s->sampling_.greedy && s->sampling_.temperature > 0.0f && s->sampling_.draw_drafts;
-        if (use_drawn) {
-            DsparkDrawMeta& dm = dms[(size_t) i];
-            dm.pos = pos[i];
-            dm.seed = s->sampling_.seed;
-            dm.top_k = s->sampling_.top_k;
-            dm.min_keep = s->sampling_.min_keep;
-            dm.temperature = s->sampling_.temperature;
-            dm.top_p = s->sampling_.top_p;
-            dm.min_p = s->sampling_.min_p;
-        }
+        const DsparkDrawMeta* const draw = s->draft_draw(s->sampling_, pos[i], dms[(size_t) i]);
         if (!s->flush_features(pos[i], err)) return {model::Status::Error, err};
         DsparkBatchItem& it = items[(size_t) i];
         it.window = s->dwin_;
         it.anchor = anchors[i];
         it.pos = pos[i];
         it.n_out = std::clamp(n[i], 1, cap);
-        it.draw = use_drawn ? &dms[(size_t) i] : nullptr;
+        it.draw = draw;
     }
-    for (int i = 0; i < count; ++i) {
-        Session* s = ss[(size_t) i];
-        const int c_end = s->split_ && s->split_pipe_overlap_ ? 1 : s->nc_;
+    const auto ready_next = [](Session& s, int32_t anchor, int64_t at) {   // what the drafter does not read runs beside it
+        const int c_end = s.split_ && s.split_pipe_overlap_ ? 1 : s.nc_;
         for (int c = 0; c < c_end; ++c) {
-            ToCard there(*s, c);
-            s->op_[(size_t) c]->commit_window(pos[i], s->stream_);
-            s->op_[(size_t) c]->end_window();
+            ToCard there(s, c);
+            s.op_[(size_t) c]->commit_window(at, s.stream_);
+            s.op_[(size_t) c]->stage_ahead(at, s.stream_);
+            s.op_[(size_t) c]->end_window();
         }
-        s->prepare_row0(anchors[i], pos[i]);
+        s.prepare_row0(anchor, at);
+    };
+    if (mate_ != nullptr) {   // lab: LAB_TENSOR: the second card's sessions do the same, and its half of the drafter goes along
+        std::vector<Session*> mates;
+        for (Session* s : ss) mates.push_back(s->mate_);
+        also([mates, items, ready_next](Session& m) mutable {
+            std::string e;
+            bool ok = true;
+            for (size_t i = 0; i < mates.size() && ok; ++i) {
+                items[i].window = mates[i]->dwin_, items[i].draw = nullptr;
+                ok = mates[i]->flush_features(items[i].pos, e);
+            }
+            ok = ok && m.drafter_->draft_batch(items.data(), (int) items.size(), nullptr, e, [&] { for (size_t i = 0; i < mates.size(); ++i) ready_next(*mates[i], items[i].anchor, items[i].pos); });
+            if (!ok) basalt::log::warn("basalt deepseek41", "lab tensor: the second card's half of the drafter for %d chats: %s", (int) items.size(), e.c_str());
+            return ok;
+        });
     }
-    if (!d0->draft_batch(items.data(), count, drafts.data(), err)) return {model::Status::Error, err};
+    if (!d0->draft_batch(items.data(), count, drafts.data(), err, [&] { for (int i = 0; i < count; ++i) ready_next(*ss[(size_t) i], anchors[i], pos[i]); })) {
+        if (mate_ != nullptr) (void) together(false, err);   // lab: the other card does not wait for this one
+        return {model::Status::Error, err};
+    }
     for (int i = 0; i < count; ++i) {
         ss[(size_t) i]->held_ = drafts[(size_t) i];
         ss[(size_t) i]->holding_ = true;
@@ -152,7 +173,7 @@ void Session::set_care(uint32_t rows, int64_t pos, int lo, int hi) {
     const int was = card_;
     for (int i = lo; i < std::min(hi, nc_); ++i) {
         set_card(i);
-        if (lossy_) lossy_->set_care(rows, fast, slow);
+        if (lossy_) this->care(rows, fast, slow);
     }
     set_card(was);
 }
@@ -164,12 +185,12 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens < 1) return {model::Status::Error, "deepseek41: empty decode window"};
     const bool cares = lossy_ && !wait_start().empty();   // lab
     if (reply_from_ < 0 || r.pos < reply_from_) reply_from_ = r.pos;
-    // a window whose rows all count whatever they say (a prompt's tail) is computed with care as a whole
-    const uint32_t care = !r.drafted && r.n_tokens > 1 ? ~0u : 0u;
+    uint32_t care = 0u;
     if (r.row_tokens) {
         if (r.n_tokens > kMaxWindow) return {model::Status::Error, "deepseek41: the decode window is too long"};
         std::string err;
         if (!prepare_draw(r, err)) return {model::Status::Error, err};
+        if (!r.drafted && r.n_tokens > 1) care = ~0u;   // a window whose rows all count whatever they say (a prompt's tail) is computed with care as a whole
         if (cares) set_care(care, r.pos);
         const auto t0 = std::chrono::steady_clock::now();
         auto& lab = lab::Clock::get();   // LAB_WLOG: position, rows, rows with care, how many cards planned, ms; of them ids, launch, processor, drive, its experts, rest, the word table's rows; experts waited for, layers with the processor's experts; ms before the first layer, behind the last one
@@ -190,6 +211,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         const bool last = i + 1 == r.n_tokens;
         std::string err;
         if (last && !prepare_draw(r, err)) return {model::Status::Error, err};
+        if (r.n_tokens > 1) care = ~0u;
         if (cares) set_care(care, r.pos);
         if (!step(r.tokens + i, 1, r.pos + i, last, last ? r.next_token : nullptr, last ? r.logits : nullptr, err))
             return {model::Status::Error, err};
@@ -198,6 +220,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
 }
 
 bool Session::can_use_vhead(int ncols, bool want_logits) const {
+    if (m_.head_divided() && !head_share_) return false;   // lab: LAB_TENSOR_HEAD: the other half of the table is not being looked through
     VheadEligibility e;
     e.want_logits = want_logits;
     e.has_proxy = m_.vhead_proxy() != nullptr;
@@ -221,6 +244,7 @@ bool Session::ensure_exact_head(std::string& err) {
                 e = "deepseek41: cannot recompute exact head logits";
                 return false;
             }
+            ++head_looks_[2];
             kernels::native_mmvq(head->type, head->ptr, head_q8_, logits_, (int) g_.n_embd, g_.n_vocab, n_rows,
                                  stream_);
             if (cudaPeekAtLastError() != cudaSuccess) {
@@ -273,6 +297,27 @@ model::Result Session::copy_logits(int row, float* out) {
     return {};
 }
 
+// (on the head card)
+bool Session::drawn_buffers(std::string& err) {
+    if (h_drawn_ == nullptr) {
+        if (cudaHostAlloc((void**) &h_drawn_, sizeof(DrawnPack), cudaHostAllocPortable) != cudaSuccess) {
+            err = "out of pinned host memory for drawn drafts";
+            return false;
+        }
+        std::memset(h_drawn_, 0, sizeof(DrawnPack));
+    }
+    if (d_drawn_ == nullptr) {
+        void* v = nullptr;
+        if (cudaMalloc(&v, sizeof(DrawnPack)) != cudaSuccess) {
+            err = "out of device memory for drawn drafts";
+            return false;
+        }
+        allocs_.push_back(v);
+        d_drawn_ = static_cast<DrawnPack*>(v);
+    }
+    return true;
+}
+
 // How the next pick is drawn: the shared sampler when the request samples, biases or penalizes, else the argmax.
 bool Session::prepare_draw(const model::DecodeRequest& r, std::string& err) {
     history_len_ = 0;
@@ -309,22 +354,7 @@ bool Session::prepare_draw(const model::DecodeRequest& r, std::string& err) {
         while (drawn_n < lim && last_drawn_.token[drawn_n] == r.tokens[1 + drawn_n]) ++drawn_n;
     }
     if (drawn_n > 0) {
-        if (h_drawn_ == nullptr) {
-            if (cudaHostAlloc((void**) &h_drawn_, sizeof(DrawnPack), cudaHostAllocPortable) != cudaSuccess) {
-                err = "out of pinned host memory for drawn drafts";
-                return false;
-            }
-            std::memset(h_drawn_, 0, sizeof(DrawnPack));
-        }
-        if (d_drawn_ == nullptr) {
-            void* v = nullptr;
-            if (cudaMalloc(&v, sizeof(DrawnPack)) != cudaSuccess) {
-                err = "out of device memory for drawn drafts";
-                return false;
-            }
-            allocs_.push_back(v);
-            d_drawn_ = static_cast<DrawnPack*>(v);
-        }
+        if (!drawn_buffers(err)) return false;
         for (int i = 0; i < drawn_n; ++i) {
             h_drawn_->ids[i] = last_drawn_.token[i];
             std::memcpy(h_drawn_->q_ids + (size_t) i * kDsparkQMax, last_drawn_.q_ids[i],

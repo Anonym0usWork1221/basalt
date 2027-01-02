@@ -31,6 +31,7 @@
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/prefill_internal.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
+#include "models/deepseek41/tensor_pair.hpp"
 #include "basalt/core/expert_tier.hpp"
 
 #include <cuda_runtime.h>
@@ -171,13 +172,22 @@ public:
                                         embd ? embd + (size_t) off * g_.n_embd : nullptr, T, pos0 + off, off, hist,
                                         next_ptr, next_T, callbacks.live);
             if (!ok) {
+                if (xr_) xr_->give_up();   // the other card does not wait for this one's rows
                 err = err_.empty() ? "deepseek41: prefill failed" : err_;
                 return false;
             }
             drain.owner = nullptr;
             off += step;
             if (callbacks.progress) callbacks.progress(off);
-            if (callbacks.stop && callbacks.stop()) {
+            bool stop = callbacks.stop && callbacks.stop();
+            if (xr_) {   // lab: LAB_TENSOR: both cards end behind the same chunk
+                stop = xr_->least(m_.part().rank, stop ? 0 : 1) == 0;
+                if (xr_->broken()) {
+                    err = "deepseek41: the other card's part of the prompt failed";
+                    return false;
+                }
+            }
+            if (stop) {
                 finish_reads(ahead_);
                 ahead_ = EngramReads{};
                 break;
@@ -198,6 +208,10 @@ private:
 
     using EngramReads = prefill_detail::EngramReads;
     using EngramTiming = prefill_detail::EngramTiming;
+
+    // lab: LAB_ROWS_ONCE (prompt_lend.hpp): whether both cards take the rows that the first one's thread reads, and whether this is the one that waits for them
+    bool once() const { return PromptLend::rows_once() && m_.pair() != nullptr && m_.pack().engram.layers.size() <= (size_t) PromptLend::kTables; }
+    bool borrows() const { return once() && m_.part().rank == 1; }
 
     uint8_t* raw(const EngramReads& r, size_t layer) const {
         return host_->engram_raw[r.set].data() + layer * host_->engram_layer;
@@ -269,19 +283,23 @@ private:
         float* const base = host_->engram_rows;
         cur.open[k] = 0;
         const auto io0 = std::chrono::steady_clock::now();
-        if (!m_.engram_reader().collect(cur.tickets[k], err_)) return false;
+        const uint8_t* from = raw(cur, k);
+        if (borrows()) {
+            if (from = m_.pair()->lend().table_wait((int) k, m_.pair()->rows()); from == nullptr) return fail("deepseek41: the other card gave up the prompt");
+        } else if (!m_.engram_reader().collect(cur.tickets[k], err_)) return false;
+        else if (once()) m_.pair()->lend().table_is((int) k, from);
         t.io += ms_since(io0, std::chrono::steady_clock::now());
         const size_t raw_bytes = nr * en.row_bytes;
         DS_CUDA(cudaStreamWaitEvent(cd.stage_st, cd.stage_free, 0));
         if (nr > 0 && en.row_values == 256 && raw_bytes <= cd.stage_raw_bytes) {
             if (en.type == kEngramMxfp8 && en.row_bytes == engram_row_bytes(kEngramMxfp8, 256)) {
-                DS_CUDA(cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
+                DS_CUDA(cudaMemcpyAsync(cd.stage_raw, from, raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
                 engram_dequant_mxfp8_f32(cd.stage_raw, (int64_t) nr * 256, cd.rows_all, cd.stage_st);
                 DS_CUDA(cudaEventRecord(cd.stage_ready, cd.stage_st));
                 return true;
             }
             if (en.row_bytes == kernels::iq_row_bytes(en.type, 256) && kernels::embed_type_supported(en.type)) {
-                DS_CUDA(cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
+                DS_CUDA(cudaMemcpyAsync(cd.stage_raw, from, raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
                 kernels::iq_dequant_f32(en.type, cd.stage_raw, (int64_t) nr * 256, cd.rows_all, cd.stage_st);
                 DS_CUDA(cudaEventRecord(cd.stage_ready, cd.stage_st));
                 return true;
@@ -294,7 +312,7 @@ private:
             DS_CUDA(cudaEventSynchronize(cd.stage_host[q & 1]));
             auto dequant = [&](size_t r0, size_t r1) {
                 for (size_t r = r0; r < r1; ++r)
-                    engram_row_f32(en.type, en.row_values, raw(cur, k) + (p0 + r) * en.row_bytes, rows_f + r * 256);
+                    engram_row_f32(en.type, en.row_values, from + (p0 + r) * en.row_bytes, rows_f + r * 256);
             };
             const auto dq0 = std::chrono::steady_clock::now();
             {
@@ -447,7 +465,8 @@ private:
         // Index into eng_order of the next layer not yet issued. Invariant: every eng_order[j] with j < cur_next_issue
         // is either open (SSD read queued) or already staged; issue_deferred_engram and stage_one advance it past both.
         size_t cur_next_issue = eng_order.size();
-        bool ahead_pending = !en.layers.empty() && !embd && next && next_T > 0;
+        bool ahead_pending = !en.layers.empty() && !embd && next && next_T > 0 && !borrows();   // lab: LAB_ROWS_ONCE: the first card's thread reads them
+        if (once()) m_.pair()->lend().next_chunk(m_.part().rank);
         if (!en.layers.empty() && !embd) {
             const uint64_t cur_hash = prefill_detail::engram_window_hash(en.hash.n_gram, tokens, T, pos0, hist);
             if (ahead_.pos0 == pos0 && ahead_.T == T && ahead_.hash == cur_hash) {
@@ -457,8 +476,8 @@ private:
                 finish_reads(ahead_);
                 ahead_ = EngramReads{};
                 init_reads(cur, ahead_, T, pos0, cur_hash);
-                cur_next_issue = 0;
-                if (!eng_order.empty()) {
+                cur_next_issue = borrows() ? eng_order.size() : 0;
+                if (!eng_order.empty() && !borrows()) {
                     issue_layer_read(cur, eng_order[0], tokens, T, pos0, hist);
                     cur_next_issue = 1;
                 }
@@ -526,7 +545,7 @@ private:
             return en.layers.size();
         };
         const auto stage_one = [&](size_t k) -> bool {
-            if (k < cur.open.size() && !cur.open[k]) {
+            if (k < cur.open.size() && !cur.open[k] && !borrows()) {
                 issue_layer_read(cur, k, tokens, T, pos0, hist);
                 while (cur_next_issue < eng_order.size() &&
                        (staged[eng_order[cur_next_issue]] || cur.open[eng_order[cur_next_issue]]))
@@ -543,7 +562,7 @@ private:
             const size_t nk = next_unstaged();
             if (nk >= en.layers.size() || en.layers[nk] == il) return true;
             const int c = m_.card_of(en.layers[nk]);
-            if (held[c] || !cur.open[nk] || !m_.engram_reader().ready(cur.tickets[nk])) return true;
+            if (held[c] || !(borrows() ? m_.pair()->lend().table_there((int) nk) : cur.open[nk] && m_.engram_reader().ready(cur.tickets[nk]))) return true;
             if (!stage_one(nk)) return false;
             held[c] = true;
             return true;
@@ -636,6 +655,11 @@ private:
             if (il == yl && cut > 0 && segs_.empty() && !op_[card]->compress_batch(il, pos0, cut, cd.normed, st, err)) return fail(err);
             if (il == yl && cut > 0 && !segs_.empty() &&
                 !segs_[0].p->ops[card]->attention_part(*op_[card], segs_[0].part, 0, il, segs_[0].pos0(), cut, cd.normed, nullptr, st, err)) return fail(err);
+            int crossed = 0;
+            if (xr_)   // lab: LAB_TENSOR: a sub-chunk's rows cross while the next one computes
+                op_[card]->rows_done([this, st, il, Tf, &cd, &crossed, &err](float* rows, int k) {
+                    return xr_->push(m_.part().rank, rows, k, st) && ((crossed += k) >= Tf || !cd.ffn || cd.ffn->piece_over(il, false, st, err));
+                });
             if (Tf > 0 && segs_.empty() && !op_[card]->attention_batch(il, pos0 + r1, Tf, tokens + r1, cd.normed + (size_t) r1 * n, attn + (size_t) r1 * n, (int) n, st, err))
                 return fail(err);
             for (const Seg& s : segs_) {
@@ -644,6 +668,8 @@ private:
                     !s.p->ops[card]->attention_part(*op_[card], s.part, at, il, s.pos0() + off, s.n - off, cd.normed + (size_t) at * n, attn + (size_t) at * n, st, err))
                     return fail(err);
             }
+            if (xr_ && !xr_->finish(m_.part().rank, st)) return fail("deepseek41: the other card's part of the attention did not come");
+            if (xr_ && cd.ffn && !cd.ffn->piece_over(il, true, st, err)) return fail(err);
             cudaEventRecord(ev_[(size_t) il * 3 + 1], st);
             if (Tf > 0 && il < n_ffn) {
                 dump_rows("attn_out", il, pos0 + r1, Tf, attn + (size_t) r1 * n, n, card);
@@ -660,6 +686,7 @@ private:
                 if (!bias) bias = wf(il, "exp_probs_b.bias");
                 const float* nx = cd.normed + (size_t) r1 * n;
                 route_tokens(m_, il, nx, bias, Tf, ra, cd.rlogits, cd.ids, cd.rw, st, Tf >= 256 && n % 32 == 0);
+                if (xr_ && !(cd.ffn && cd.ffn->lends())) keep_own(cd.ids, Tf * K, il, m_.part().rank, st);
                 if (cd.ffn) {
                     if (!cd.ffn->prepare_routed(il, Tf, cd.ids, st, nx, err, cd.rw)) return fail(err);
                     if (Tf >= 256 && n % 32 == 0 && il + 1 < n_run && m_.card_of(il + 1) == card && !embd) cd.ffn->votes(il + 1, Tf, nx, cd.rlogits, st);   // lab
@@ -672,6 +699,8 @@ private:
                 dump_rows("ffn_moe_out", il, pos0 + r1, Tf, cd.moe, n, card);
                 dump_rows("ffn_shexp", il, pos0 + r1, Tf, cd.sh, n, card);
                 add(cd.moe, cd.sh, cd.sum, (int) (Tf * n), st);
+                if (xr_ && (!xr_->push(m_.part().rank, cd.sum, Tf, st) || !xr_->finish(m_.part().rank, st))) return fail("deepseek41: the other card's part of the experts did not come");
+                if (cd.ffn && !cd.ffn->sums_over(il, st, err)) return fail(err);
                 hc_post(cd.sum, cd.x + (size_t) r1 * 4 * n, coef_f + (size_t) r1 * kHcCoef, kHcCoef, Tf, (int) n, cd.x + (size_t) r1 * 4 * n, st);
                 op_[card]->adapt_chunk(il, At::Stream, cd.x + (size_t) r1 * 4 * n, cd.x + (size_t) r1 * 4 * n, Tf, st);
                 dump_rows("l_out", il, pos0 + r1, Tf, cd.x + (size_t) r1 * 4 * n, 4 * n, card);
@@ -772,6 +801,7 @@ private:
     cudaEvent_t ev_in_ = nullptr;     // card 1's part: its span's start (recorded and timed on card 1)
     float* h_x_ = nullptr;   // the pinned staging of a hand-off with no link: the rows, and the FFN's pre-mix
     float* h_c_ = nullptr;
+    TensorRows* const xr_ = m_.pair() != nullptr ? &m_.pair()->rows() : nullptr;   // lab: LAB_TENSOR: the partial rows' way between the two cards
     std::string err_;
     std::string dump_dir_;
     bool dual_ready_ = false;
@@ -779,7 +809,6 @@ private:
 
 #include "prefill_split_shares.hpp"
 #include "prefill_dual.hpp"
-
 }  // namespace
 
 int narrow_rows(const DsModel& model) {

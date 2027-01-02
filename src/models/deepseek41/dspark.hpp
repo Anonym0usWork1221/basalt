@@ -14,6 +14,9 @@
 #include "models/deepseek41/dspark_kernels.hpp"
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -116,7 +119,8 @@ public:
     bool draft_end(DsparkDraft& out, std::string& err);
     /// Runs `count` blocks in batched GPU passes (chunked internally), producing outputs bitwise identical to calling
     /// `draft_begin` + `draft_end` for each item in turn.
-    bool draft_batch(const DsparkBatchItem* items, int count, DsparkDraft* out, std::string& err);
+    /// `beside` runs on the host while the card works at the first pass. (lab: LAB_TENSOR: both cards call it alike; the second card's `out` stays as it is and may be null.)
+    bool draft_batch(const DsparkBatchItem* items, int count, DsparkDraft* out, std::string& err, const std::function<void()>& beside = {});
     /// Forgets window `w`'s rows at or above `pos`: another conversation's rows are not to be read.
     void forget_from(int w, int64_t pos);
     /// Forgets the whole of window `w`.

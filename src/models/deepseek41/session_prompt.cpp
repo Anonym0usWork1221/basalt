@@ -30,15 +30,15 @@ struct LabLaps {
                           c.ids, c.stage, c.read, c.blobs, c.used, 1e-3 * c.mb, c.read > 0 ? c.mb / c.read : 0.0, c.ahead, c.ahead_used);
         static const char* const path = std::getenv("LAB_LOG");   // the same numbers in a file: the server keeps an engine's lines to itself
         if (std::FILE* const f = path != nullptr && *path != 0 ? std::fopen(path, "a") : nullptr; f != nullptr) {
-            std::fprintf(f, "%d tokens: %s | routing %.0f, stage %.0f, drive %.0f ms: %ld of %ld experts, %.1f GB; read ahead %ld, used %ld; crossed ahead %ld, used %ld; planning %.0f, the processor %ld experts, %ld rows, inputs %.0f, computing %.0f, waited for %.0f ms\n", n, text.c_str(), c.ids, c.stage, c.read, c.blobs, c.used, 1e-3 * c.mb, c.ahead, c.ahead_used, c.up,
-                         c.up_used, c.plan, c.cpu_experts, c.cpu_rows, c.cpu_in, c.cpu_run, c.join);
+            std::fprintf(f, "%d tokens: %s | routing %.0f, stage %.0f, drive %.0f ms: %ld of %ld experts, %.1f GB; read ahead %ld, used %ld; crossed ahead %ld, used %ld, lent %ld; planning %.0f, the processor %ld experts, %ld rows, inputs %.0f, computing %.0f, waited for %.0f ms\n", n, text.c_str(), c.ids, c.stage, c.read, c.blobs, c.used, 1e-3 * c.mb, c.ahead, c.ahead_used, c.up,
+                         c.up_used, c.lent, c.plan, c.cpu_experts, c.cpu_rows, c.cpu_in, c.cpu_run, c.join);
             std::fclose(f);
         }
         c = {};
     }
 };
 
-static std::string lab_closed;   // lab: the parts of the last prompt's end
+static thread_local std::string lab_closed;   // lab: the parts of the last prompt's end (LAB_TENSOR: each card's on its thread)
 
 // lab: LAB_PROMPT_TIGHT=MiB: a prompt's workspaces hold its own rows instead of the next power of two, and this much stays free beside
 // them instead of 1.25 GiB. The cards' experts give up that much less, which the reply would read again. -1: as before
@@ -55,9 +55,60 @@ static bool lab_gives_more(int device) {
     if (ok) cudaFree(p);
     return ok;   // make_prefill_fit clears the error of a refusal
 }
-static int lab_own_chunk(int tokens, bool split) { return std::clamp((tokens + 63) / 64 * 64, prefillp::least_chunk(), prefillp::max_chunk(split)); }
+
+static int lab_own_chunk(int tokens, int most) { return std::clamp((tokens + 63) / 64 * 64, prefillp::least_chunk(), most); }
+
+// lab: LAB_TENSOR: every new token goes through decode windows, whose two halves and sums the decode path has already
+model::Result Session::read_windows(const model::PrefillRequest& r) {
+    const auto begin = [pos = r.pos, n = r.n_tokens, more = r.more, after = std::max<int64_t>(r.rows_after, 0)](Session& s) -> model::Result {
+        if (!s.can_resume(pos, pos + n + after)) return {model::Status::Error, kSkippedRows};
+        s.sync_rewind(pos);
+        s.settle_tier();
+        std::string e;
+        if (!s.flush_features(pos, e)) return {model::Status::Error, e};
+        if (!s.in_prompt_ || pos == 0) s.forget_tier_use();
+        s.in_prompt_ = more;
+        s.reply_from_ = -1;
+        if (!s.ensure_positions(pos + n, e)) return {s.op_[0]->kv_pool_short() ? model::Status::Refused : model::Status::Error, e};
+        return {};
+    };
+    if (model::Result b = on_both([&] { return begin(*this); }, begin); !b.ok()) return b;
+    std::string err;
+    if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
+        in_prompt_ = mate_->in_prompt_ = false;
+        return {model::Status::Error, err};
+    }
+    return {};
+}
 
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
+    return mate_ != nullptr ? prefill_pair(r) : prefill_own(r, nullptr);
+}
+
+// lab: LAB_TENSOR: each card reads the prompt with its half of every layer, and the partial rows cross (tensor_rows.hpp); a few tokens go through decode windows
+model::Result Session::prefill_pair(const model::PrefillRequest& r) {
+    bool windows[2] = {false, false};
+    m_.pair()->rows().begin(), m_.pair()->lend().begin();
+    const auto half = [](Session& s, const model::PrefillRequest& q, bool& w) -> model::Result {
+        try {
+            model::Result x = s.prefill_own(q, &w);
+            if (!x.ok()) s.m_.pair()->rows().give_up();
+            return x;
+        } catch (...) {
+            s.m_.pair()->rows().give_up();
+            throw;
+        }
+    };
+    model::PrefillRequest quiet = r;   // the first card's session reports
+    quiet.progress = {}, quiet.live = {}, quiet.stop = {}, quiet.checkpoint = {};
+    const model::Result res = on_both([&] { return half(*this, r, windows[0]); }, [&](Session& m) { return half(m, quiet, windows[1]); });
+    if (!res.ok()) return res;
+    if (windows[0] != windows[1]) return {model::Status::Error, "deepseek41: the two cards would read the prompt in different ways"};
+    return windows[0] ? read_windows(r) : model::Result{};
+}
+
+// `windows`: a pair's: set instead of reading the tokens through decode windows, which the leader does for both cards behind this.
+model::Result Session::prefill_own(const model::PrefillRequest& r, bool* windows) {
     if (!can_resume(r.pos, r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0))) return {model::Status::Error, kSkippedRows};
     sync_rewind(r.pos);
     settle_tier();
@@ -83,6 +134,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         // instead of reopening a prompt workspace just for a handful of tokens
         const int step_tail = m_.prompt_dims().stq_dq_bytes > 0 ? kStqStepTailTokens : kStepTailTokens;
         if (!prefill_ && !r.more && r.n_tokens < step_tail && std::max(prev_plan, plan_tokens) >= kLendTierTokens) {
+            if (windows) return *windows = true, model::Result{};
             if (!ensure_positions(r.pos + r.n_tokens, err)) return prompt_failed(err);
             if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
                 in_prompt_ = false;
@@ -124,6 +176,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                     } else {
                         close_prompt_path(/*reset_prompt=*/!r.more);
                     }
+                    if (windows) return *windows = true, model::Result{};
                     if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
                         in_prompt_ = false;
                         return {model::Status::Error, err};
@@ -169,6 +222,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     }
     // a short tail of a read in chunks takes the decode path on the whole tier, as after a read that closed for the windows
     if (prefill_ && !short_prompt_) close_prompt_path(/*reset_prompt=*/false);
+    if (windows) return *windows = true, model::Result{};
     {
         std::string err;
         if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
@@ -282,6 +336,7 @@ size_t Session::running_bytes() const {
 }
 
 void Session::end_prompt() {
+    if (mate_ != nullptr) (void) m_.pair()->run([m = mate_] { m->end_prompt(); return true; });
     in_prompt_ = false;
     reply_from_ = -1;   // lab
     reopen_plan_ = 0;
@@ -428,6 +483,11 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
 model::Result Session::kv_back(int64_t positions) {
     if (positions > m_.context()) return {model::Status::Refused, "deepseek41: positions past the context"};
     std::string e;
+    if (mate_ != nullptr) {   // lab: no room on either card: the request waits or is refused, and the pair goes on
+        model::Result theirs;
+        (void) m_.pair()->run([&] { theirs = mate_->kv_back(positions); return true; });
+        if (!theirs.ok()) return theirs;
+    }
     if (ensure_positions(positions, e)) return {};
     for (int c = 0; c < nc_; ++c)
         if (op_[(size_t) c]->kv_pool_short()) return {model::Status::Refused, e};
@@ -444,10 +504,12 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int64_t rows_after,
     // Prefill + AttnBatch directly when switching slots so short prompts avoid cudaFree/cudaMalloc churn.
     void*& holder = m_.short_prompt_holder();
     if (holder && holder != this) static_cast<Session*>(holder)->detach_short_prompt();
-    if (m_.shared_prefill() && prefillp::short_prefill_reusable(short_prompt_, m_.shared_prefill()->capacity(), tokens)) {
+    TensorRows* const pair = m_.pair() != nullptr ? &m_.pair()->rows() : nullptr;   // lab: LAB_TENSOR: both cards take the same pieces
+    const auto agreed = [&](bool mine) { return pair ? pair->both(m_.part().rank, mine) : mine; };
+    if (agreed(m_.shared_prefill() && prefillp::short_prefill_reusable(short_prompt_, m_.shared_prefill()->capacity(), tokens))) {
         LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};
         void* sts[2] = {stream_on(0), stream_on(head_)};
-        if (m_.shared_prefill()->rebind(ops_a, sts, err)) {
+        if (agreed(m_.shared_prefill()->rebind(ops_a, sts, err))) {
             prefill_ = m_.shared_prefill();
             holder = this;
             return true;
@@ -471,33 +533,35 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int64_t rows_after,
         }
         free_b = std::min(free_b, c == 1 ? f + narrow_less(tokens) : f);
     }
+    if (pair) free_b = pair->least(m_.part().rank, free_b);
     // the reserve stays free through the read: the chunk halves to fit above it
     std::string te;
     uint64_t floor_b = 0;
     for (int c = 0; c < nc_; ++c)
         if (const core::ExpertTier* tier = op_[(size_t) c]->expert_tier(te)) floor_b = std::max(floor_b, tier->free_floor());
+    if (pair) floor_b = ~pair->least(m_.part().rank, ~floor_b);   // the larger one
     const bool beside = short_prompt_;
     const uint64_t margin = std::max(lab_tight() >= 0 ? (uint64_t) lab_tight() << 20 : beside ? prefillp::kShortMargin : prefillp::kMargin, floor_b);
     // a short read keeps its reusable 1024-token workspace when the tiers leave room for it; when they do not,
     // plan for its own size: the chunk this prompt needs may be smaller and still fit beside them, so the run
     // reads it without lending the VRAM expert tier
     int plan_t = beside ? prefillp::kShortChunk : tokens;   // the token count the standing plan was made for
-    prefillp::Fit fit = prefillp::plan_chunk(d, free_b, margin, plan_t, prefillp::max_chunk(split_));
+    prefillp::Fit fit = prefillp::plan_chunk(d, free_b, margin, plan_t, prompt_chunk_most());
     // If the budget changed, let the caller retry without the retained slots before narrowing a chunk.
-    const auto* direct = !beside && !split_ ? ops_->expert_tier(te) : nullptr;
+    const auto* direct = !beside && !split_ && !pair ? ops_->expert_tier(te) : nullptr;
     const bool retained = direct && direct->keeping_for_prompt();
-    if (retained && fit.chunk < prefillp::plan_chunk(d, UINT64_MAX, 0, plan_t).chunk) return false;
+    if (retained && fit.chunk < prefillp::plan_chunk(d, UINT64_MAX, 0, plan_t, prompt_chunk_most()).chunk) return false;
     if (beside && !fit.chunk && tokens < plan_t) {
         plan_t = tokens;
-        fit = prefillp::plan_chunk(d, free_b, margin, plan_t, prefillp::max_chunk(split_));
+        fit = prefillp::plan_chunk(d, free_b, margin, plan_t, prompt_chunk_most());
     }
-    if (const int own = lab_own_chunk(tokens, split_); lab_tight() >= 0 && tokens <= own && (!fit.chunk || own < fit.chunk || fit.chunk < tokens) &&   // one pass, where it has room: a second one reads most experts again
+    if (const int own = lab_own_chunk(tokens, prompt_chunk_most()); lab_tight() >= 0 && tokens <= own && (!fit.chunk || own < fit.chunk || fit.chunk < tokens) &&   // one pass, where it has room: a second one reads most experts again
                                                prefillp::chunk_bytes(d, own, tokens) + margin <= free_b)
         fit.chunk = own, plan_t = tokens;
     else if (prefillp::small() && !lent && tokens <= own && fit.chunk < tokens)   // the tiers are asked for the rest of the room first: every further pass brings its RAM experts over the bus again
         fit.chunk = 0, fit.error = "no room for the prompt in one pass";
     // Only widen a read that would run as two home windows. Leave full read-ahead alone.
-    const bool widen = !beside && !split_ && !retained && fit.chunk == prefillp::kHomeChunk &&
+    const bool widen = !beside && !split_ && !pair && !retained && fit.chunk == prefillp::kHomeChunk &&
                        plan_t >= prefillp::kMaxChunk && prefillp::peer_windows(d, prefillp::kMaxChunk) &&
                        prefillp::runtime_chunk_bytes(d, prefillp::kMaxChunk, plan_t) + margin <= free_b;
     if (widen) fit.chunk = prefillp::kMaxChunk;
@@ -520,6 +584,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int64_t rows_after,
             std::string w;
             fits = core::device_memory(m_.card_device(c), f, total_b, w) && f >= after && (lab_tight() < 0 || lab_gives_more(m_.card_device(c)));
         }
+        if (pair) fits = pair->both(m_.part().rank, fits);
         if (fits) {
             cudaGetLastError();   // a larger size that did not fit left its error behind
             if (!windows && dual_prompt_ok(tokens, cap, rows_after, text_prompt)) {
@@ -575,14 +640,14 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int64_t rows_after,
         basalt::log::warn("basalt deepseek41", "the workspaces of a prompt of %d tokens did not fit in chunks of %d: %s (%s), %lld MiB were free", tokens, cap, e.empty() ? "too little stays free" : e.c_str(),
                           cudaGetErrorString(left), (long long) (free_b >> 20));
         if (retained) return false;
-        if (prefillp::small() && !lent && tokens <= lab_own_chunk(tokens, split_)) break;   // the tiers are asked first, as above
+        if (prefillp::small() && !lent && tokens <= lab_own_chunk(tokens, prompt_chunk_most())) break;   // the tiers are asked first, as above
     }
     if (err.empty()) err = "deepseek41: not enough free device memory for the prompt workspaces";
     return false;
 }
 
 bool Session::dual_prompt_ok(int tokens, int cap, int64_t rows_after, bool text_prompt) const {
-    if (split_ || short_prompt_ || !text_prompt || !m_.diag_dump().empty()) return false;
+    if (split_ || m_.pair() != nullptr || short_prompt_ || !text_prompt || !m_.diag_dump().empty()) return false;
     const int yl = prefillp::prompt_skip_layer(m_.tiers().prompt_skip, g_.n_layers, g_.compress_ratio,
                                                m_.pack().engram.layers);
     if (yl <= 0) return false;
@@ -598,9 +663,9 @@ bool Session::dual_prompt_ok(int tokens, int cap, int64_t rows_after, bool text_
 
 uint64_t Session::prefill_lend_bytes(int tokens, int64_t rows_after, bool text_prompt) const {
     const prefillp::Dims d = m_.prompt_dims();
-    int c = prefillp::max_chunk(split_);
+    int c = prompt_chunk_most();
     while (c / 2 >= tokens && c / 2 >= prefillp::kMinChunk) c /= 2;
-    if (lab_tight() >= 0) return prefillp::chunk_bytes(d, std::min(c, lab_own_chunk(tokens, split_)), tokens) + ((uint64_t) (lab_tight() + 160) << 20);   // the desktop on the first card takes 50 to 150 MiB more at times: a pass cut in two costs far more
+    if (lab_tight() >= 0) return prefillp::chunk_bytes(d, std::min(c, lab_own_chunk(tokens, prompt_chunk_most())), tokens) + ((uint64_t) (lab_tight() + 160) << 20);   // the desktop on the first card takes 50 to 150 MiB more at times: a pass cut in two costs far more
     // one card's long STQ read asks for its copy-ahead buffer too, where take_ahead() would take it: not beside a peer card and
     // not where experts are read from the file (the pinned ring is theirs), and not for a prompt shorter than the chunks that
     // copy ahead, whatever the workspace's size; a workspace takes it only when it fits
@@ -618,9 +683,9 @@ uint64_t Session::prefill_lend_bytes(int tokens, int64_t rows_after, bool text_p
 // lab: LAB_NARROW: what the second card does not need of the scratch for a prompt of `tokens`
 uint64_t Session::narrow_less(int tokens) const {
     if (wide_ || !split_) return 0;
-    int c = prefillp::max_chunk(split_);
+    int c = prompt_chunk_most();
     while (c / 2 >= tokens && c / 2 >= prefillp::kMinChunk) c /= 2;
-    if (lab_tight() >= 0) c = std::min(c, lab_own_chunk(tokens, split_));
+    if (lab_tight() >= 0) c = std::min(c, lab_own_chunk(tokens, prompt_chunk_most()));
     return prefillp::narrow_saving(m_.prompt_dims(), c, narrow_rows(m_));
 }
 
@@ -697,7 +762,7 @@ bool Session::open_prompt_path(int n_tokens, bool text_prompt) {
     short_prompt_ = n_tokens <= prefillp::kShortPrompt;   // its workspaces fit beside the copies
     if (short_prompt_) return false;
     // Leave room for the original chunk size and KV growth. A failed fit can still release the whole extension.
-    if (!split_ && t->can_keep_for_prompt()) {
+    if (!split_ && !m_.part().on() && t->can_keep_for_prompt()) {
         uint64_t free_b = 0, total = 0;
         if (core::device_memory(m_.card_device(0), free_b, total, e) &&
             t->keep_for_prompt(prefill_lend_bytes(n_tokens, 0, text_prompt) + m_.context_bytes(), free_b)) return true;
@@ -713,7 +778,10 @@ void Session::settle_tier() {
     std::string e;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
-        if (core::ExpertTier* t = op_[(size_t) c]->expert_tier(e)) t->settle();
+        if (core::ExpertTier* t = op_[(size_t) c]->expert_tier(e)) {
+            t->settle();
+            if (!prefill_ || short_prompt_) t->keep_low();   // (a long read's workspaces take what was free on purpose)
+        }
     }
 }
 
@@ -726,6 +794,7 @@ void Session::forget_tier_use() {
         core::OnDevice here(cs_[(size_t) c].dev);
         if (core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr) {
             t->forget_use();
+            if (const char* n = std::getenv("LAB_CHECK_TIER")) t->check_held(std::atoi(n));   // lab
         }
     }
 }

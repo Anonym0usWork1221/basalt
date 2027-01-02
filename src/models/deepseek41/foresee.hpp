@@ -2,6 +2,8 @@
 // token or more". It is asked once a window, on the card that runs the early layer; what it names and nobody holds is read from the drive while the layers in between run.
 #pragma once
 
+#include <cuda_runtime.h>
+
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -30,13 +32,13 @@ public:
     static const char* paths();   ///< LAB_FORESEE: one file, or several with a colon between them; null: off
     /// The layer whose experts' input the map in this file reads, or -1.
     static int layer_of(const std::string& path);
-    /// Reads the file and puts the map on the current card.
-    bool open(const std::string& path, int n_embd, int n_expert, int n_layers, std::string& err);
+    /// Reads the file and puts the map on the current card. `mine` (layer, expert; lab: LAB_TENSOR): only the experts it says yes to are named.
+    bool open(const std::string& path, int n_embd, int n_expert, int n_layers, std::string& err, const std::function<bool(int, int)>& mine = {});
     ~Foresee();
 
     int layer() const { return k_; }
-    uint64_t bytes() const { return ((uint64_t) rank_ * (uint64_t) (n_embd_ + n_)) * 2; }
-    /// Starts the map on the rows x [n_tokens][n_embd] (on the card) behind what `stream` holds.
+    uint64_t bytes() const { return ((uint64_t) rank_ * (uint64_t) (n_embd_ + n_)) * (a8_ != nullptr ? 1 : 2); }
+    /// Starts the map on the rows x [n_tokens][n_embd] (on the card) behind what `stream` holds, on a stream of its own: what comes next on `stream` waits only until the rows are copied.
     void ask(const float* x, int n_tokens, void* stream);
     /// The names of the last ask once they have landed, best first: how many, or -1 while they have not; each answer is given once.
     int take(const Name*& names);
@@ -46,9 +48,15 @@ private:
     int k_ = -1, rank_ = 0, n_embd_ = 0, n_ = 0, from_ = 0;   ///< n_: the experts it names, all of the layers from `from_ / n_expert` on
     std::vector<int32_t> reads_;
     float *in_ = nullptr, *in_dev_ = nullptr;
-    uint16_t *a_ = nullptr, *b_ = nullptr;   ///< fp16 [rank][n_embd], [rank][n]
+    uint16_t *a_ = nullptr, *b_ = nullptr;   ///< fp16 [rank][n_embd], [n][rank]
+    int8_t *a8_ = nullptr, *b8_ = nullptr;   ///< ... or 8 bits behind a scale a direction and an expert (LAB_TENSOR)
+    float *as_ = nullptr, *bs_ = nullptr;
+    float* x_ = nullptr;                     ///< [kRows][n_embd]: the rows of the last ask
+    cudaStream_t st_ = nullptr;
+    cudaEvent_t ev_ = nullptr;
     float *bias_ = nullptr, *shift_ = nullptr, *z_ = nullptr;   ///< [n], [rank] (null: a plain product), [rows][rank]
     int* count_ = nullptr;
+    int32_t* ids_ = nullptr;   ///< the experts behind the columns, where they are not all of them
     struct Out {
         volatile uint32_t seq;
         int n;
@@ -59,12 +67,29 @@ private:
     bool asked_ = false;
 };
 
+/// A look ahead's matrix in 8 bits: the router of a later layer for the rows an earlier one reads (DsModel::early_gate), or one fitted to what was recorded. It names what is read ahead, no more.
+struct Names8 {
+    Names8() = default;
+    ~Names8();
+    Names8(const Names8&) = delete;
+    Names8& operator=(const Names8&) = delete;
+    /// gate [n_expert][n_embd], add [n_expert] or null, on the current card.
+    bool open(const float* gate, const float* add, int n_expert, int n_embd);
+    /// LAB_NAMES=FILE[:FILE]: matrices fitted to recorded rows, for the next layer and for the one behind it: int32 {0x464d414e, layers ahead, matrices, n_expert, n_embd, 0}, then per layer int8 [n_expert][n_embd], fp32 scale and shift [n_expert].
+    static const char* files();
+    bool take(const int8_t* q, const float* sc, const float* add, int n_expert, int n_embd);
+    void logits(const float* x, int T, float* out, void* stream) const;   ///< x [T][n_embd], out [T][n_expert]
+    int8_t* w = nullptr;
+    float *scale = nullptr, *shift = nullptr;
+    int E = 0, n = 0;
+};
+
 /// The maps of a running model, once for all its chats (they take turns), and which window asked them last.
 class SeeShared {
 public:
     static bool wanted() { return Foresee::paths() != nullptr; }
     /// Opens every file of LAB_FORESEE on the card (`device_of(layer)`) that runs its layer.
-    bool open(const std::function<int(int)>& device_of, int n_embd, int n_expert, int n_layers, std::string& err);
+    bool open(const std::function<int(int)>& device_of, int n_embd, int n_expert, int n_layers, std::string& err, const std::function<bool(int, int)>& mine = {});
     ~SeeShared();
     uint64_t bytes() const;
 

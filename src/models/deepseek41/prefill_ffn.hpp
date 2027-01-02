@@ -87,6 +87,18 @@ public:
         (void) pos0;
         (void) more;
     }
+    /// lab: LAB_LEND: routed() takes the router's choices of both cards and shares the experts out itself (prompt_lend.hpp).
+    virtual bool lends() const { return false; }
+    /// lab: with LAB_TENSOR: the layer's sum has crossed to the other card on `stream`; what the next layer will probably need may go to the card now.
+    virtual bool sums_over(int layer, void* stream, std::string& err) {
+        (void) layer, (void) stream, (void) err;
+        return true;
+    }
+    /// lab: LAB_UP_TURNS: a piece of layer `layer`'s attention is computed on `stream`, or (`last`) all its pieces have crossed: the next of what this layer will probably need may go to the card.
+    virtual bool piece_over(int layer, bool last, void* stream, std::string& err) {
+        (void) layer, (void) last, (void) stream, (void) err;
+        return true;
+    }
     /// lab: LAB_PROMPT_VOTES: layer `layer`'s router looks at the rows of the layer before it (x: [T][n_embd]) and says which experts will probably matter there: the drive reads the
     /// missing ones among them while this layer is computed. A guess decides nothing: the layer's own router does. `logits`: scratch [T][n_expert].
     virtual void votes(int layer, int n_tokens, const float* x, float* logits, void* stream) {

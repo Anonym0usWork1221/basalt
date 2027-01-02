@@ -92,7 +92,7 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
     const int c_load = tid >> 4, l16 = tid & 15;
 
     // Load scaled Q (32 x 512 floats = 4096 float4 = 8 float4/thread) -> FP16 in smem.
-    const float4* qg4 = reinterpret_cast<const float4*>(a.q + ((size_t) t * kAttnHeads + h0) * kAttnHeadDim);
+    const float4* qg4 = reinterpret_cast<const float4*>(a.q + ((size_t) t * a.heads + h0) * kAttnHeadDim);
     const float sc_q = a.scale;
 #pragma unroll
     for (int i = tid; i < M * (kAttnHeadDim / 4); i += kThreads) {
@@ -329,8 +329,8 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
             rotate_pair(x0, x1, pos_f, step, a.rope.mscale, true);
             rotate_pair(y0, y1, pos_f, step, a.rope.mscale, true);
         }
-        *reinterpret_cast<float2*>(a.out + ((size_t) t * kAttnHeads + h0 + row) * kAttnHeadDim + dd) = make_float2(x0, x1);
-        *reinterpret_cast<float2*>(a.out + ((size_t) t * kAttnHeads + h0 + row + 8) * kAttnHeadDim + dd) = make_float2(y0, y1);
+        *reinterpret_cast<float2*>(a.out + ((size_t) t * a.heads + h0 + row) * kAttnHeadDim + dd) = make_float2(x0, x1);
+        *reinterpret_cast<float2*>(a.out + ((size_t) t * a.heads + h0 + row + 8) * kAttnHeadDim + dd) = make_float2(y0, y1);
     }
 }
 
@@ -348,7 +348,7 @@ void launch_fused(const MqaArgs& a, bool sparse, cudaStream_t s) {
         cudaFuncSetAttribute(mqa_tc_fused_kernel<kPacked>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kSmemBytes);
         if (dev >= 0 && dev < 64) attr[dev].store(true, std::memory_order_release);
     }
-    mqa_tc_fused_kernel<kPacked><<<dim3(kAttnHeads / kBlockHeads, a.n_tokens), kThreads, kSmemBytes, s>>>(a, sparse);
+    mqa_tc_fused_kernel<kPacked><<<dim3(a.heads / kBlockHeads, a.n_tokens), kThreads, kSmemBytes, s>>>(a, sparse);
     check("mqa_tc_fused");
 }
 

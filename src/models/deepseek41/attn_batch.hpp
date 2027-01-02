@@ -5,6 +5,7 @@
 #include "basalt/models/deepseek41/attn_index.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -32,6 +33,7 @@ constexpr int kAttnBatchRows = 1024;   ///< tokens per dense sub-chunk
 class AttnBatch {
 public:
     virtual ~AttnBatch() = default;
+    std::function<bool(float* rows, int n)> after;   ///< lab: LAB_TENSOR: `run` calls it behind each sub-chunk, whose output rows are queued on the stream
     /// Attention of `layer` over T tokens at pos0.. (x: normed input [T][n_embd]; out: [T][n_embd]). Layers run in order
     /// 0..n-1 for one chunk; the layer-0 call starts a chunk.
     virtual bool run(int layer, int64_t pos0, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;

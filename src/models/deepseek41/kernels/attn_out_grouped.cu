@@ -217,13 +217,13 @@ struct Q8Fmt {
 // grid (rows per group, tokens * groups); block (32, 4): one output row per block.
 template <typename F>
 __global__ void __launch_bounds__(WARPS * WARP, 1)
-wo_a_grouped_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x, float* __restrict__ y) {
+wo_a_grouped_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x, float* __restrict__ y, int groups) {
     constexpr int kGroupIn = kAttnGroupIn;
     constexpr int blocks_per_row = kGroupIn / F::kElems;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row = int(blockIdx.x);
     const int tg = int(blockIdx.y);          // token * 8 + group
-    const int g = tg % kAttnGroups;
+    const int g = tg % groups;
     const typename F::Block* wg = w + (size_t) g * kAttnOutRank * blocks_per_row;
     const Q81Block* xc = x + (size_t) tg * (kGroupIn / 32);
     float tmp = 0.0f;
@@ -236,14 +236,14 @@ wo_a_grouped_kernel(const typename F::Block* __restrict__ w, const Q81Block* __r
 #pragma unroll
     for (int l = 0; l < WARPS - 1; ++l) tmp += partial[l][threadIdx.x];
     tmp = warp_sum(tmp);
-    if (threadIdx.x == 0) y[(size_t) (tg / kAttnGroups) * (kAttnGroups * kAttnOutRank) + (size_t) g * kAttnOutRank + row] = tmp;
+    if (threadIdx.x == 0) y[(size_t) (tg / groups) * (groups * kAttnOutRank) + (size_t) g * kAttnOutRank + row] = tmp;
 }
 
 // grid (rows per group, groups); block (32, 4): one output row of one group for all NT tokens, each weight block read
 // once. A token's sums run in the one-token kernel's order, so its row is bitwise that kernel's.
 template <typename F, int NT>
 __global__ void __launch_bounds__(WARPS * WARP, 1)
-wo_a_grouped_tokens_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x, float* __restrict__ y) {
+wo_a_grouped_tokens_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x, float* __restrict__ y, int groups) {
     constexpr int kGroupIn = kAttnGroupIn;
     constexpr int blocks_per_row = kGroupIn / F::kElems;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
@@ -257,7 +257,7 @@ wo_a_grouped_tokens_kernel(const typename F::Block* __restrict__ w, const Q81Blo
         const typename F::Block* wb = wg + (size_t) row * blocks_per_row + kbx;
 #pragma unroll
         for (int t = 0; t < NT; ++t)
-            tmp[t] += F::dot(wb, x + (size_t) (t * kAttnGroups + g) * (kGroupIn / 32) + kbx * (F::kElems / 32), F::kqs(tid));
+            tmp[t] += F::dot(wb, x + (size_t) (t * groups + g) * (kGroupIn / 32) + kbx * (F::kElems / 32), F::kqs(tid));
     }
     __shared__ float partial[WARPS - 1][NT][WARP];
     if (threadIdx.y > 0) {
@@ -271,42 +271,43 @@ wo_a_grouped_tokens_kernel(const typename F::Block* __restrict__ w, const Q81Blo
 #pragma unroll
         for (int l = 0; l < WARPS - 1; ++l) tmp[t] += partial[l][t][threadIdx.x];
         tmp[t] = warp_sum(tmp[t]);
-        if (threadIdx.x == 0) y[(size_t) t * (kAttnGroups * kAttnOutRank) + (size_t) g * kAttnOutRank + row] = tmp[t];
+        if (threadIdx.x == 0) y[(size_t) t * (groups * kAttnOutRank) + (size_t) g * kAttnOutRank + row] = tmp[t];
     }
 }
 
 template <typename F>
-void launch(const void* wo_a, const void* xq, float* oa, int n_tokens, cudaStream_t s) {
-    const dim3 grid(kAttnOutRank, kAttnGroups), block(WARP, WARPS);
+void launch(const void* wo_a, const void* xq, float* oa, int n_tokens, int groups, cudaStream_t s) {
+    const dim3 grid(kAttnOutRank, groups), block(WARP, WARPS);
     const auto* w = static_cast<const typename F::Block*>(wo_a);
     const auto* x = static_cast<const Q81Block*>(xq);
     switch (n_tokens) {
-        case 1: wo_a_grouped_kernel<F><<<grid, block, 0, s>>>(w, x, oa); break;
-        case 2: wo_a_grouped_tokens_kernel<F, 2><<<grid, block, 0, s>>>(w, x, oa); break;
-        case 3: wo_a_grouped_tokens_kernel<F, 3><<<grid, block, 0, s>>>(w, x, oa); break;
-        case 4: wo_a_grouped_tokens_kernel<F, 4><<<grid, block, 0, s>>>(w, x, oa); break;
-        case 5: wo_a_grouped_tokens_kernel<F, 5><<<grid, block, 0, s>>>(w, x, oa); break;
-        case 6: wo_a_grouped_tokens_kernel<F, 6><<<grid, block, 0, s>>>(w, x, oa); break;
-        case 7: wo_a_grouped_tokens_kernel<F, 7><<<grid, block, 0, s>>>(w, x, oa); break;
-        default: wo_a_grouped_tokens_kernel<F, 8><<<grid, block, 0, s>>>(w, x, oa); break;
+        case 1: wo_a_grouped_kernel<F><<<grid, block, 0, s>>>(w, x, oa, groups); break;
+        case 2: wo_a_grouped_tokens_kernel<F, 2><<<grid, block, 0, s>>>(w, x, oa, groups); break;
+        case 3: wo_a_grouped_tokens_kernel<F, 3><<<grid, block, 0, s>>>(w, x, oa, groups); break;
+        case 4: wo_a_grouped_tokens_kernel<F, 4><<<grid, block, 0, s>>>(w, x, oa, groups); break;
+        case 5: wo_a_grouped_tokens_kernel<F, 5><<<grid, block, 0, s>>>(w, x, oa, groups); break;
+        case 6: wo_a_grouped_tokens_kernel<F, 6><<<grid, block, 0, s>>>(w, x, oa, groups); break;
+        case 7: wo_a_grouped_tokens_kernel<F, 7><<<grid, block, 0, s>>>(w, x, oa, groups); break;
+        default: wo_a_grouped_tokens_kernel<F, 8><<<grid, block, 0, s>>>(w, x, oa, groups); break;
     }
 }
 
 }  // namespace
 
-bool wo_a_grouped(int type, const void* wo_a, const void* xq, float* oa, int n_tokens, void* stream) {
+bool wo_a_grouped(int type, const void* wo_a, const void* xq, float* oa, int n_tokens, void* stream, int groups) {
+    if (groups < 1 || groups > kAttnGroups) basalt::throw_invalid("wo_a_grouped: groups");
     if (type == 46) {
         if (n_tokens < 1) basalt::throw_invalid("wo_a_grouped: tokens");
-        kernels::native_mxfp8_mmvq_grouped(wo_a, xq, oa, kAttnGroupIn, kAttnOutRank, kAttnGroups, n_tokens, stream);
+        kernels::native_mxfp8_mmvq_grouped(wo_a, xq, oa, kAttnGroupIn, kAttnOutRank, groups, n_tokens, stream);
         return true;
     }
     const auto s = static_cast<cudaStream_t>(stream);
-    if (kernels::native_mmvq_streamed(type, wo_a, xq, oa, kAttnGroupIn, kAttnOutRank, kAttnGroups, n_tokens, stream)) return true;   // lab: LAB_KW
+    if (kernels::native_mmvq_streamed(type, wo_a, xq, oa, kAttnGroupIn, kAttnOutRank, groups, n_tokens, stream)) return true;   // lab: LAB_KW
     if (type != 14 && type != 13 && type != 8) return false;
     if (n_tokens < 1 || n_tokens > 8) basalt::throw_invalid("wo_a_grouped: tokens");
-    if (type == 14) launch<Q6Fmt>(wo_a, xq, oa, n_tokens, s);
-    else if (type == 13) launch<Q5Fmt>(wo_a, xq, oa, n_tokens, s);
-    else launch<Q8Fmt>(wo_a, xq, oa, n_tokens, s);
+    if (type == 14) launch<Q6Fmt>(wo_a, xq, oa, n_tokens, groups, s);
+    else if (type == 13) launch<Q5Fmt>(wo_a, xq, oa, n_tokens, groups, s);
+    else launch<Q8Fmt>(wo_a, xq, oa, n_tokens, groups, s);
     if (cudaGetLastError() != cudaSuccess) basalt::throw_runtime("wo_a_grouped: launch failed");
     return true;
 }

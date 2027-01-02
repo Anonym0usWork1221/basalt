@@ -26,6 +26,7 @@
 #include "models/deepseek41/places.hpp"
 #include "models/deepseek41/prompt_host.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
+#include "models/deepseek41/tensor_pair.hpp"
 
 #include <array>
 #include <cstdlib>
@@ -51,6 +52,8 @@ inline bool lab_vhead() {
     static const bool on = [] { const char* v = std::getenv("LAB_VHEAD"); return v != nullptr && v[0] == '1'; }();
     return on;
 }
+
+void lab_mem(const char* what);   ///< lab: LAB_MEM=1: the current card's free memory and what it lost since the last call there
 
 struct DevTensor {
     void* ptr = nullptr;
@@ -123,6 +126,8 @@ public:
     /// il's own), BF16 on il's card; null without. `early_bias`: a layer's routing bias on the host.
     SeeShared* see() const { return see_.get(); }   ///< lab: LAB_FORESEE
     const uint16_t* early_gate(int il) const { return (size_t) il < early_gate_.size() ? (const uint16_t*) early_gate_[(size_t) il] : nullptr; }
+    const Names8* names8(int il) const { return (size_t) il < names8_.size() ? names8_[(size_t) il].get() : nullptr; }   ///< lab: LAB_TENSOR: the same in 8 bits
+    const Names8* names_far(int il) const { return (size_t) il < names_far_.size() ? names_far_[(size_t) il].get() : nullptr; }   ///< lab: LAB_NAMES: ... for layer il + 2
     const std::vector<float>& early_bias(int layer) const { return early_bias_[(size_t) layer]; }
     /// True when router tensor `name` is stored natively as BF16 on the device (either BF16 in pack or verified exact F32).
     bool router_stored_bf16(const std::string& name, const TensorRef& t) const {
@@ -130,7 +135,12 @@ public:
     }
     /// 2-bit proxy and shared scratch for kernels::q6k_vhead (live on card_device(head_card())); null when absent.
     void* vhead_proxy() const { return vhead_proxy_; }
+    /// lab: LAB_TENSOR_HEAD: each card's proxy holds its half of the output table's rows alone (the first card the first half); the rows themselves are all on the first card.
+    bool head_divided() const { return tensor_head_wanted() && part_.on(); }
     void* vhead_ws() const { return vhead_ws_; }
+    /// ... for the `n` quantized rows `x`, on both cards: the second one looks through its half and hands over what it found; the first gets every row's logits in y [n][n_vocab], the best of both halves scored exactly.
+    /// `place`: the first of the exchange's places (kScanModel, kScanDraft); `scratch`: q6k_vhead_scratch_bytes.
+    void divided_head(const void* x, float* y, int n, int place, void* scratch, void* stream) const;
     /// The adapters served beside the weights; null: none.
     const adapter::Bank* adapters() const { return pack_.geo.adapter_rank > 0 ? &bank_ : nullptr; }
     adapter::Places places() const { return adapter_places(pack_.geo, pack_.engram.layers, pack_.engram.hash.n_cols() * 256); }
@@ -184,7 +194,7 @@ public:
     /// The sessions that will hold a context each.
     int sessions() const { return tiers_.sessions > 0 ? tiers_.sessions : 1; }
     /// Rows of the sessions' batch windows (model::batch_window_rows): every session's window side by side, at most kMaxRows.
-    int batch_rows() const { return deepseek41::window_rows(sessions()); }
+    int batch_rows() const { return tensor_batches() ? std::min(deepseek41::window_rows(sessions()), kPairRows) : deepseek41::window_rows(sessions()); }
     /// What the flags ask of the expert tiers.
     const model::LoadRequest& tiers() const { return tiers_; }
     void set_tiers(const model::LoadRequest& req) { tiers_ = req; }
@@ -248,6 +258,10 @@ public:
     PromptHost& prompt_host() const { return prompt_host_; }
     /// The image encoders' cuBLAS handle, opened by the expert tier at load when images are on.
     VisionBlas& vision_blas() const { return vision_blas_; }
+    /// lab: LAB_TENSOR=1: what this model's card computes of a layer, the pair it belongs to (null: none), and the first card's: the second card's model.
+    const TensorPart& part() const { return part_; }
+    TensorPair* pair() const { return pair_.get(); }
+    DsModel* mate() const { return mate_.get(); }
 
 private:
     friend struct Synthetic;   // adapter_parity.cpp: one layer without a pack
@@ -258,6 +272,20 @@ private:
 
     /// Opens the pack and allocates every dense tensor, their reads queued in `reads`.
     bool load(core::LoadPlan& reads, bool ple_ram, std::string& err);
+    /// lab: LAB_TENSOR: this card's part of a matrix that the pair divides (false: the whole one is loaded as usual, or `err` is set).
+    bool load_part(const std::string& name, const TensorRef& t, DevTensor& d, std::string& err);
+    bool half_head_proxy(const TensorRef& t, std::string& err);   // lab: LAB_TENSOR_HEAD
+    bool open_names8(int il, const std::vector<float>& own, const std::vector<float>& later, const std::vector<float>& gate, std::string& err, uint64_t& total);   // lab: LAB_EARLY
+    void open_own_pool() const;   // lab: LAB_TENSOR
+    /// plan in two steps: the first session and the pools' budgets; then, behind the expert tier, the other sessions.
+    model::Result plan_begin(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>& sessions);
+    model::Result plan_end(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions);
+    model::Result check_floors(const model::LoadRequest& req);
+    model::Result plan_pair(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>& sessions);
+    TensorPart part_;                          // lab
+    std::shared_ptr<TensorPair> pair_;         // lab
+    std::unique_ptr<DsModel> mate_;            // lab: the second card's model and its sessions, one for each of this model's
+    std::vector<std::unique_ptr<model::ModelSession>> mate_sessions_;
 
     core::LoadPlan* planning_ = nullptr;
     CacheFormat cache_format_ = CacheFormat::Fp8;
@@ -267,6 +295,8 @@ private:
     adapter::Bank bank_;
     std::unique_ptr<SeeShared> see_;           // lab
     std::vector<void*> early_gate_;            // lab
+    std::vector<std::unique_ptr<Names8>> names8_, names_far_;
+    bool load_names(std::string& err, uint64_t& total);   ///< LAB_NAMES
     std::vector<std::vector<float>> early_bias_;
     std::unordered_set<std::string> router_bf16_;   ///< F32 router tensors verified exact BF16 at open/plan time
     void* vhead_proxy_ = nullptr;             ///< 2-bit proxy of Q6_K output.weight on card_device(head_card())

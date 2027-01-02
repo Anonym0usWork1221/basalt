@@ -34,6 +34,7 @@
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
+#include "models/deepseek41/prompt_lend.hpp"
 #include "models/deepseek41/prefill_reads.hpp"
 #include "basalt/prefill/moe_stq.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
@@ -172,6 +173,11 @@ private:
         std::vector<float> many_w;                          // their weights, [T][k], where the rows come back summed by token
         size_t many_rows = 0;                               // the rows that come back
         bool many_sum = false, many_ok = true;
+        uint64_t lend_turn = 0;                             // lab: LAB_LEND: the layer's turn; the second pool's rows: where they come to lie, how many, whether summed by token
+        int64_t mate_at = 0;
+        size_t mate_rows = 0;
+        bool mate_sum = false;
+        const float* mate_acc = nullptr;
         double many_in = 0.0, many_run = 0.0;               // ms: the inputs' way to the host, the computing
         bool prefix_rows = false;
         int64_t cpu_at = 0;                      // the CPU rows' first row in the layer's rows
@@ -228,6 +234,23 @@ private:
                     std::vector<int>& used, Share& s, int32_t* map_h, void* stream, std::string& err,
                     void* input_ready_event = nullptr);
     bool finish_share(Share& s, void* stream, std::string& err, void* rows_over = nullptr);
+    // prefill_ffn_lend.cpp
+    bool lends() const override;
+    bool sums_over(int il, void* stream, std::string& err) override;
+    bool piece_over(int il, bool last, void* stream, std::string& err) override;
+    const PromptLend::Costs& lend_costs(int il);
+    bool lend_share(int il, int T, const float* x, const float* w, const std::vector<std::vector<int32_t>>& by, std::vector<int>& used, Share& s, int32_t* map_h, std::string& err);
+    void lend_places(int tl, const std::vector<std::vector<int32_t>>& by, std::vector<PromptLend::Lent>& lent);
+    bool lend_home(Share& s, void* rows_over, std::string& err);
+    void lend_settle();
+    void lend_count(const Share& s);
+    /// Where an expert of the layer at work is: its own store's answer, or what the other card's thread said of a lent one.
+    core::ExpertTier::Source where(int il, int e) const {
+        if (lent_at_.empty() || m_.part().owns(il, e)) return tier_->locate(il - tier_lo_, e);
+        core::ExpertTier::Source s;
+        s.pinned = lent_at_[(size_t) e];
+        return s;
+    }
     bool start_many(Share& s, int tl, int T, const float* x, int64_t at, int32_t* map_h);   // lab: LAB_CPU_MANY (prefill_ffn_lab.cpp)
     bool finish_many(Share& s, void* rows_over, std::string& err);
     static void lab_join(Share& s);
@@ -332,7 +355,12 @@ private:
     };
     std::vector<Up> up_;
     int up_layer_ = -1;
+    bool up_waits_ = false;           // lab: LAB_UP_LATE: they cross behind the layer's sum (sums_over)
+    cudaEvent_t over_ev_ = nullptr;
+    uint8_t* swap_ = nullptr;         // lab: LAB_SWAP_OVER: room for one expert on the card, on its way from its slot to the stage
+    size_t up_sent_ = 0;              // lab: LAB_UP_TURNS: so many of up_ are on their way
     bool early_up(int il, std::string& err);
+    bool up_send(size_t to, std::string& err);
     const Up* crossed(int il, int e) const {
         if (up_layer_ != il) return nullptr;
         for (const Up& u : up_)
@@ -343,6 +371,12 @@ private:
     std::vector<float> many_hw_;      // the layer's weights on the host, when the part that leaves out light experts has read them
     float* h_w_ = nullptr;            // lab: the same as they come with the routing (pinned), so that the host need not wait for what the card computes behind it
     bool w_staged_ = false;
+    std::vector<const uint8_t*> lent_at_;   // lab: LAB_LEND: [expert] of the layer at work: where a lent one lies in RAM
+    std::vector<uint8_t*> lent_keep_;       // ... and the place in the other store that takes it once it is read
+    std::vector<std::pair<int, int>> promised_;   // the second card's store: layer, expert: a place given before the bytes were there
+    std::vector<int32_t> own_ids_;
+    PromptLend::Costs lend_costs_;
+    double lend_link_[2] = {0.0, 0.0};      // bytes a second
     std::vector<std::vector<int32_t>> by_;   // each expert's pairs of the layer; kept from layer to layer for its memory
     cudaStream_t back_ = nullptr;     // lab: LAB_COLDEST: the copies from the card to RAM: the bus carries both directions at once
     cudaEvent_t sum_done_ = nullptr;   // lab: LAB_EARLY_UP: the layer's sum has read the map and the rows

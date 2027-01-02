@@ -7,6 +7,18 @@
 #include <algorithm>
 #include <limits>
 
+#include "basalt/artifact/dequant.hpp"
+#include "basalt/core/one_room.hpp"
+
+#include <atomic>
+#include <fstream>
+#include <thread>
+
+extern "C" {   // src/kernels/cpu/ggml/ggml_quants.c
+void quantize_row_q4_K_ref(const float* x, void* y, int64_t k);
+void quantize_row_q5_K_ref(const float* x, void* y, int64_t k);
+}
+
 namespace basalt::models::deepseek41 {
 namespace {
 
@@ -187,7 +199,7 @@ DsparkDrafter::Impl::~Impl() {
     if (stage_st) cudaStreamSynchronize(stage_st);
     if (br_st) cudaStreamSynchronize(br_st);
     if (st) cudaStreamSynchronize(st);
-    for (void* p : allocs) cudaFree(p);
+    for (void* p : allocs) basalt::core::one_room::give(p);
     if (owned_vproxy) cudaFree(owned_vproxy);
     if (vhead_ws) cudaFree(vhead_ws);
     if (h_w1) cudaFreeHost(h_w1);
@@ -216,7 +228,8 @@ DsparkDrafter::Impl::~Impl() {
     if (ev1) cudaEventDestroy(ev1);
     for (cudaEvent_t e : ev_br)
         if (e) cudaEventDestroy(e);
-    if (g_body) cudaGraphExecDestroy(g_body);
+    for (cudaGraphExec_t e : g_stage)
+        if (e) cudaGraphExecDestroy(e);
     for (cudaGraphExec_t e : g_head)
         if (e) cudaGraphExecDestroy(e);
     for (cudaGraphExec_t e : g_head_draw)
@@ -235,7 +248,7 @@ DsparkDrafter::Impl::~Impl() {
 
 bool DsparkDrafter::Impl::alloc(void** p, size_t bytes) {
     void* v = nullptr;
-    if (cudaMalloc(&v, bytes) != cudaSuccess) return false;
+    if (basalt::core::one_room::take(&v, bytes) != cudaSuccess) return false;
     cudaMemset(v, 0, bytes);
     allocs.push_back(v);
     *p = v;
@@ -334,6 +347,70 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, std::string& err)
         }
         return upload_t(*t, tensor_payload_bytes(*t), &w.p);
     };
+    // lab: LAB_DRAFT_BITS=4: the stages' Q8_0 matrices are made Q4_K (`type` 12) or Q5_K (13) at the start, for a block takes the time to read them. They only guess: which tokens count is the model's choice
+    static const bool fewer = [] { const char* v = std::getenv("LAB_DRAFT_BITS"); return v != nullptr && v[0] == '4'; }();
+    const auto press = [&](const char* rows8, uint64_t n_in, uint64_t n_out, int type, W& w) {
+        const size_t block = type == 12 ? 144 : 176, to_row = (size_t) n_in / 256 * block, from_row = (size_t) n_in / 32 * 34;
+        std::vector<char> out(to_row * (size_t) n_out);
+        std::atomic<uint64_t> next{0};
+        const auto work = [&] {
+            std::vector<float> f((size_t) n_in);
+            for (uint64_t r0; (r0 = next.fetch_add(64)) < n_out;)
+                for (uint64_t r = r0; r < std::min(n_out, r0 + 64); ++r) {
+                    for (size_t b = 0; b < (size_t) n_in / 32; ++b) {
+                        const char* const q = rows8 + (size_t) r * from_row + b * 34;
+                        uint16_t half;
+                        std::memcpy(&half, q, 2);
+                        const float d = fp16_to_fp32(half);
+                        for (int i = 0; i < 32; ++i) f[b * 32 + (size_t) i] = d * (float) (int8_t) q[2 + i];
+                    }
+                    if (type == 12) quantize_row_q4_K_ref(f.data(), out.data() + (size_t) r * to_row, (int64_t) n_in);
+                    else quantize_row_q5_K_ref(f.data(), out.data() + (size_t) r * to_row, (int64_t) n_in);
+                }
+        };
+        std::vector<std::thread> th;
+        for (unsigned i = 1; i < std::max(2u, std::thread::hardware_concurrency() / 2); ++i) th.emplace_back(work);
+        work();
+        for (std::thread& t : th) t.join();
+        w.type = type;
+        return upload(out.data(), out.size(), &w.p);
+    };
+    const auto whole8 = [&](const TensorInfo& t, std::vector<char>& h) {
+        h.resize((size_t) tensor_payload_bytes(t));
+        std::ifstream f(section.path, std::ios::binary);
+        return f.seekg((std::streamoff) (section.offset + g->data_start() + t.offset)) && f.read(h.data(), (std::streamsize) h.size());
+    };
+    const auto wp = [&](const std::string& n, W& w, uint64_t in, uint64_t out) {   // a matrix that no card divides
+        const TensorInfo* t = fewer ? find(n) : nullptr;
+        std::vector<char> h;
+        if (t == nullptr || t->type != 8 || in % 256 != 0 || !dspark_projection_shape(*t, in, out)) return wt(n, w, in, out);
+        return whole8(*t, h) && press(h.data(), in, out, 13, w);
+    };
+    // lab: LAB_TENSOR: a matrix's part that this card multiplies with: half of its outputs or inputs, or the shared expert's part of the width (TensorPart)
+    const auto cut = [&](const std::string& n, W& w, uint64_t n_in, uint64_t n_out, bool rows, bool half, int type = 13) {
+        const TensorInfo* t = part.on() || fewer ? find(n) : nullptr;
+        if (!t || !dspark_projection_shape(*t, n_in, n_out)) return wt(n, w, n_in, n_out);   // (which says what is wrong with it)
+        w.type = (int) t->type;
+        const uint64_t row = tensor_payload_bytes(*t) / n_out;
+        const int size = (int) (rows ? n_out : n_in);
+        const uint64_t from = half ? (uint64_t) (part.rank * (size / part.of)) : (uint64_t) (part.on() ? part.from(size) : 0), keep = half ? (uint64_t) (size / part.of) : (uint64_t) part.width(size);
+        const bool narrow = fewer && t->type == 8 && (rows ? n_in : keep) % 256 == 0;
+        if (rows && !narrow) {
+            if (!alloc(&w.p, keep * row)) return false;
+            queue(t->offset + from * row, keep * row, w.p);
+            return true;
+        }
+        if (row * from % n_in != 0 || row * keep % n_in != 0) return false;
+        const uint64_t skip = row * from / n_in, width = row * keep / n_in;
+        std::vector<char> h;
+        if (!whole8(*t, h)) {
+            err = "dspark: cannot read " + n;
+            return false;
+        }
+        if (rows) return press(h.data() + from * row, n_in, keep, type, w);
+        for (uint64_t r = 0; r < n_out; ++r) std::memmove(h.data() + r * width, h.data() + r * row + skip, (size_t) width);
+        return narrow ? press(h.data(), keep, n_out, type, w) : upload(h.data(), (size_t) (n_out * width), &w.p);
+    };
     auto ft = [&](const std::string& n, float*& p, size_t expect) {
         const TensorInfo* t = find(n);
         if (!t) return false;
@@ -360,14 +437,17 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, std::string& err)
         Stage& s = stage[l];
         const std::string b = "blk." + std::to_string(l) + ".";
         const std::vector<int>& kp = keep[(size_t) l];
-        bool ok = wt(b + "attn_q_a.weight", s.wq_a, kN, kAttnQRank) &&
-                  wt(b + "attn_q_b.weight", s.wq_b, kAttnQRank, kAttnHeads * kAttnHeadDim) &&
-                  wt(b + "attn_kv.weight", s.wkv, kN, kLatent) &&
-                  wt(b + "attn_output_a.weight", s.wo_a, kAttnGroupIn, kAttnGroups * kAttnOutRank) &&
-                  wt(b + "attn_output_b.weight", s.wo_b, kAttnGroups * kAttnOutRank, kN) &&
-                  wt(b + "ffn_gate_shexp.weight", s.sh_gate, kN, kFF) && wt(b + "ffn_up_shexp.weight", s.sh_up, kN, kFF) &&
-                  wt(b + "ffn_down_shexp.weight", s.sh_down, kFF, kN) &&
-                  dspark_place_routed(s, b, kp, find, [&](void** dst, size_t bytes) { return alloc(dst, bytes); }, queue, err);
+        std::vector<int> own;   // lab: LAB_TENSOR: the experts that this card computes, by their place among the kept ones, as keep_own counts them (all without it)
+        for (size_t i = 0; i < kp.size(); ++i)
+            if (!part.on() || TensorPart::owner(l, (int) i) == part.rank) own.push_back(kp[i]);
+        bool ok = wp(b + "attn_q_a.weight", s.wq_a, kN, kAttnQRank) &&
+                  cut(b + "attn_q_b.weight", s.wq_b, kAttnQRank, kAttnHeads * kAttnHeadDim, true, true, 12) &&
+                  wp(b + "attn_kv.weight", s.wkv, kN, kLatent) &&
+                  cut(b + "attn_output_a.weight", s.wo_a, kAttnGroupIn, kAttnGroups * kAttnOutRank, true, true) &&
+                  cut(b + "attn_output_b.weight", s.wo_b, kAttnGroups * kAttnOutRank, kN, false, true, 12) &&
+                  cut(b + "ffn_gate_shexp.weight", s.sh_gate, kN, kFF, true, false) && cut(b + "ffn_up_shexp.weight", s.sh_up, kN, kFF, true, false) &&
+                  cut(b + "ffn_down_shexp.weight", s.sh_down, kFF, kN, false, false) &&
+                  dspark_place_routed(s, b, kp, find, [&](void** dst, size_t bytes) { return alloc(dst, bytes); }, queue, err, &own);
         ok = ok && ft(b + "attn_q_a_norm.weight", s.q_norm, 1280) && ft(b + "attn_kv_a_norm.weight", s.kv_norm, 512) &&
              ft(b + "attn_sinks.weight", s.sinks, 64) && ft(b + "attn_norm.weight", s.attn_norm, kN) &&
              ft(b + "ffn_norm.weight", s.ffn_norm, kN) && matrix(b + "hc_attn_fn.weight", s.hc_attn_fn, 4 * kN, 24) &&
@@ -391,11 +471,12 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, std::string& err)
     }
     const TensorInfo *t1 = find("markov_w1.weight"), *t2 = find("markov_w2.weight");
     if (!t1 || !t2) return false;
+    const bool heads = part.rank == 0;   // lab: LAB_TENSOR: the second card computes the stages alone
     if (!dspark_markov_tables(*t1, *t2, main.geo().n_vocab)) {
         err = "dspark: expected BF16 rank-256 Markov tables matching the target vocabulary";
         return false;
     }
-    {
+    if (heads) {
         core::LoadItem it;
         it.file = file;
         it.off = section.offset + g->data_start() + t1->offset;
@@ -415,7 +496,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, std::string& err)
         w1 = static_cast<const uint16_t*>(w1_tbl.dev);
         reads->add(it);
     }
-    if (!upload_t(*t2, tensor_payload_bytes(*t2), (void**) &w2)) {
+    if (heads && !upload_t(*t2, tensor_payload_bytes(*t2), (void**) &w2)) {
         err = "dspark: out of device memory (Markov tables)";
         return false;
     }
@@ -423,13 +504,14 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, std::string& err)
     // the main model's output matrix (the drafter has none of its own): read in place on the card that runs the
     // head, else copied from that card
     const DevTensor* h = main.tensor("output.weight");
-    if (!h) {
+    if (!h && heads) {
         err = "dspark: the main model has no output matrix";
         return false;
     }
     const int head_dev = main.card_device(main.head_card());
-    head.type = h->type;
-    if (device == head_dev) {
+    if (heads) head.type = h->type;
+    if (!heads) {
+    } else if (device == head_dev) {
         head.p = h->ptr;
         head_on_main = true;
     } else {
@@ -625,7 +707,8 @@ namespace dspark_detail {
 bool dspark_place_routed(RoutedWeights& s, const std::string& b, const std::vector<int>& k,
                          const std::function<const TensorInfo*(const std::string&)>& find,
                          const std::function<bool(void**, size_t)>& alloc,
-                         const std::function<void(uint64_t, size_t, void*)>& queue, std::string& err) {
+                         const std::function<void(uint64_t, size_t, void*)>& queue, std::string& err,
+                         const std::vector<int>* own) {
     const TensorInfo* gate = find(b + "ffn_gate_exps.weight");
     const TensorInfo* up = find(b + "ffn_up_exps.weight");
     const TensorInfo* down = find(b + "ffn_down_exps.weight");
@@ -655,12 +738,15 @@ bool dspark_place_routed(RoutedWeights& s, const std::string& b, const std::vect
     }
     // All three matrices have the same number of elements. Queue directly into the execution layout.
     const size_t one = tensor_payload_bytes(*gate) / kExperts;
-    const auto place = [&](const TensorInfo& t, void* dst, size_t row, size_t stride, size_t offset) {
-        for (size_t i = 0; i < k.size(); ++i)
-            queue(t.offset + (uint64_t) k[i] * row, row, (uint8_t*) dst + i * stride + offset);
+    const auto place_of = [&](const std::vector<int>& which, const TensorInfo& t, void* dst, size_t row, size_t stride, size_t offset) {
+        for (size_t i = 0; i < which.size(); ++i)
+            queue(t.offset + (uint64_t) which[i] * row, row, (uint8_t*) dst + i * stride + offset);
     };
+    const std::vector<int>& mine = own ? *own : k;
+    if (mine.empty()) return false;
+    const auto place = [&](const TensorInfo& t, void* dst, size_t row, size_t stride, size_t offset) { place_of(mine, t, dst, row, stride, offset); };
     if (type == GGML_TYPE_MXFP4) {
-        const size_t bytes = one * k.size() + kMxfp4Pad;
+        const size_t bytes = one * mine.size() + kMxfp4Pad;
         if (!alloc(&s.mx_gate, bytes) || !alloc(&s.mx_up, bytes) || !alloc(&s.mx_down, bytes)) return false;
         place(*gate, s.mx_gate, one, one, 0);
         place(*up, s.mx_up, one, one, 0);
@@ -671,7 +757,7 @@ bool dspark_place_routed(RoutedWeights& s, const std::string& b, const std::vect
             err = "dspark: " + b + "ffn expert layout does not match the GGUF rows";
             return false;
         }
-        if (!alloc(&s.native_experts, k.size() * s.layout.bytes)) return false;
+        if (!alloc(&s.native_experts, mine.size() * s.layout.bytes)) return false;
         place(*gate, s.native_experts, one, s.layout.bytes, 0);
         place(*up, s.native_experts, one, s.layout.bytes, s.layout.up_off);
         place(*down, s.native_experts, one, s.layout.bytes, s.layout.down_off);
@@ -679,7 +765,7 @@ bool dspark_place_routed(RoutedWeights& s, const std::string& b, const std::vect
     const auto place_rows = [&](const TensorInfo& t, float*& p, size_t row_floats) {
         const size_t row = row_floats * sizeof(float);
         if (!alloc((void**) &p, row * k.size())) return false;
-        place(t, p, row, row, 0);
+        place_of(k, t, p, row, row, 0);
         return true;
     };
     s.n_exp = (int) k.size();

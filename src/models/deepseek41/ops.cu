@@ -7,6 +7,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <cstdlib>
 
 #include <algorithm>
 #include <cstring>
@@ -298,6 +299,43 @@ __global__ void k_stage_routes(const int* ids, const float* w, int* to_ids, floa
 
 void stage_routes(const int32_t* ids, const float* w, int32_t* to_ids, float* to_w, int n, void* stream) {
     k_stage_routes<<<1, 64, 0, (cudaStream_t) stream>>>(ids, w, to_ids, to_w, n);
+}
+
+__global__ void k_keep_own(int32_t* ids, int n, int layer, int rank, int shift) {
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+        if (const int32_t e = ids[i]; e >= 0) ids[i] = ((layer + e) & 1) != rank ? -1 : e >> shift;
+}
+
+void keep_own(int32_t* ids, int n, int layer, int rank, void* stream, bool close) {
+    k_keep_own<<<1, 64, 0, (cudaStream_t) stream>>>(ids, n, layer, rank, close ? 1 : 0);
+}
+
+// lab: one block a row; the row's largest value, then the sum of the others' chances against it.
+__global__ void k_row_sure(const float* x, int n, float* out) {
+    __shared__ float s[32];
+    const int r = (int) blockIdx.x, tx = (int) threadIdx.x, nt = (int) blockDim.x, warps = nt / 32;
+    const float* v = x + (size_t) r * n;
+    float m = -INFINITY;
+    for (int i = tx; i < n; i += nt) m = fmaxf(m, v[i]);
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, o));
+    if (tx % 32 == 0) s[tx / 32] = m;
+    __syncthreads();
+    m = s[0];
+    for (int w = 1; w < warps; ++w) m = fmaxf(m, s[w]);
+    __syncthreads();
+    float z = 0.0f;
+    for (int i = tx; i < n; i += nt) z += expf(v[i] - m);
+    for (int o = 16; o; o >>= 1) z += __shfl_down_sync(0xffffffffu, z, o);
+    if (tx % 32 == 0) s[tx / 32] = z;
+    __syncthreads();
+    if (tx != 0) return;
+    z = 0.0f;
+    for (int w = 0; w < warps; ++w) z += s[w];
+    out[r] = 1.0f / z;
+}
+
+void row_sure(const float* x, int n_rows, int n, float* out, void* stream) {
+    if (n_rows > 0) k_row_sure<<<(unsigned) n_rows, 1024, 0, (cudaStream_t) stream>>>(x, n, out);
 }
 
 void argmax_rows(const float* x, int n_rows, int n, int32_t* out, void* ws, void* stream) {

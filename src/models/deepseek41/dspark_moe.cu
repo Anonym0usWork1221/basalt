@@ -93,6 +93,7 @@ __global__ void __launch_bounds__(32) k_moe_group_warp(const int32_t* ids, int p
             is_live = loc < lim;
         }
         if (is_live) e = ids[p];
+        is_live = is_live && e >= 0;   // lab: LAB_TENSOR: the other card's
     }
     const uint32_t live_mask = __ballot_sync(0xffffffffu, is_live);
     const uint32_t dead_mask = active_mask & ~live_mask;
@@ -159,7 +160,7 @@ __global__ void __launch_bounds__(256) k_moe_group_block(const int32_t* ids, int
                 const int loc = live_stride > 0 ? (t % live_stride) : t;
                 ok = loc < lim;
             }
-            if (ok) {
+            if (ok && ids[p] >= 0) {
                 keys[nl++] = (uint64_t(uint32_t(ids[p])) << 32) | uint32_t(p);
             } else {
                 ws->dead_pair[nd++] = p;

@@ -70,6 +70,9 @@ using namespace dspark_detail;
 
 struct DsparkDrafter::Impl {
     const DsModel& main;
+    // lab: LAB_TENSOR: this card's half of the stages (the first card alone has the heads) and its end of the two cards' sums
+    const TensorPart part;
+    const TensorLink* const link;
     int device = 0;
     cudaStream_t st = nullptr, br_st = nullptr;
     cudaEvent_t ev0 = nullptr, ev_body = nullptr, ev1 = nullptr, ev_br[2] = {};
@@ -120,7 +123,7 @@ struct DsparkDrafter::Impl {
     float* x_mask = nullptr;   // the mask rows of the block's input, four streams each
 
     // solo graphs: the stages, then the head for the rows a window can use (greedy or stochastic draw)
-    cudaGraphExec_t g_body = nullptr;
+    cudaGraphExec_t g_stage[kStages] = {};   ///< one a stage: the card begins while the host still launches the later ones
     cudaGraphExec_t g_head[kT + 1] = {};
     cudaGraphExec_t g_head_draw[kT + 1] = {};
     // batched graphs (indexed by S in 2..kDsparkMaxBatchSlots): 4 segments around the 3 sparse_mqa_batch calls, plus head
@@ -169,7 +172,7 @@ struct DsparkDrafter::Impl {
     int graph_pause = 0;   // kGraphPause
     double ms_body = 0, ms_head = 0;
 
-    explicit Impl(const DsModel& m) : main(m) {}
+    explicit Impl(const DsModel& m) : main(m), part(m.pair() != nullptr ? m.part() : TensorPart{}), link(part.on() ? &m.pair()->link(part.rank) : nullptr) {}
     // dspark_load.cpp
     ~Impl();
     bool alloc(void** p, size_t bytes);
@@ -186,9 +189,10 @@ struct DsparkDrafter::Impl {
     void inject_staged(int w, int n);
     static void after(cudaStream_t from, cudaStream_t to, cudaEvent_t ev);
     // dspark_run.cpp
-    void run_routed(const Stage& s, int rows, const int32_t* live_rows, int live_stride);
-    void run_body();
+    void run_routed(int l, int rows, const int32_t* live_rows, int live_stride);
+    void run_body(int from, int to);
     void run_head(int n, bool draw_stochastic);
+    void run_head_share(int S, int n);   ///< lab: LAB_TENSOR_HEAD: the second card's half of the scan, for the first n rows of each of S blocks
     void run_stage_pre_attn_batch(int S, int l);
     void run_stage_post_ffn_batch(int S, int l);
     void run_body_batch_seg(int S, int seg);

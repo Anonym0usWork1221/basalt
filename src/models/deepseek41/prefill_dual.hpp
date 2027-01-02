@@ -3,7 +3,7 @@
 
 bool PrefillImpl::try_enable_dual(uint64_t after_bytes, uint64_t min_free_bytes) {
     if (dual_ready_) return true;
-    if (nc_ != 1 || !cd_[0].ffn || !dump_dir_.empty() || skip_layer() <= 0) return false;
+    if (nc_ != 1 || xr_ != nullptr || !cd_[0].ffn || !dump_dir_.empty() || skip_layer() <= 0) return false;
     const prefillp::Dims d = m_.prompt_dims();
     const uint64_t need = prefillp::dual_extra_bytes(d, cap_);
     if (need == 0 || (int64_t) cap_ * g_.n_used < prefillp::kAheadPairs || !cd_[0].ffn->can_dual_ahead(cap_)) return false;

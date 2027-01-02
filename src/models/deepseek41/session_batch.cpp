@@ -6,7 +6,7 @@ namespace basalt::models::deepseek41 {
 // a decode window with tensor dumps runs in turn
 bool Session::batch_ready() const {
     std::string e;
-    if (!dump_dir_.empty()) return false;
+    if (!dump_dir_.empty() || (tp_ != nullptr && !(tensor_batches() && mate_ != nullptr))) return false;   // lab: LAB_TENSOR without LAB_TENSOR_BATCH: the chats take turns
     for (int c = 0; c < nc_; ++c) {
         const core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
         if (!t || !op_[(size_t) c]->graph_capable()) return false;
@@ -82,10 +82,10 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     return true;
 }
 
-void Session::batch_care(const model::BatchView& v) {
-    if (wait_start().empty()) return;
+std::optional<Session::Care> Session::batch_care(const model::BatchView& v) {
+    if (wait_start().empty()) return std::nullopt;
     static const float usual = [] { const char* e = std::getenv("LAB_WAIT"); return e != nullptr ? (float) std::atof(e) : 1.0f; }();
-    const float slow = wait_start()[0].first;
+    const float slow = std::min(wait_start()[0].first, usual);
     uint32_t rows = 0;
     for (int i = 0; i < v.n; ++i) {
         Session* s = static_cast<Session*>(v.ss[i]);
@@ -99,16 +99,17 @@ void Session::batch_care(const model::BatchView& v) {
     const int was = card_;
     for (int c = 0; c < nc_; ++c) {
         set_card(c);
-        if (lossy_) lossy_->set_care(rows, usual, std::min(slow, usual));
+        if (lossy_) lossy_->set_care(rows, usual, slow);
     }
     set_card(was);
+    return Care{rows, usual, slow};
 }
 
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     err_.clear();
     LossyWindow lossy(*this);
-    batch_care(v);
-    if (batch_layers(v)) return true;
+    const std::optional<Care> care = batch_care(v);
+    if (mate_ != nullptr ? batch_pair(v, care) : batch_layers(v)) return true;
     err = err_.empty() ? "deepseek41: the batch window failed" : err_;
     return false;
 }
@@ -116,7 +117,7 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
 bool Session::batch_forward_stage0(const model::BatchView& v, std::string& err) {
     err_.clear();
     LossyWindow lossy(*this, 0, 1);
-    batch_care(v);
+    (void) batch_care(v);
     if (batch_layers_stage0(v)) return true;
     err = err_.empty() ? "deepseek41: stage 0 failed" : err_;
     return false;
@@ -125,7 +126,7 @@ bool Session::batch_forward_stage0(const model::BatchView& v, std::string& err) 
 bool Session::batch_forward_stage1(const model::BatchView& v, std::string& err) {
     err_.clear();
     LossyWindow lossy(*this, head_, head_ + 1);
-    batch_care(v);
+    (void) batch_care(v);
     if (batch_layers_stage1(v)) return true;
     err = err_.empty() ? "deepseek41: stage 1 failed" : err_;
     return false;
@@ -195,7 +196,11 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
 // The batch leaves its leader on the head card, where its last layers ran: end every batch back on the first,
 // where the engine is served.
 bool Session::batch_end(std::optional<cudaError_t> synced) {
-    const bool ok = synced == cudaSuccess;
+    bool ok = synced == cudaSuccess;
+    if (std::string e; std::exchange(pair_open_, false) && !together(ok, e)) {   // lab
+        if (ok) basalt::log::error("basalt deepseek41", "lab tensor: a window of several chats: %s", e.c_str());
+        ok = false;
+    }
     if (ok)
         for (const auto& [session, end] : batch_cells_) session->kv_valid_ = end;
     batch_cells_.clear();

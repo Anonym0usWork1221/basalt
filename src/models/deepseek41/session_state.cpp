@@ -51,10 +51,21 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
         s.peer_stream = stream_on(head_);
         s.peer_device = cs_[(size_t) head_].dev;
     }
+    if (mate_ != nullptr) {   // lab: both cards hold the whole state; the second copy is saved with the first, so that each card gets its own back
+        if (save && !on_both([] { return model::Result{}; }, [pos](Session& m) { m.sync_rewind(pos); return model::Result{}; }).ok()) return {model::Status::Error, "deepseek41: the second card's state"};
+        mate_->op_[0]->turn_regions(s.peer_regions);
+        s.peer_stream = mate_->stream_;
+        s.peer_device = mate_->cs_[0].dev;
+    }
     return {};
 }
 
-model::Result Session::running_restored(int64_t pos, const uint8_t*) {
+model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
+    if (mate_ != nullptr) {
+        model::Result r;
+        (void) m_.pair()->run([&] { r = mate_->running_restored(pos, head); return true; });
+        if (!r.ok()) return r;
+    }
     if (!ops_) return {model::Status::Error, "no state yet"};
     if (pos < 0 || pos > kv_valid_) return {model::Status::Error, "deepseek41: cannot restore running state past valid KV cells"};
     kv_valid_ = pos;
@@ -169,6 +180,12 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
 
 // The tokens below `positions` come back with them, so the n-gram history is the caller's `tokens`.
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
+    if (Session* const m = mate_; m != nullptr) {
+        mate_ = nullptr;   // (this card's own part below)
+        const auto own = [&] { return restore_cells(kv, positions); };
+        mate_ = m;
+        return on_both([&] { mate_ = nullptr; model::Result r = own(); mate_ = m; return r; }, [&kv, positions](Session& s) { return s.restore_cells(kv, positions); });
+    }
     if (!ops_) return {model::Status::Error, "no state yet"};
     if (positions > m_.context()) return {model::Status::Error, "deepseek41: positions past the context"};   // no room would help
     if (model::Result b = kv_back(positions); !b.ok()) return b;
@@ -231,10 +248,12 @@ void Session::cells_restored(int64_t positions) {
 model::Result Session::set_history(const int32_t* tokens, int64_t n) {
     if (prefill_) prefill_->cancel_ahead();
     hist_.assign(tokens, tokens + n);
+    if (mate_ != nullptr) (void) m_.pair()->run([&] { (void) mate_->set_history(tokens, n); return true; });
     return {};
 }
 
 void Session::kv_trim(int64_t positions) {
+    if (mate_ != nullptr) (void) m_.pair()->run([m = mate_, positions] { m->kv_trim(positions); return true; });
     const int64_t keep = std::max<int64_t>(0, positions);
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
@@ -277,8 +296,9 @@ int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
 }
 
 // Each card's expert tier wants the slots that caches closed back (core::ExpertTier::closed_wanted).
-uint64_t Session::kv_room_wanted(int64_t) {
+uint64_t Session::kv_room_wanted(int64_t positions) {
     uint64_t want = 0;
+    if (mate_ != nullptr) (void) m_.pair()->run([&] { want = mate_->kv_room_wanted(positions); return true; });
     std::string e;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
@@ -292,6 +312,7 @@ uint64_t Session::kv_room_wanted(int64_t) {
 // Caches gave room back (idle conversations left VRAM, a request's start trimmed its cells): the tiers' closed slots
 // open again.
 void Session::kv_room_take() {
+    if (mate_ != nullptr) (void) m_.pair()->run([m = mate_] { m->kv_room_take(); return true; });
     std::string e;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);

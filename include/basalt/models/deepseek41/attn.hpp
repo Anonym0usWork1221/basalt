@@ -67,6 +67,7 @@ struct QPathWeights {
     const void* wq_b;                                  ///< [32768 rows][1280]
     int wq_b_type;
     float rms_eps = 1e-20f;
+    int heads = kAttnHeads;                            ///< the heads wq_b holds: [heads * 512 rows] (a card of a tensor pair: its own)
 };
 
 /// Bytes of qr's q8_1 rows for n_tokens.
@@ -96,6 +97,7 @@ enum class LatentType { F32, F16, Fp8, Fp4 };
 /// (Fp8, Fp4) and (F16, F16), the model's caches, and (F16, F32), (F32, F32).
 struct MqaArgs {
     int n_tokens = 1;
+    int heads = kAttnHeads;                            ///< heads of q, sinks and the results (a multiple of 16)
     const float* q = nullptr;                          ///< [T][64][512]
     const void* win = nullptr;                         ///< ring [win_cap][512]
     LatentType win_type = LatentType::F32;
@@ -132,6 +134,7 @@ struct MqaBatchSeg {
 /// calling sparse_mqa() once per segment.
 struct MqaBatchArgs {
     int n_rows = 0;                                    ///< total rows across segments (1..kAttnMaxRows)
+    int heads = kAttnHeads;                            ///< as MqaArgs::heads
     int n_segs = 0;                                    ///< segments (1..kAttnMaxRows)
     int pos_stride = kAttnMaxTokens;                   ///< int32 stride inside each segment's dpos
     int win_cap = kAttnWindow;
@@ -162,6 +165,7 @@ struct AttnOutWeights {
     int wo_a_type;
     const void* wo_b;                                  ///< [5120 rows][8192]
     int wo_b_type;
+    int groups = kAttnGroups;                          ///< the groups of 8 heads that wo_a and wo_b's columns hold
 };
 
 size_t attn_out_scratch_bytes(int n_tokens);

@@ -117,7 +117,7 @@ bool KernelOps::ghost_wait(int il, int T, core::ExpertTier::Lookup& lk, const in
     const auto from = lap;
     if (!ghost_->run(ghost_->ctx, il)) return false;
     lab.lap(lab::kReadWait, lap);
-    tier_->note_wait(std::chrono::duration<double, std::milli>(lap - from).count());
+    tier_->note_wait(std::chrono::duration<double, std::milli>(lap - from).count(), /*goes_on=*/true);
     if (!tier_->run_reading_cpu(il - tier_lo_, gh_x_.data(), lk, start, tok, row, h_rows_, err)) return false;
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - gh_t0_).count();
     gh_ms_ += 0.05 * (std::min(ms, 20.0) - gh_ms_);

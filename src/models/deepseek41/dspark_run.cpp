@@ -5,22 +5,26 @@
 namespace basalt::models::deepseek41 {
 
 // Choose the stage's kernel while capturing the graph. The group table and all scratch stay on the device.
-void DsparkDrafter::Impl::run_routed(const Stage& s, int rows, const int32_t* live_rows, int live_stride) {
+void DsparkDrafter::Impl::run_routed(int l, int rows, const int32_t* live_rows, int live_stride) {
+    const Stage& s = stage[l];
     const int pairs = rows * kUsed;
+    const bool some = live_rows != nullptr || link != nullptr;   // not every pair is computed here
+    if (link != nullptr) keep_own(ids, pairs, l, part.rank, st, /*close=*/true);
     dspark_moe_group(ids, rows, kUsed, live_rows, live_stride, moe_gws, st);
     if (s.native_experts) {
-        dspark_moe_native_grouped(s.layout, s.native_experts, sh_q1, moe_gws, pairs, live_rows != nullptr, moe_scratch, moe_d, st);
+        dspark_moe_native_grouped(s.layout, s.native_experts, sh_q1, moe_gws, pairs, some, moe_scratch, moe_d, st);
     } else {
         dspark_moe_gate_up_grouped(s.mx_gate, s.mx_up, kN, kFF, sh_q1, moe_gws, pairs, kExpertClamp, moe_scratch, st);
-        dspark_moe_down_grouped(s.mx_down, kFF, kN, moe_scratch, moe_gws, pairs, live_rows != nullptr, moe_d, st);
+        dspark_moe_down_grouped(s.mx_down, kFF, kN, moe_scratch, moe_gws, pairs, some, moe_d, st);
     }
 }
 
 // The block's stages: its inputs (the metadata and the anchor's row, read from the mapped staging by a kernel: copy
-// nodes start a graph late; the mask rows), then every stage over all rows.
-void DsparkDrafter::Impl::run_body() {
+// nodes start a graph late; the mask rows), then every stage over all rows. Stages from..to-1: the first one brings the
+// inputs, the last one the head's rows.
+void DsparkDrafter::Impl::run_body(int from, int to) {
     const kernels::PdlScope pdl_body(true, true);
-    dspark_block_inputs(h_meta_dev, kMetaUpload, h_emb_dev, x_mask, kN, kT, dmeta, x, cur, st);
+    if (from == 0) dspark_block_inputs(h_meta_dev, kMetaUpload, h_emb_dev, x_mask, kN, kT, dmeta, x, cur, st);
     HcArgs hca;
     hca.n_embd = kN;
     hca.rms_eps = kEps;
@@ -31,7 +35,7 @@ void DsparkDrafter::Impl::run_body() {
     ra.n_embd = kN;
     ra.k = kUsed;
     ra.weight_scale = kExpertWeightScale;
-    for (int l = 0; l < kStages; ++l) {
+    for (int l = from; l < to; ++l) {
         const Stage& s = stage[l];
         after(st, br_st, ev_br[0]);
         {
@@ -51,10 +55,12 @@ void DsparkDrafter::Impl::run_body() {
             dspark_kv_rope(kvraw, s.kv_norm, dpos, kT, kEps, freq, blockkv, nullptr, 0, br_st);
         }
         QPathWeights qw{s.wq_a.p, s.wq_a.type, s.q_norm, s.wq_b.p, s.wq_b.type, kEps};
+        qw.heads = part.heads();   // lab: LAB_TENSOR: this card's half
         q_path(xq, qw, kT, dpos, rope, xq2, qr, q, st);
         after(br_st, st, ev_br[1]);
         MqaArgs a;
         a.n_tokens = kT;
+        a.heads = part.heads();
         a.q = q;
         a.win = s.ring;
         a.win_type = LatentType::F16;
@@ -66,13 +72,15 @@ void DsparkDrafter::Impl::run_body() {
         a.sel = dsel;
         a.n_sel = kT;
         a.comp_limit = dlim;
-        a.sinks = s.sinks;
+        a.sinks = s.sinks + part.head0();
         a.pos = dpos;
         a.rope = rope;
         a.xq_out = xq;
         sparse_mqa(a, mws, st);
         AttnOutWeights ow{s.wo_a.p, s.wo_a.type, s.wo_b.p, s.wo_b.type};
+        ow.groups = part.groups();
         attn_out_q8(xq, ow, kT, xq, oa, attn_o, st);
+        if (link != nullptr) tensor_sum(attn_o, kT, kN, *link, st);
         hc_post(attn_o, x, coef_a, kHcCoef, kT, kN, x2, st);
 
         after(st, br_st, ev_br[0]);
@@ -85,25 +93,27 @@ void DsparkDrafter::Impl::run_body() {
         router(normed, s.router, s.router_bias, kT, ra, rlogits, ids, rw, st);
         kernels::native_quantize_q8_1(normed, sh_q1, kN, kT, st);   // the routed and the shared experts' input
         after(st, br_st, ev_br[0]);
+        const int ff = part.width(kFF);
         // the last stage's routed experts run for the rows the head reads only: its other rows feed nothing
-        run_routed(s, kT, l == kStages - 1 ? dlive : nullptr, 0);
+        run_routed(l, kT, l == kStages - 1 ? dlive : nullptr, 0);
         {
             const kernels::PdlScope pdl_sh(true, true);
             if (s.sh_gate.type == 46 && s.sh_up.type == 46) {
-                kernels::native_mxfp8_mmvq_pair(s.sh_gate.p, s.sh_up.p, sh_q1, sh_g, sh_u, kN, kFF, kT, br_st);
+                kernels::native_mxfp8_mmvq_pair(s.sh_gate.p, s.sh_up.p, sh_q1, sh_g, sh_u, kN, ff, kT, br_st);
             } else {
-                kernels::native_mmvq(s.sh_gate.type, s.sh_gate.p, sh_q1, sh_g, kN, kFF, kT, br_st);
-                kernels::native_mmvq(s.sh_up.type, s.sh_up.p, sh_q1, sh_u, kN, kFF, kT, br_st);
+                kernels::native_mmvq(s.sh_gate.type, s.sh_gate.p, sh_q1, sh_g, kN, ff, kT, br_st);
+                kernels::native_mmvq(s.sh_up.type, s.sh_up.p, sh_q1, sh_u, kN, ff, kT, br_st);
             }
-            kernels::swiglu_clamped_q8_1(sh_g, sh_u, kExpertClamp, sh_q2, (int64_t) kT * kFF, br_st);
-            kernels::native_mmvq(s.sh_down.type, s.sh_down.p, sh_q2, sh_out, kFF, kN, kT, br_st);
+            kernels::swiglu_clamped_q8_1(sh_g, sh_u, kExpertClamp, sh_q2, (int64_t) kT * ff, br_st);
+            kernels::native_mmvq(s.sh_down.type, s.sh_down.p, sh_q2, sh_out, ff, kN, kT, br_st);
         }
         after(br_st, st, ev_br[1]);
         dspark_moe_combine(moe_d, rw, sh_out, kT, kUsed, kN, ffn_sum, st);
+        if (link != nullptr) tensor_sum(ffn_sum, kT, kN, *link, st);
         hc_post(ffn_sum, x2, coef_f[l & 1], kHcCoef, kT, kN, x, st);
     }
     // collapse with the last FFN's pre-mix (no head mix), norm
-    hc_pre_rms_norm(x, coef_f[(kStages - 1) & 1], kHcCoef, out_norm, kT, kN, kEps, hcout, normed, st);
+    if (to == kStages) hc_pre_rms_norm(x, coef_f[(kStages - 1) & 1], kHcCoef, out_norm, kT, kN, kEps, hcout, normed, st);
 }
 
 // The main model's output matrix and the Markov chain over the first `n` rows (row i is biased by the token before
@@ -120,6 +130,13 @@ bool DsparkDrafter::Impl::make_w2_bytes(std::string& err) {
     return true;
 }
 
+void DsparkDrafter::Impl::run_head_share(int S, int n) {
+    const kernels::PdlScope pdl_h(true, true);
+    if (S > 1 && n < kT) dspark_compact_rows(normed, S, kT, n, kN, cur, st);
+    kernels::native_quantize_q8_1(S > 1 && n < kT ? cur : normed, xq, kN, S * n, st);
+    main.divided_head(xq, nullptr, S * n, kScanDraft, vhead_ws, st);
+}
+
 void DsparkDrafter::Impl::run_head(int n, bool draw_stochastic) {
     const size_t V = (size_t) main.geo().n_vocab;
     if (n > 0) {
@@ -131,7 +148,9 @@ void DsparkDrafter::Impl::run_head(int n, bool draw_stochastic) {
         const kernels::PdlScope pdl_h(true, true);
         kernels::native_quantize_q8_1(normed, xq, kN, n, st);
         const void* vp = head_on_main ? main.vhead_proxy() : owned_vproxy;
-        if (vp && vhead_ws && kernels::q6k_vhead_supported(kN, (int) V, n)) {
+        if (main.head_divided()) {   // lab: LAB_TENSOR_HEAD
+            main.divided_head(xq, logits, n, kScanDraft, vhead_ws, st);
+        } else if (vp && vhead_ws && kernels::q6k_vhead_supported(kN, (int) V, n)) {
             kernels::q6k_vhead(vp, head.p, xq, logits, kN, (int) V, n, vhead_ws, st);
         } else {
             kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, n, st);
@@ -192,6 +211,7 @@ void DsparkDrafter::Impl::run_stage_pre_attn_batch(int S, int l) {
             dspark_kv_rope(kvraw, s.kv_norm, dpos_b, rows, kEps, freq, blockkv, nullptr, 0, br_st);
         }
         QPathWeights qw{s.wq_a.p, s.wq_a.type, s.q_norm, s.wq_b.p, s.wq_b.type, kEps};
+        qw.heads = part.heads();   // lab: LAB_TENSOR: this card's half
         q_path(xq, qw, rows, dpos_b, rope, xq2, qr, q, st);
     }
     after(br_st, st, ev_br[1]);
@@ -212,8 +232,10 @@ void DsparkDrafter::Impl::run_stage_post_ffn_batch(int S, int l) {
     ra.k = kUsed;
     ra.weight_scale = kExpertWeightScale;
     AttnOutWeights ow{s.wo_a.p, s.wo_a.type, s.wo_b.p, s.wo_b.type};
+    ow.groups = part.groups();
     const kernels::PdlScope pdl_post_attn(true, true);
     attn_out_q8(xq, ow, rows, xq, oa, attn_o, st);
+    if (link != nullptr) tensor_sum(attn_o, rows, kN, *link, st);
     hc_post(attn_o, x, coef_a, kHcCoef, rows, kN, x2, st);
 
     after(st, br_st, ev_br[0]);
@@ -225,20 +247,22 @@ void DsparkDrafter::Impl::run_stage_post_ffn_batch(int S, int l) {
     router(normed, s.router, s.router_bias, rows, ra, rlogits, ids, rw, st);
     kernels::native_quantize_q8_1(normed, sh_q1, kN, rows, st);
     after(st, br_st, ev_br[0]);
-    run_routed(s, rows, l == kStages - 1 ? dlive_b : nullptr, kT);
+    const int ff = part.width(kFF);
+    run_routed(l, rows, l == kStages - 1 ? dlive_b : nullptr, kT);
     {
         const kernels::PdlScope pdl_sh(true, true);
         if (s.sh_gate.type == 46 && s.sh_up.type == 46) {
-            kernels::native_mxfp8_mmvq_pair(s.sh_gate.p, s.sh_up.p, sh_q1, sh_g, sh_u, kN, kFF, rows, br_st);
+            kernels::native_mxfp8_mmvq_pair(s.sh_gate.p, s.sh_up.p, sh_q1, sh_g, sh_u, kN, ff, rows, br_st);
         } else {
-            kernels::native_mmvq(s.sh_gate.type, s.sh_gate.p, sh_q1, sh_g, kN, kFF, rows, br_st);
-            kernels::native_mmvq(s.sh_up.type, s.sh_up.p, sh_q1, sh_u, kN, kFF, rows, br_st);
+            kernels::native_mmvq(s.sh_gate.type, s.sh_gate.p, sh_q1, sh_g, kN, ff, rows, br_st);
+            kernels::native_mmvq(s.sh_up.type, s.sh_up.p, sh_q1, sh_u, kN, ff, rows, br_st);
         }
-        kernels::swiglu_clamped_q8_1(sh_g, sh_u, kExpertClamp, sh_q2, (int64_t) rows * kFF, br_st);
-        kernels::native_mmvq(s.sh_down.type, s.sh_down.p, sh_q2, sh_out, kFF, kN, rows, br_st);
+        kernels::swiglu_clamped_q8_1(sh_g, sh_u, kExpertClamp, sh_q2, (int64_t) rows * ff, br_st);
+        kernels::native_mmvq(s.sh_down.type, s.sh_down.p, sh_q2, sh_out, ff, kN, rows, br_st);
     }
     after(br_st, st, ev_br[1]);
     dspark_moe_combine(moe_d, rw, sh_out, rows, kUsed, kN, ffn_sum, st);
+    if (link != nullptr) tensor_sum(ffn_sum, rows, kN, *link, st);
     hc_post(ffn_sum, x2, coef_f[l & 1], kHcCoef, rows, kN, x, st);
 }
 
@@ -262,6 +286,7 @@ void DsparkDrafter::Impl::run_body_batch_seg(int S, int seg) {
 void DsparkDrafter::Impl::run_mqa_batch(int S, int l, const DsparkBatchItem* items) {
     MqaBatchArgs a;
     a.n_rows = S * kT;
+    a.heads = part.heads();
     a.n_segs = S;
     a.pos_stride = kT;
     a.win_cap = kWindowSlots;
@@ -270,7 +295,7 @@ void DsparkDrafter::Impl::run_mqa_batch(int S, int l, const DsparkBatchItem* ite
     a.n_sel = kT;
     a.q = q;
     a.sel = dsel_b;
-    a.sinks = stage[l].sinks;
+    a.sinks = stage[l].sinks + part.head0();
     a.qpos = dpos_b;
     a.rope = rope;
     a.xq_out = xq;
@@ -304,7 +329,9 @@ void DsparkDrafter::Impl::run_head_batch(int S, int n, bool draw_stochastic) {
         }
         kernels::native_quantize_q8_1(head_in, xq, kN, total_n, st);
         const void* vp = head_on_main ? main.vhead_proxy() : owned_vproxy;
-        if (vp && vhead_ws && kernels::q6k_vhead_supported(kN, (int) V, total_n)) {
+        if (main.head_divided()) {
+            main.divided_head(xq, logits, total_n, kScanDraft, vhead_ws, st);
+        } else if (vp && vhead_ws && kernels::q6k_vhead_supported(kN, (int) V, total_n)) {
             kernels::q6k_vhead(vp, head.p, xq, logits, kN, (int) V, total_n, vhead_ws, st);
         } else {
             kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, total_n, st);

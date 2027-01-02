@@ -40,6 +40,7 @@ std::unique_ptr<DsparkDrafter> DsparkDrafter::create(const DsModel& main, int de
     const int n_win = std::max(windows, 1);
     i->ring_pos.resize((size_t) n_win);
     i->batch_cap = std::clamp(n_win, 1, kDsparkMaxBatchSlots);
+    if (main.head_divided()) i->batch_cap = std::min(i->batch_cap, (kScanPlaces - kScanDraft) * kScanCols / kT);   // (each pass's rows need places of their own)
     i->mws_rows = std::min(i->batch_cap * kT, 20);
     try {
         if (!i->load(main.pack().dspark, err)) return nullptr;
@@ -56,7 +57,7 @@ void DsparkDrafter::attach_vhead_proxy(bool allow_owned) {
     Impl& d = *p_;
     core::OnDevice g(d.device);
     const size_t wsb = kernels::q6k_vhead_scratch_bytes();
-    if (d.head_on_main) {
+    if (d.head_on_main || d.main.head_divided()) {
         if (!d.main.vhead_proxy() || d.vhead_ws) return;
         if (cudaMalloc(&d.vhead_ws, wsb) != cudaSuccess || cudaMemset(d.vhead_ws, 0, wsb) != cudaSuccess) {
             if (d.vhead_ws) {
@@ -276,8 +277,16 @@ bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, s
             put_words(d.h_draw_meta, d.d_draw_meta, (int) (sizeof(DsparkDrawMeta) / 4), d.st);   // lab: a kernel's arguments: a copy would wait behind the window's promotions
         }
         cudaEventRecord(d.ev0, d.st);
-        if (!d.launch(d.g_body, [&] { d.run_body(); }, err)) return false;
+        // a graph a stage: a graph's launch takes the host about 0.2 ms for the whole body, in which the card would wait
+        for (int l = 0; l < kStages; ++l)
+            if (!d.launch(d.g_stage[l], [&] { d.run_body(l, l + 1); }, err)) return false;
         cudaEventRecord(d.ev_body, d.st);
+        if (d.part.rank != 0) {   // lab: LAB_TENSOR: the first card reads the rows; LAB_TENSOR_HEAD: this one helps to look through the output table
+            if (d.main.head_divided() && !d.launch(d.g_head[n_out], [&] { d.run_head_share(1, n_out); }, err)) return false;
+            cudaEventRecord(d.ev1, d.st);
+            d.block_live = true, d.block_w = w, d.block_drawn = false, d.block_pos = pos, d.block_anchor = anchor, d.n_out = n_out;
+            return true;
+        }
         cudaGraphExec_t& head_g = stochastic ? d.g_head_draw[n_out] : d.g_head[n_out];
         if (!d.make_w2_bytes(err)) return false;
         if (!d.launch(head_g, [&] { d.run_head(n_out, stochastic); }, err)) return false;
@@ -337,7 +346,7 @@ bool DsparkDrafter::draft_end(DsparkDraft& out, std::string& err) {
     return true;
 }
 
-bool DsparkDrafter::draft_batch(const DsparkBatchItem* items, int count, DsparkDraft* out, std::string& err) {
+bool DsparkDrafter::draft_batch(const DsparkBatchItem* items, int count, DsparkDraft* out, std::string& err, const std::function<void()>& beside) {
     if (count <= 0) return true;
     core::OnDevice g(p_->device);
     Impl& d = *p_;
@@ -349,13 +358,17 @@ bool DsparkDrafter::draft_batch(const DsparkBatchItem* items, int count, DsparkD
             return false;
         }
     }
+    const bool second = d.part.rank != 0;   // lab: LAB_TENSOR: it has no head, and nobody reads its guesses
+    bool said = !beside;
+    const auto meanwhile = [&] { if (!std::exchange(said, true)) beside(); };
     try {
         for (int base = 0; base < count; ) {
             const int S = std::min(d.batch_cap, count - base);
             if (S == 1) {
                 const DsparkBatchItem& it = items[base];
-                if (!draft_begin(it.window, it.anchor, it.pos, it.n_out, err, it.draw) || !draft_end(out[base], err))
-                    return false;
+                if (!draft_begin(it.window, it.anchor, it.pos, it.n_out, err, it.draw)) return false;
+                meanwhile();
+                if (!second && !draft_end(out[base], err)) return false;
                 base += 1;
                 continue;
             }
@@ -416,8 +429,11 @@ bool DsparkDrafter::draft_batch(const DsparkBatchItem* items, int count, DsparkD
             if (!d.launch(d.g_body_b[S][3], [&] { d.run_body_batch_seg(S, 3); }, err)) return false;
             cudaEventRecord(d.ev_body, d.st);
             cudaGraphExec_t& head_g = any_stochastic ? d.g_head_draw_b[S][max_n] : d.g_head_b[S][max_n];
-            if (!d.launch(head_g, [&] { d.run_head_batch(S, max_n, any_stochastic); }, err)) return false;
+            if (second) {
+                if (d.main.head_divided() && !d.launch(d.g_head_b[S][max_n], [&] { d.run_head_share(S, max_n); }, err)) return false;
+            } else if (!d.launch(head_g, [&] { d.run_head_batch(S, max_n, any_stochastic); }, err)) return false;
             cudaEventRecord(d.ev1, d.st);
+            meanwhile();
             const cudaError_t se = cudaStreamSynchronize(d.st);
             if (se != cudaSuccess) {
                 err = std::string("dspark draft_batch: ") + cudaGetErrorString(se);
@@ -429,7 +445,7 @@ bool DsparkDrafter::draft_batch(const DsparkBatchItem* items, int count, DsparkD
             d.blocks += S;
             d.ms_body += body;
             d.ms_head += all - body;
-            for (int s = 0; s < S; ++s) {
+            for (int s = 0; s < S && !second; ++s) {
                 const DsparkBatchItem& it = items[base + s];
                 DsparkDraft& o = out[base + s];
                 const int no = n_outs[s];

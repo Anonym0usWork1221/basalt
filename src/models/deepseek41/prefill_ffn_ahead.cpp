@@ -48,7 +48,7 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
     if (lab_share && !lab_cpu_share(il, T, w, by, used, s, stays, tok_row, err)) return false;
     prefillp::CpuPrefillRates rates;
     const bool adaptive = !lab_share && T >= 128 && pinned > 0 && host.share_rows == prefillp::kCpuShareRows &&
-                          prefillp::adaptive_cpu_allowed(m_.cards(), tier_->peer() != nullptr, has_stq_,
+                          prefillp::adaptive_cpu_allowed(m_.part().on() ? 2 : m_.cards(), tier_->peer() != nullptr, has_stq_,
                                                         m_.tiers().reproducible, m_.tiers().pool_workers) &&
                           !active_share(tl) && ensure_cpu_rates(il, rates);
     if (adaptive) {

@@ -159,6 +159,7 @@
 
     void detach() override {
         sync_streams();
+        if (xr_ && op_[0]) op_[0]->rows_done({});   // lab: LAB_TENSOR
         close_split_shares();
         cancel_ahead();
         layer_tap = {};

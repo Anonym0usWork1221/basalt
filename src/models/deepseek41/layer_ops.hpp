@@ -8,7 +8,11 @@
 #include "models/deepseek41/pack.hpp"
 #include "models/deepseek41/places.hpp"
 
+#include "models/deepseek41/tensor_sum.hpp"
+
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -68,6 +72,8 @@ public:
     /// The defaults run the single-token ops one after another; an implementation may batch them.
     virtual bool attention_batch(int layer, int64_t pos0, int n_tokens, const int32_t* tokens, const float* x,
                                  float* out, int n_embd, void* stream, std::string& err);
+    /// lab: LAB_TENSOR: attention_batch calls `f` with each run of output rows as soon as they are queued.
+    virtual void rows_done(std::function<bool(float* rows, int n)> f) { (void) f; }
     /// lab: attention_batch for this conversation's rows in a chunk that several share: conversation `part`, from row `r0` of the chunk on, in the workspaces that `lead` opened.
     /// Without `out`: compress_batch.
     virtual bool attention_part(LayerOps& lead, int part, int r0, int layer, int64_t pos0, int n_tokens, const float* x, float* out, void* stream, std::string& err) {
@@ -141,6 +147,8 @@ public:
     }
     /// The rows of the last window before `next_pos` join the carried state; the rest leave no trace.
     virtual void commit_window(int64_t next_pos, void* stream) { (void) next_pos; (void) stream; }
+    /// lab: the positions of a window that will begin at `pos`, sent while the drafter runs (after commit_window): that window finds them on the card.
+    virtual void stage_ahead(int64_t pos, void* stream) { (void) pos; (void) stream; }
     virtual int64_t backed_positions() const { return 0; }   ///< the positions the caches have memory for
     /// What waits for an idle bus goes now, once a token's or window's last launches went out: its copies yield to the
     /// output's and the next window's, and land while the drafter runs.
@@ -171,10 +179,17 @@ public:
     virtual int32_t* wants_out() { return nullptr; }
     /// lab: where layer `il`'s look ahead goes for the host (DsModel::early_gate), or null.
     virtual float* early_out(int il) { (void) il; return nullptr; }
+    virtual void warm_ready() {}   ///< lab: LAB_L2_MB: the lists below are made before the first graph is captured
+    virtual CacheAhead cache_ahead_ffn(int il) const { (void) il; return {}; }   ///< lab: LAB_L2_FFN_MB: what its second half begins with, for the sum in its middle
+    virtual CacheAhead cache_ahead(int il) const { (void) il; return {}; }   ///< lab: LAB_L2_MB: what layer il's attention multiplies with, for the kernels that wait before it
     /// lab: LAB_WARM: the head being launched writes the next layer's names to early_out.
     virtual void set_named() {}
+    /// lab: LAB_NAMES: experts of later layers (layer * n_expert + expert, ascending) that only RAM holds, for the processor's cache.
+    virtual void warm_far(int layer, const std::vector<int32_t>& ids) { (void) layer, (void) ids; }
     /// lab: LAB_PLAN: this window's choices (device, null: off). The card then computes its share by them without asking the host.
     virtual void set_plan(const int32_t* ids) { (void) ids; }
+    /// lab: LAB_TENSOR: the head raises this event once the layer's choices are made: a planned window's experts go on from there, on a stream of their own, while the rest of the head still runs.
+    virtual void set_routed(void* event) { (void) event; }
     /// lab: LAB_PLAN_LATE: another window runs on the other card meanwhile: the processor's late work must not keep the pool from it.
     virtual void set_two_windows(bool on) { (void) on; }
     /// The shared expert over the rows of a window.
@@ -189,6 +204,7 @@ public:
     /// share, and only when it may put the next layer's head behind that sum. Returns whether it did.
     virtual void set_next_head(bool (*fn)(void*), void* ctx) { (void) fn; (void) ctx; }
     static constexpr int kEarlyIds = 8;   ///< lab (LAB_WARM): the first choices of a row that are named one layer early
+    static constexpr int kEarlyFar = 128;   ///< lab (LAB_NAMES): those for the layer behind it stand so far into early_out
     /// lab (LAB_GHOST): what a look ahead needs of the session. While layer il waits for experts from the file, `run(ctx, il)` computes
     /// the next layers without them (ghost_layer for each), only to learn which experts they will ask for. `x2` and `coef` are the
     /// session's buffers that the true pass still needs afterwards: saved before, put back after.
@@ -200,10 +216,16 @@ public:
         int n_x2 = 0, n_coef = 0;
     };
     virtual void set_ghost(const Ghost* g) { (void) g; }
-    /// lab: called before each window; ends the last one's books and, when it failed, the experts it left to a later layer (LAB_PLAN_LATE).
+    /// lab: LAB_PLAN_LATE: before each window: ends what a failed one left behind.
     virtual void end_late() {}
     /// lab: stage_ids, and the ids' weights beside them.
     virtual void stage_routes(int T, const int32_t* ids, const float* w, void* stream) { (void) w; stage_ids(T, ids, stream); }
+    /// lab: where a window's choices and their weights go for the host (mapped), for a kernel that writes them itself; ids null: not possible here.
+    struct RoutesOut {
+        int32_t* ids = nullptr;
+        float* w = nullptr;
+    };
+    virtual RoutesOut routes_out() { return {}; }
     /// Whether another layer may be looked at before the reads land.
     virtual bool ghost_go() { return false; }
     /// The routed experts of a layer looked at (its head has run on `rows` rows): the missing ones' reads start; with `compute` and time
