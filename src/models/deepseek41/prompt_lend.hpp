@@ -9,7 +9,7 @@
 
 namespace basalt::models::deepseek41 {
 
-/// Every expert belongs to the store of one card, and most of those a prompt needs lie in RAM or on the drive. When each card computes its own ones, the card behind the slow link (here PCIe 4.0 x4, a fifth of the other's) makes both
+/// Every expert belongs to the store of one card, and most of those a prompt needs lie in RAM or on the drive. When each card computes its own ones, the card behind the slower link makes both
 /// wait. So the second card keeps what its link carries in the time, the processor takes some experts of both stores, its rows and results going over the first card's link alone, and the first card computes the rest of the second one's.
 /// The two threads come to every layer together. The second one plans, because what is given away is its store's.
 class PromptLend {

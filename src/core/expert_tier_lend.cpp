@@ -482,7 +482,7 @@ bool ExpertTier::lend_bytes(uint64_t miss, bool scratch, uint64_t preserve, int 
 }
 
 // lab: LAB_KEEP_LOW=a[:b] (MiB; the second card's apart): a request that finds less free gives places back until LAB_KEEP_FREE is free again. The windows of a chat make their graphs when a size first comes up and its
-// caches grow: after some thirty turns a card was down to 30 MiB, and the desktop on the first one takes 50 to 150 MiB more at times. Nothing of this may run on the card while the places go.
+// caches grow, and other programs on a card take memory too, so what a prompt's end left free shrinks over a long chat. Nothing of this may run on the card while the places go.
 void ExpertTier::keep_low() {
     static const char* const low = std::getenv("LAB_KEEP_LOW");
     static const char* const keeps = std::getenv("LAB_KEEP_FREE");
@@ -642,13 +642,13 @@ bool ExpertTier::reclaim_slots(std::string& err, bool restore_lent, bool* no_roo
     const bool base_partial = !live_.empty() && lent_per_layer_ == 0 && cache_.mapped_bytes() < cache_.full_mapped_bytes();
     const bool ext_partial = ext_partial_lend() && lent_per_layer_ == 0 && ext_.mapped_bytes() < ext_.full_mapped_bytes();
     if (base_partial || ext_partial || !homes_out_.empty()) {   // a bounded lend: map the unmapped tail(s) again
-        // lab: LAB_KEEP_FREE=MiB: at least this much stays free behind a prompt. A chat's windows make their graphs when a size first comes up (80 MiB for its first replies), the desktop comes and
-        // goes with 50 to 150 MiB, and a chat's caches grow: with the floor alone a card was full after some thirty turns, and the engine ended at the next graph
+        // lab: LAB_KEEP_FREE=MiB: at least this much stays free behind a prompt. A chat's windows make their graphs when a size first comes up, its caches grow, and
+        // other programs on a card come and go: with the floor alone a long chat fills the card, and the engine ends at the next graph
         int lab_dev = 0;
         cudaGetDevice(&lab_dev);
-        const char* const keeps = std::getenv("LAB_KEEP_FREE");   // (a:b: the second device's apart: no desktop there)
+        const char* const keeps = std::getenv("LAB_KEEP_FREE");   // (a:b: the second device's apart)
         const uint64_t lab_keep = keeps != nullptr ? (uint64_t) std::max(0, std::atoi(lab_by_card(keeps, lab_dev))) << 20 : (uint64_t) 0;
-        // (where LAB_KEEP_FREE says what stays free, a part comes back down to just that: the start's whole reserve once left a card 950 MiB empty because 40 were missing)
+        // (where LAB_KEEP_FREE says what stays free, a part comes back down to just that: with the start's whole reserve none comes back when a little of it is missing)
         const uint64_t keep = lab_keep > 0 ? std::max(free_floor_, lab_keep) : (v8_tier && token_ > 0) ? std::max(free_floor_, reclaim_room) : (reclaim_room + free_floor_);
         if (base_partial) {
             uint64_t free_b = 0, total_b = 0;

@@ -14,7 +14,7 @@ namespace basalt::models::deepseek41 {
 void PrefillFfnImpl::lab_rows(const int32_t* tokens, int n_tokens, int64_t pos0, bool more) {
     if (prompt_skip() <= 0.0) return;
     // LAB_PROMPT_START=P: the part P instead of LAB_PROMPT_SKIP as long as a prompt that begins at its first token has not come to its first message: a client's instructions and tools. They are stored
-    // and serve all of its chats, so they are worth the longer read: 19,593 tokens of them read with 6% left out made a third of fast's distance from the exact mode
+    // and serve all of its chats, so they are worth the longer read: what is left out of them counts in every reply
     static const double start = [] { const char* v = std::getenv("LAB_PROMPT_START"); return v != nullptr ? std::atof(v) : -1.0; }();
     constexpr int32_t kUserMark = 128803;
     if (!more && pos0 == 0) message_seen_ = false;
@@ -29,8 +29,8 @@ void PrefillFfnImpl::lab_rows(const int32_t* tokens, int n_tokens, int64_t pos0,
     for (int t = 0; t < n_tokens; ++t) lab_mark_[r0 + (size_t) t] = pos0 + t < 4 || (tokens[t] >= 0 && tokens[t] < 3) || tokens[t] >= 128798;
 }
 
-// Whether a chunk of T tokens stages its groups ahead of the routing. lab: not with LAB_TILES=2: a layer's experts then come through a queue that is always full (LAB_NEXT) and the kernels of iq1s_tiles.cu, 31 instead of
-// 36 s for 19,593 tokens in exact mode. And not above kMaxChunk (LAB_MAX_CHUNK): with 19,592 tokens in one chunk this path left broken values in the caches, one row in 15 of the reply was nan; with 16,384 it does not
+// Whether a chunk of T tokens stages its groups ahead of the routing. lab: not with LAB_TILES=2: a layer's experts then come through a queue that is always full (LAB_NEXT) and the kernels of iq1s_tiles.cu, which is
+// quicker. And not above kMaxChunk (LAB_MAX_CHUNK): this path gives right values only for chunks up to that size
 bool PrefillFfnImpl::reads_ahead(int T) const {
     return prompt_skip() <= 0.0 && lab_tiles() < 2 && T <= prefillp::kMaxChunk && (int64_t) T * g_.n_used >= prefillp::kAheadPairs;
 }
@@ -111,7 +111,7 @@ bool PrefillFfnImpl::early_up(int il, std::string& err) {
         if (votes_[e] > 0.0f && !src.dev && src.pinned) want.push_back({votes_[e], e});
     }
     std::sort(want.begin(), want.end(), [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
-    // as many as cross while attention and router run, some 10 us a token; more would stand in the way of what the routing asks for
+    // as many as cross while attention and router run; more would stand in the way of what the routing asks for
     static constexpr double token_ms = 0.010;
     static const int of_card[2] = {lab_of_card("LAB_EARLY_UP", 0, 0), lab_of_card("LAB_EARLY_UP", 1, 0)};
     const int most = of_card[m_.part().rank & 1];
@@ -152,8 +152,8 @@ double PrefillFfnImpl::lab_cpu_row_ms() {
     return ms;
 }
 
-// lab: LAB_CPU_SHARE=MS: a RAM expert of c rows costs the processor 0.2 ms (its bytes out of RAM) and MS ms a row, the card's bus its bytes: the processor takes the smallest jobs until both are done at the same time.
-// (As it was: never more rows than experts left on the bus, 15 experts a layer at most. A PCIe 4.0 x4 link needs 1.1 ms for each expert, and with fewer reads from the drive it was what short prompts waited for.)
+// lab: LAB_CPU_SHARE=MS: a RAM expert of c rows costs the processor a fixed time (its bytes out of RAM) and MS ms a row, the card's bus its bytes: the processor takes the smallest jobs until both are done at the same time.
+// (Without it: never more rows than experts left on the bus, 15 experts a layer at most, and behind a slow link a short prompt waits for the bus.)
 bool PrefillFfnImpl::lab_cpu_share(int il, int T, const float* w, const std::vector<std::vector<int32_t>>& by, const std::vector<int>& used,
                                    Share& s, std::vector<uint8_t>& stays, std::vector<int32_t>& tok_row, std::string& err) {
     if (split_share_ != nullptr && T >= 512) return true;
@@ -173,7 +173,7 @@ bool PrefillFfnImpl::lab_cpu_share(int il, int T, const float* w, const std::vec
         if (src.pinned) jobs.push_back({(int) by[(size_t) e].size(), e});
     }
     std::sort(jobs.begin(), jobs.end());
-    // lab: LAB_CPU_MANY=MS: whole experts through a kernel for many rows (ManyRows), MS ms a row (0.009 measured) beside the 0.2 ms its bytes take out of RAM. Before that the chunk's inputs come over,
+    // lab: LAB_CPU_MANY=MS: whole experts through a kernel for many rows (ManyRows), MS ms a row beside the time its bytes take out of RAM. Before that the chunk's inputs come over,
     // behind it the rows go back: a row a pair, or summed by token where that is less
     static const double many_ms = [] { const char* v = std::getenv("LAB_CPU_MANY"); return v != nullptr ? std::atof(v) : 0.0; }();
     const kernels::cpu::NativeFmt& fmt = tier_->fmt(tl);
@@ -234,7 +234,7 @@ bool PrefillFfnImpl::lab_skip(int il, int T, const float* w, bool staged, std::v
     hw.resize((size_t) T * K);
     if (staged && w_staged_) std::copy(h_w_, h_w_ + hw.size(), hw.begin());   // (they came with the ids: the card goes on with the shared expert and the votes meanwhile)
     else if (!stage_ok(cudaStreamSynchronize(st), err) || !stage_ok(cudaMemcpy(hw.data(), w, hw.size() * 4, cudaMemcpyDeviceToHost), err)) return false;
-    // LAB_PROMPT_SKIP_RAM=r: experts that RAM holds may go too, judged by their price: one costs the part r of what a read from the drive costs (0.1: 0.25 against 2.5 ms), so it has to be that much lighter. The part P stays the same for both together
+    // LAB_PROMPT_SKIP_RAM=r: experts that RAM holds may go too, judged by their price: one costs the part r of what a read from the drive costs, so it has to be that much lighter. The part P stays the same for both together
     static const double ram_price = [] { const char* v = std::getenv("LAB_PROMPT_SKIP_RAM"); return v != nullptr ? std::atof(v) : 0.0; }();
     struct Light {
         double key, s;
@@ -535,7 +535,7 @@ void PrefillFfnImpl::lab_detach() {
 double PrefillFfnImpl::link_rate() const {
     static double links[8] = {};
     double& link = links[device_ & 7];
-    if (link == 0.0) link = std::max(1e9, 0.85 * (double) core::device_rates(device_).link_bytes);   // what a copy of an expert reaches: 27 of 31.5, 6.4 of 7.9 GB/s
+    if (link == 0.0) link = std::max(1e9, 0.85 * (double) core::device_rates(device_).link_bytes);   // what a copy of an expert reaches of the link's rate
     return link;
 }
 
@@ -607,8 +607,8 @@ bool PrefillFfnImpl::lab_keep_hot(LabGroup& lg, LabLayer& ll, std::string& err) 
     const cudaStream_t st = lg.stream;
     // the hottest go from the stage into slots of the card's coldest whose products are queued (this stream keeps the order);
     // then RAM takes the next ones from the file, planned anew because the experts gone to the card count as held twice
-    // lab: LAB_COLDEST=N: a new expert takes the place of the coldest that card and RAM hold together. As it was, the hottest went to the card and what left the card was gone, however cold RAM's own were: 40% more reads
-    // for the prompts of an agent. Then up to N experts of a layer that RAM holds change places with much colder ones of the card, so that the reply finds the hot ones there
+    // lab: LAB_COLDEST=N: a new expert takes the place of the coldest that card and RAM hold together. Without it the hottest goes to the card and what leaves the card is gone, however cold RAM's own are, and is read
+    // again. Then up to N experts of a layer that RAM holds change places with much colder ones of the card, so that the reply finds the hot ones there
     static const int coldest_of[2] = {lab_of_card("LAB_COLDEST", 0, -1), lab_of_card("LAB_COLDEST", 1, -1)};
     const int coldest = coldest_of[m_.part().rank & 1];
     const bool lend = lends();

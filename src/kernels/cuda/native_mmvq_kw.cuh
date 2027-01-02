@@ -230,7 +230,7 @@ inline int sms() {
     return n;
 }
 
-// The shapes of a large mixture-of-experts model's matrices, each as it measured best on a card of 36 processors: warps a block, steps deep, blocks a processor.
+// The shapes of a large mixture-of-experts model's matrices, each with the way that suits it best: warps a block, steps deep, blocks a processor.
 template<typename Fn>
 bool each_shape(const Fn& fn) {   // fn<F, NB, NW, D>(blocks a processor); true: taken
     return fn.template operator()<Q4KTraits, 32, 8, 2>(1) || fn.template operator()<Q4KTraits, 5, 5, 2>(2) || fn.template operator()<Q5KTraits, 20, 5, 2>(1) ||
@@ -256,11 +256,11 @@ inline void load_all() {
 inline bool run(int type, const void* w, const void* x, float* y, int n_in, int rows, int groups, int T, cudaStream_t s) {
     if (least() <= 0 || (type != 12 && type != 13)) return false;
     load_all();
-    // three tokens: the narrow matrices are quicker here already (30 against 33, 10 against 16 us), those of 5,120 inputs are not
-    // LAB_KW_FEW=1: those of up to 4,096 inputs from one token on: from memory all kernels take the same time, from the card's cache 12 us instead of 14 to 21
+    // three tokens: the narrow matrices are quicker here already, those of 5,120 inputs are not
+    // LAB_KW_FEW=1: those of up to 4,096 inputs from one token on: from memory all kernels take the same time, from the card's cache this one takes less
     static const bool few = [] { const char* v = std::getenv("LAB_KW_FEW"); return v != nullptr && std::atoi(v) != 0; }();
     const bool narrow = few && n_in <= 4096;
-    if ((T < least() && !narrow && (least() > 4 || (n_in > 4096 || T != 3) && (n_in > 1280 || type != 13))) || T > 16 || n_in % 256 != 0 || rows % M != 0 || (reinterpret_cast<std::uintptr_t>(w) & 15) != 0) return false;
+    if ((T < least() && !narrow && (least() > 4 || ((n_in > 4096 || T != 3) && (n_in > 1280 || type != 13)))) || T > 16 || n_in % 256 != 0 || rows % M != 0 || (reinterpret_cast<std::uintptr_t>(w) & 15) != 0) return false;
     return each_shape([&]<typename F, int NB, int NW, int D>(int a_sm) {
         if (n_in != NB * 256 || (type == 12) != std::is_same_v<F, Q4KTraits>) return false;
         const int blocks = sms() * a_sm;

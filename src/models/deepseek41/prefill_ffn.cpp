@@ -653,7 +653,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         if (!stage_ok(cudaStreamSynchronize(copy_), err) || !stage_ok(cudaStreamSynchronize(back_), err)) return false;
         next_end();
     }
-    // lab: LAB_EARLY_UP: the lists that the sum waits for go over the copies' own stream, before the next layer's experts: the card's copy engine takes the streams' copies as they come, and a few KB stood behind 16 experts
+    // lab: LAB_EARLY_UP: the lists that the sum waits for go over the copies' own stream, before the next layer's experts: the card's copy engine takes the streams' copies as they come, and a few KB would stand behind many experts
     const bool lists_first = ll.heat && early_up_most() > 0;
     if (lists_first && !stage_ok(cudaStreamWaitEvent(copy_, sum_done_, 0), err)) return false;   // the sum before reads the map and the rows
     if (lend ? !lend_home(share, lists_first ? (void*) copy_ : stream, err) : !finish_share(share, stream, err, lists_first ? (void*) copy_ : stream)) return false;

@@ -277,7 +277,7 @@ bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, s
             put_words(d.h_draw_meta, d.d_draw_meta, (int) (sizeof(DsparkDrawMeta) / 4), d.st);   // lab: a kernel's arguments: a copy would wait behind the window's promotions
         }
         cudaEventRecord(d.ev0, d.st);
-        // a graph a stage: a graph's launch takes the host about 0.2 ms for the whole body, in which the card would wait
+        // a graph a stage: the launch of one for the whole body takes the host so long that the card would wait
         for (int l = 0; l < kStages; ++l)
             if (!d.launch(d.g_stage[l], [&] { d.run_body(l, l + 1); }, err)) return false;
         cudaEventRecord(d.ev_body, d.st);

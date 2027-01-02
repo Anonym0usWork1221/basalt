@@ -1,4 +1,4 @@
-// include/basalt/prefill/iq1s_tiles.hpp - IQ1_S and IQ1_M experts of a prompt's launch on the int8 tensor cores, two and a half times as fast as through ggml's MMQ kernels.
+// include/basalt/prefill/iq1s_tiles.hpp - IQ1_S and IQ1_M experts of a prompt's launch on the int8 tensor cores, faster than through ggml's MMQ kernels.
 //
 // The activations of an expert's rows are kept in tiles of eight rows, laid out as the tensor cores read them, and the kernel walks over 256 values a step with the next
 // step's weights and activations on their way into a second buffer (src/prefill/iq1s_tiles.cu says how). The integer sums and the scales are those of the decode kernels

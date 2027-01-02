@@ -568,7 +568,7 @@ void ExpertTier::learn_hot(int layer, const int32_t* wants, int n, const int32_t
 }
 
 // LAB_BACK=1: an expert that leaves the card and that RAM does not hold is read again in the background, by its worth among the other wishes: it is worth more than most of what RAM holds. Copying it from the card instead
-// (LAB_SWAP) goes over the same link as the two cards' sums, which every layer waits for: the waits for the drive fell by 0.7 ms a step and the exchange took 2 ms more.
+// (LAB_SWAP) goes over the same link as the two cards' sums, which every layer waits for.
 void ExpertTier::wish_back(int layer, int e) {
     static const bool on = [] { const char* v = std::getenv("LAB_BACK"); return v != nullptr && v[0] == '1'; }();
     if (!on || e < 0 || wished_.empty() || lab_hot() <= 0) return;

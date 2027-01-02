@@ -71,7 +71,7 @@ __device__ __forceinline__ bool wait_piece(const uint4* p, uint32_t tag, uint4& 
 // that came, [8 + b] how often block b has read beside a sum.
 constexpr int kNext = 0, kSlot = 2, kSums = 3, kWord = 4, kTurns = 8;
 
-// A piece a turn, a load of 4 bytes in each of its sectors, past the first-level cache; to the end of the list or until `over` says that the wait has ended (then within some 2 us).
+// A piece a turn, a load of 4 bytes in each of its sectors, past the first-level cache; to the end of the list or until `over` says that the wait has ended (then behind the piece under way).
 template <class Slot, class Over>
 __device__ __forceinline__ void read_ahead(const CacheAhead& a, const Slot& slot, const Over& over) {
     __shared__ int s_k;
@@ -125,7 +125,7 @@ __global__ void __launch_bounds__(kThreads) tensor_sum_kernel(float* __restrict_
     part(mine, v);
     __syncthreads();
     kernels::pdl_launch_dependents();
-    // one thread looks for the last piece; then the others find theirs at the first look as a rule. (Every warp looking for its own was 1.3 us slower: the requests stand behind this card's own writes on the link.)
+    // one thread looks for the last piece; then the others find theirs at the first look as a rule. (Every warp looking for its own is slower: the requests stand behind this card's own writes on the link.)
     uint4 got = make_uint4(0, 0, 0, 0);
     bool ok = true;
     if (tid == kThreads - 1) {

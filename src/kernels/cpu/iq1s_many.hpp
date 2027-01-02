@@ -34,7 +34,7 @@ struct Scratch {
     float dw[2 * kStrip * kPanel];
 };
 
-/// Bytes that this thread will need next, asked for a few lines at a time while it computes: an expert's bytes take 0.2 ms out of RAM, in which the cores would stand.
+/// Bytes that this thread will need next, asked for a few lines at a time while it computes: an expert's bytes take their time out of RAM, in which the cores would stand.
 struct Ahead {
     const uint8_t* p[2] = {nullptr, nullptr};
     size_t left[2] = {0, 0};

@@ -26,7 +26,7 @@ inline int lab_tiles() {
     return n;
 }
 // the width of the tiles (moe_mmq.hpp, Product::opt_rows) that costs least for a launch's experts: a tile costs a fixed part, its weights unpacked, and a part for each column, filled or not
-// (us measured on a 16 GB card; only their ratio counts)
+// (only the ratio of the two counts)
 inline int64_t best_tile(const std::vector<std::vector<int32_t>>& by, const int* used, int nb) {
     constexpr double kTile = 20.0, kColumn = 1.0;
     int64_t best = 0;
@@ -45,13 +45,13 @@ inline int lab_of_card(const char* name, int rank, int otherwise) {
     if (const char* const c = std::strchr(v, ':'); rank == 1 && c != nullptr) v = c + 1;
     return std::atoi(v);
 }
-// lab: LAB_UP_LATE=1 (with LAB_TENSOR): what crosses early for the next layer begins when this layer's sum is through: the copy engine takes the copies as they come, and the sum stood behind up to 16 experts, 17 ms on a PCIe 4.0 x4 link
+// lab: LAB_UP_LATE=1 (with LAB_TENSOR): what crosses early for the next layer begins when this layer's sum is through: the copy engine takes the copies as they come, and the sum would stand behind those experts
 inline bool up_late() {
     static const bool on = [] { const char* v = std::getenv("LAB_UP_LATE"); return v != nullptr && v[0] == '1'; }();
     return on;
 }
 // lab: LAB_UP_TURNS=F:P:L[,F:P:L] (behind the comma the second card's): from 512 tokens on F of a layer's early experts cross at once, P behind each piece of the attention and L behind the last one, while the router
-// runs. The copy engine takes the copies as they come: eight experts in a row on the second card's slow link held the attention's incoming rows up by 3.5 ms in every layer of 860 tokens
+// runs. The copy engine takes the copies as they come: many experts in a row on a slow link hold up the attention's incoming rows
 struct UpTurns {
     int first = 0, piece = 0, last = 0;
     bool on(int T) const { return first > 0 && T >= 512; }

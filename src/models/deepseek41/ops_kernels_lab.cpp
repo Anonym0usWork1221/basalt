@@ -412,7 +412,7 @@ void KernelOps::ask_early(int il, int T) {
     const int n = T * E;
     for (int s = 0, i = 0; i < n; ++i)
         while (landed[i] == kIdPending) {
-            if (++s > 1 << 16) return;   // not there within some 100 us: no guess
+            if (++s > 1 << 16) return;   // not there in a short while: no guess
             platform::cpu_relax();
         }
     std::atomic_thread_fence(std::memory_order_acquire);

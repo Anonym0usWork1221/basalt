@@ -64,7 +64,7 @@ DraftPolicy::DraftPolicy(int max_t, double margin, bool timed, double off_card_s
         shape_[t] = (1.0 - w) * res + w * kShape[t];
     }
     // lab: LAB_ROW_COST=R: a further row of a window costs R of a round of one row, whatever the clock says: with experts read from a drive
-    // a round's time jumps with what the drive does, and the rule paused drafts that were 90% right
+    // a round's time jumps with what the drive does, and the rule would pause drafts that are mostly right
     if (const char* v = std::getenv("LAB_ROW_COST"); v != nullptr && std::atof(v) > 0) {
         timed_ = false;
         for (int t = 1; t <= kMaxT; ++t) shape_[t] = 1.0 + std::atof(v) * (t - 1);

@@ -302,7 +302,7 @@ bool Runtime::batch_round() {
     // takes the rows of a prompt chunk while others write, and a text that is longer goes on after some rounds.
     std::vector<uint8_t> waits(bs.size(), 0);   // no window takes these slots
     // lab: LAB_TURNS=N: of several chats one at a time reads its text and writes, for N tokens of its reply (half of it while another waits for its first) or until it ends, then the one that has waited longest; all keep their places in the
-    // cards' memory. Where the experts do not fit into memory they follow one chat's subject; four at once pushed each other's out (turbo's text broke, the exact mode crawled at 2 tokens a second each).
+    // cards' memory. Where the experts do not fit into memory they follow one chat's subject; several at once push each other's out.
     // LAB_PAIR=K (2): K chats have a turn at once: two of them go through the cards at a time, one on each (below).
     static const int turns = [] { const char* v = std::getenv("LAB_TURNS"); return v != nullptr ? std::atoi(v) : 0; }();
     static const int together = [] { const char* v = std::getenv("LAB_PAIR"); return v != nullptr ? std::max(1, std::atoi(v)) : 1; }();
@@ -424,7 +424,7 @@ bool Runtime::batch_round() {
             youngest = std::min(youngest, std::chrono::duration<double, std::milli>(now - sl.waits_from).count());
             rd.push_back(b);
         }
-        // chats that start together arrive some milliseconds apart: a pass takes seconds, so it begins only when nobody new has come for 8 ms
+        // chats that start together arrive some milliseconds apart: a pass takes seconds, so it begins only when nobody new has come for kGatherMs
         constexpr double kGatherMs = 8.0;
         if (turns <= 0 && !rd.empty() && writing == 0 && rd.size() < bs.size() && youngest < kGatherMs && longest < 6 * kGatherMs) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));

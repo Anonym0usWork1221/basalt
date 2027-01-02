@@ -1,5 +1,5 @@
 // include/basalt/core/one_room.hpp - lab: LAB_ONE_ROOM=1: long-lived device memory, one request behind the other in one range a card.
-// The driver gives every request above 1 MiB whole steps of 2 MiB: a start of a large mixture-of-experts model on two cards loses 470 and 320 MiB to them (558 requests), the room of 117 experts.
+// The driver gives every request above 1 MiB whole steps of 2 MiB: a start with hundreds of requests loses the room of many experts to them.
 #pragma once
 
 #include <cuda_runtime.h>

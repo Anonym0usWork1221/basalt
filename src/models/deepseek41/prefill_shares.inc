@@ -64,7 +64,7 @@
 
     void open_split_shares(int total_tokens, bool allow_skip = true) override {
         if (nc_ < 2 || dev_[0] == dev_[1] || total_tokens < kMinSplitShareTokens) return;
-        // lab: LAB_SHARE=0: the cards do not help each other in a prompt. They did where some 200 MiB happened to be free; the processor's part (LAB_CPU_MANY) does as much for the slow link, and asking the driver for the cards' rates took 25 ms a prompt
+        // lab: LAB_SHARE=0: the cards do not help each other in a prompt: the processor's part (LAB_CPU_MANY) does as much for the slow link, and asking the driver for the cards' rates takes its time in every prompt
         static const bool lab_off = [] { const char* v = std::getenv("LAB_SHARE"); return v != nullptr && v[0] == '0'; }();
         if (lab_off) return;
         if (split_share_[0] || split_share_[1] || split_stq_[0] || split_stq_[1]) {

@@ -41,13 +41,13 @@ struct LabLaps {
 static thread_local std::string lab_closed;   // lab: the parts of the last prompt's end (LAB_TENSOR: each card's on its thread)
 
 // lab: LAB_PROMPT_TIGHT=MiB: a prompt's workspaces hold its own rows instead of the next power of two, and this much stays free beside
-// them instead of 1.25 GiB. The cards' experts give up that much less, which the reply would read again. -1: as before
+// them instead of the usual margin. The cards' experts give up that much less, which the reply would read again. -1: off
 static int64_t lab_tight() {
     static const int64_t mib = [] { const char* v = std::getenv("LAB_PROMPT_TIGHT"); return v != nullptr ? (int64_t) std::atoll(v) : (int64_t) -1; }();
     return mib;
 }
-// lab: whether a card really gives another 32 MiB. The one with the screen calls 125 MiB free that it never gives (the other one here
-// 4 MiB): when a prompt's workspaces had just fitted, the read's first kernel found nothing left and ended the engine
+// lab: whether a card really gives another 32 MiB. The driver may call memory free that it never gives, most of all on a
+// card with a screen: when a prompt's workspaces just fit, the read's first kernel finds nothing left and ends the engine
 static bool lab_gives_more(int device) {
     const core::OnDevice here(device);
     void* p = nullptr;
@@ -665,7 +665,7 @@ uint64_t Session::prefill_lend_bytes(int tokens, int64_t rows_after, bool text_p
     const prefillp::Dims d = m_.prompt_dims();
     int c = prompt_chunk_most();
     while (c / 2 >= tokens && c / 2 >= prefillp::kMinChunk) c /= 2;
-    if (lab_tight() >= 0) return prefillp::chunk_bytes(d, std::min(c, lab_own_chunk(tokens, prompt_chunk_most())), tokens) + ((uint64_t) (lab_tight() + 160) << 20);   // the desktop on the first card takes 50 to 150 MiB more at times: a pass cut in two costs far more
+    if (lab_tight() >= 0) return prefillp::chunk_bytes(d, std::min(c, lab_own_chunk(tokens, prompt_chunk_most())), tokens) + ((uint64_t) (lab_tight() + 160) << 20);   // 160: other programs on a card may take more meanwhile, and a pass cut in two costs far more than the room
     // one card's long STQ read asks for its copy-ahead buffer too, where take_ahead() would take it: not beside a peer card and
     // not where experts are read from the file (the pinned ring is theirs), and not for a prompt shorter than the chunks that
     // copy ahead, whatever the workspace's size; a workspace takes it only when it fits

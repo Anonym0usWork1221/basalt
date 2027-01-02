@@ -272,7 +272,7 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
             split_in[c] = {demand[c], t->ram_each(p, core::policy::kPlaceSlack)};   // its floor binds only where experts spill
         }
         std::vector<uint64_t> budgets = core::policy::split_ram_budgets(split_in, effective_room);
-        // lab: LAB_RAM_FIRST=x: x of RAM's places (0.59) go to the first card's layers, the rest to the second's: the early layers of a prompt miss two to three times as often, and the first card's bus is the quick one
+        // lab: LAB_RAM_FIRST=x: the part x of RAM's places goes to the first card's layers, the rest to the second's: the early layers of a prompt miss more often, and the first card's link may be the quicker one
         static const double ram_first = [] { const char* v = std::getenv("LAB_RAM_FIRST"); return v != nullptr ? std::atof(v) : 0.0; }();
         if (ram_first > 0.0 && ram_first < 1.0 && ns == 2) {
             const uint64_t all = budgets[0] + budgets[1], first = std::min<uint64_t>((uint64_t) (ram_first * (double) all), all - std::min(all, 8 * probes[1].one_each_ram));

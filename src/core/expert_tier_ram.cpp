@@ -652,8 +652,6 @@ void ExpertTier::fit_rest(int64_t per_layer, uint64_t free_b, uint64_t room_rese
     basalt::log::info(s_.area.c_str(), "lab: %lld places a layer and %lld more (%.0f MiB left)", (long long) per_layer, (long long) rest_, (double) (int64_t) (avail - tiered_base_bytes(per_layer)) / 1048576.0);
 }
 
-// The ext_ arena's classes mirror plan_layer_classes, but over the experts beyond the permanently pinned homes_.main:
-// ext_ is the dynamic LRU cache for [rank_off, n_expert_), so its Hall condition counts only those ranks.
 // The ext_ arena's classes mirror plan_layer_classes, but over the experts beyond the start's homes_.main: ext_ is the
 // dynamic LRU cache for [rank_off, n_expert_), so its Hall condition counts only those ranks.
 void ExpertTier::plan_ext_classes(int layer, int64_t N, std::vector<SlotClass>& out) const {

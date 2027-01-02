@@ -86,7 +86,7 @@ public:
     bool reads_beside(const program::CommonOptions&) const override { return false; }
     program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0, true}; }   // peer/split; peer_ada: prefill_ffn.cu builds for sm_89
     void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { DsModel::plan_memory(ask, out); }
-    /// lab: LAB_STACK=bytes: what every card keeps for the kernels' stacks (the driver's own choice is 1,024 bytes a thread, no kernel here needs more than 576: 24 MiB less on a 16 GB card)
+    /// lab: LAB_STACK=bytes: what every card keeps for the kernels' stacks, in bytes a thread: the driver's own choice is more than the kernels here need
     size_t kernel_stack_limit_bytes() const override {
         const char* const v = std::getenv("LAB_STACK");
         return v != nullptr ? (size_t) std::atoi(v) : 0;

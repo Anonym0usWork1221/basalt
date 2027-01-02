@@ -68,7 +68,7 @@ __global__ void k_see_up(const float* __restrict__ z, const uint16_t* __restrict
 }
 
 // The same two with the matrices in 8 bits, a scale a direction and an expert: what is named only decides what is read ahead, and half the bytes stand in the layer's way.
-// A block's 256 threads hold their part of every row in registers and go through four of the matrix's rows: 1.97 MB in 6 us (a warp a product: 74, and the names came too late).
+// A block's 256 threads hold their part of every row in registers and go through four of the matrix's rows (with a warp a product the names would come too late).
 constexpr int kTogether = 4;   ///< matrix rows a block
 struct Sums {
     float v[kTogether][4][8];   ///< [matrix row][row][warp]

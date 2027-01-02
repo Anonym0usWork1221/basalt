@@ -203,7 +203,7 @@ public:
     void warm_start(int list = 0);
     void warm_stop() { idle_stop(); }
     /// lab: after read_ahead(): warming without a batch of its own: a parked worker takes the next piece of its group's rows itself, of the driver's list (0 or 1) whose
-    /// layer comes sooner, and drops it for a batch within some 100 ns. A driver begins a list, adds its layers' experts in order as they come into sight, and says
+    /// layer comes sooner, and drops it for a batch at once. A driver begins a list, adds its layers' experts in order as they come into sight, and says
     /// which layer it has reached: what lies before is passed by, and more than `most` experts after it wait. Nothing is read twice, and the two lists do not end each other's work.
     bool live_on() const { return live_on_.load(std::memory_order_acquire); }
     void live_begin(int list, int layer, int most);

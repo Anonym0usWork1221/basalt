@@ -37,7 +37,7 @@
     static double prompt_heat(); int64_t lab_at_hand(int* hottest = nullptr) const;   ///< lab: how many different experts the card and RAM hold; `hottest`: how many % of them the prompts' heat would choose
     void heat_add(int layer, const int32_t* ids, int n_tokens, int k);
     float heat_of(int layer, int e) const { return heat_.empty() ? 0.0f : warmth((size_t) layer * n_expert_ + e); }
-    /// lab: LAB_REPLY_HEAT=C:H: an expert's heat for a prompt's choice of who leaves: its uses in prompts, and C times those in replies, which fade by half in H tokens of replies. A reply is like the replies before it, not like the text it follows: 3,000 new tokens threw out what the last reply had used, and the next one's first 64 tokens waited for three experts each
+    /// lab: LAB_REPLY_HEAT=C:H: an expert's heat for a prompt's choice of who leaves: its uses in prompts, and C times those in replies, which fade by half in H tokens of replies. A reply is like the replies before it, not like the text it follows, so a long new text must not throw out what the last reply used
     float warmth(size_t id) const { return heat_[id] + (told_.empty() ? 0.0f : reply_heat() * told_[id]); } static float reply_heat(float* half = nullptr);
     /// The exchange that is worth it: `in` are file experts, `out` as many RAM experts with less heat that make room (one a card holds as well first), the hottest and the coldest first.
     void heat_plan(int layer, std::vector<int32_t>& in, std::vector<int32_t>& out) const;

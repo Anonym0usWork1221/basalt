@@ -48,13 +48,13 @@ inline int lab_int(const char* name, int least, int most) {
     const int n = v != nullptr ? std::atoi(v) : most;
     return n < least ? least : n > most ? most : n;
 }
-// lab: LAB_MAX_CHUNK=N: a prompt's largest piece on the two cards of a split. Of a layer's experts most are read from the drive for every piece: 19,593 tokens in pieces of 8,192 read 72 GB
+// lab: LAB_MAX_CHUNK=N: a prompt's largest piece on the two cards of a split. Of a layer's experts most are read from the drive for every piece, so larger pieces read less
 inline int max_chunk(bool split) {
     if (!split) return kMaxChunk;
     static const int n = [] { const char* v = std::getenv("LAB_MAX_CHUNK"); return v != nullptr ? std::clamp(std::atoi(v) / 256 * 256, kHomeChunk, 65536) : kMaxChunk; }();
     return n;
 }
-// lab: LAB_SHARE=0: the cards of a split do not help each other in a prompt. The processor's part (LAB_CPU_MANY) does as much for the slow link, and asking the driver for the cards' rates took 25 ms a prompt
+// lab: LAB_SHARE=0: the cards of a split do not help each other in a prompt. The processor's part (LAB_CPU_MANY) does as much for the slow link, and asking the driver for the cards' rates takes its time in every prompt
 inline bool shares() {
     static const bool on = [] { const char* v = std::getenv("LAB_SHARE"); return v == nullptr || v[0] != '0'; }();
     return on;
@@ -67,14 +67,14 @@ inline int ring_most() {
     static const int n = lab_int("LAB_RING", 2 * kStageExperts, kRingPieces);
     return n;
 }
-// lab: LAB_PROMPT_SMALL=1: a short prompt takes scratch for its own size. As it was, 60 tokens took what 1,024 need, 1.1 GiB a card: the cards gave up a tenth of their experts for it and filled the places again afterwards.
+// lab: LAB_PROMPT_SMALL=1: a short prompt takes scratch for its own size. Without it the shortest takes what 1,024 tokens need: the cards give up experts for it and fill the places again afterwards.
 inline bool small() {
     static const bool on = [] { const char* v = std::getenv("LAB_PROMPT_SMALL"); return v != nullptr && v[0] == '1'; }();
     return on;
 }
 inline int least_chunk() { return small() ? 64 : 256; }
 // lab: LAB_STAGE=N (4 to 32) and LAB_PROMPT_SUB=256: a launch stages N experts at most and rows for one of them, the attention goes in steps of 256 tokens. The cards' experts make room for the scratch and are lost by
-// that, so its size is what the next prompt has to read again: ten experts a layer fewer at hand are 40 to 50% more reads. As it was: 1.1 GiB a card for 600 tokens, 2.1 for 2,400
+// that, so its size is what the next prompt has to read again.
 inline int most_stage() {
     static const int n = lab_int("LAB_STAGE", 4, kStageExperts);
     return n;

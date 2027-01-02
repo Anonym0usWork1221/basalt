@@ -139,5 +139,5 @@ inline bool on() {
     return v;
 }
 constexpr int kMostTokens = 4;   ///< at once; the rest in further calls: a token's sums are added in the same order whatever stands beside it
-template <int NT> constexpr int kGroup = NT == 1 ? 4 : NT < 4 ? 3 : 2;   ///< chunks a pass: what the registers hold (measured)
+template <int NT> constexpr int kGroup = NT == 1 ? 4 : NT < 4 ? 3 : 2;   ///< chunks a pass: what the registers hold
 }  // namespace basalt::kernels::cpu::planes

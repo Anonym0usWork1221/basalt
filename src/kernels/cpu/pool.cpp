@@ -547,7 +547,7 @@ void ExpertPool::fused_task(int i) {
 }
 
 void ExpertPool::task_done() {
-    const bool last = done_.load(std::memory_order_relaxed) + 1 == (uint32_t) njobs_;   // (two at once may both think so or neither: a few ns either way)
+    const bool last = done_.load(std::memory_order_relaxed) + 1 == (uint32_t) njobs_;   // (two at once may both think so or neither, which costs next to nothing)
     if (last) last_task_.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
     done_.fetch_add(1, std::memory_order_release);
 }

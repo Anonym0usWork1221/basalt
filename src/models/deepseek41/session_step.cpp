@@ -64,7 +64,7 @@ bool Session::engram_project_of(int il, int T, void* s, float* erow, void* q8, f
     const DevTensor* kvw = m_.tensor(il, "engram_kv.weight");
     if (!kvw) return false;
     const int n_cols = m_.pack().engram.hash.n_cols();
-    if (halves_ != nullptr && T <= kHalvesRows) {   // lab: LAB_TENSOR: each card makes half of the outputs (157 MB to read for all), and they cross beside the layer's experts
+    if (halves_ != nullptr && T <= kHalvesRows) {   // lab: LAB_TENSOR: each card makes half of the outputs, and they cross beside the layer's experts
         const std::vector<int>& el = m_.pack().engram.layers;
         const int place = (int) (std::find(el.begin(), el.end(), il) - el.begin());
         DevTensor part = *kvw;
@@ -235,7 +235,7 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     const bool learns = lossy_ && lossy_->learning();   // lab
     const bool by_weight = lossy_ && lossy_->route_tail_skip() > 0 && ra.held.wait > 0.0f;   // lab: LAB_WAIT
     const bool chosen = learns && by_weight && ra.prior == 0.0f && T * g_.n_used <= kernels::kRouteByWeightMax;   // the wishes are the router's own ids
-    // lab: LAB_TENSOR: behind the scores one kernel does what five small ones did one after the other: the host has the choices some 9 us earlier, in every layer
+    // lab: LAB_TENSOR: behind the scores one kernel does what five small ones did one after the other: the host has the choices earlier, in every layer
     const LayerOps::RoutesOut to = ops_->routes_out();
     if (tp_ != nullptr && chosen && decide_turn_ != nullptr && to.ids != nullptr && dump_dir_.empty() && T * g_.n_used <= kernels::kRouteDecideMax) {
         const DevTensor& gate = *m_.tensor(il, "ffn_gate_inp.weight");
@@ -752,7 +752,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
                 }
             }
             size_t deferred_eng = en.layers.size();
-            if (tp_ != nullptr && half == Half::Whole && !en.layers.empty() && il >= en.layers[efirst_])   // lab: LAB_TENSOR: a later Engram layer's projection (157 MB to read) as soon as its rows are there, while this layer waits for the processor
+            if (tp_ != nullptr && half == Half::Whole && !en.layers.empty() && il >= en.layers[efirst_])   // lab: LAB_TENSOR: a later Engram layer's projection as soon as its rows are there, while this layer waits for the processor
                 for (size_t k = 0; k < en.layers.size() && deferred_eng == en.layers.size(); ++k)
                     if (en.layers[k] > il + 1 && !(projected >> k & 1u) && engram_ahead(en.layers[k]) && engram_ready(k)) deferred_eng = k, projected |= 1u << k;
             if (half == Half::Whole || il + 1 < il_end) {

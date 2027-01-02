@@ -124,7 +124,7 @@ bool KernelOps::ghost_wait(int il, int T, core::ExpertTier::Lookup& lk, const in
     return true;
 }
 
-// Another layer takes about 0.4 ms, and the true pass can only go on after it: none is begun when the reads should land before its half.
+// The true pass can only go on after a layer begun here: none is begun when the reads should land before its half.
 bool KernelOps::ghost_go() {
     if (tier_->reads_landed()) return false;
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - gh_t0_).count() < gh_ms_ - 0.4;

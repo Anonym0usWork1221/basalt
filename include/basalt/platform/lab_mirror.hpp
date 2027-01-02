@@ -1,5 +1,5 @@
 // include/basalt/platform/lab_mirror.hpp - lab: LAB_MIRROR=FILE[,FILE]: the same pack once more, on other drives. Each read goes to the copy that should be done with it first, by what is on its way to
-// each drive and how fast that drive was of late (join the shortest weighted queue, as jesdga95/basalt#4531 does it for one reader). The count is one for the whole process: all readers share the drives.
+// each drive and how fast that drive was of late (join the shortest weighted queue). The count is one for the whole process: all readers share the drives.
 #pragma once
 #if defined(_WIN32)
 #include <cstdint>
@@ -34,7 +34,7 @@ namespace basalt::platform {
 class LabMirror {
 public:
     static constexpr int kMost = 4;              ///< the pack itself (0) and up to three copies
-    static constexpr double kEach = 20 << 10;    ///< what a read costs besides its bytes, in bytes: a drive answers about 140,000 small ones a second
+    static constexpr double kEach = 20 << 10;    ///< what a read costs besides its bytes, in bytes
 
     static LabMirror& get() {
         static LabMirror m;

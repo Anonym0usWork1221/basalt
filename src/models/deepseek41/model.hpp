@@ -47,7 +47,7 @@ class ExpertPool;
 
 namespace basalt::models::deepseek41 {
 
-/// lab: LAB_VHEAD=1: the verify head's 2-bit copy (197 MiB) stands beside a partly held expert tier too
+/// lab: LAB_VHEAD=1: the verify head's 2-bit copy stands beside a partly held expert tier too
 inline bool lab_vhead() {
     static const bool on = [] { const char* v = std::getenv("LAB_VHEAD"); return v != nullptr && v[0] == '1'; }();
     return on;
