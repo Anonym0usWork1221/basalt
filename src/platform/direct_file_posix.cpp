@@ -5,6 +5,7 @@
 
 #include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/lab_mirror.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -126,6 +127,7 @@ struct DirectFile::Impl {
     int fd = -1;
     bool no_buffering = false;
     bool writable = false;
+    bool mirrored = false;   // lab: LAB_MIRROR: the file has copies on other drives
     std::atomic<uint64_t> size{0};
     std::mutex mu;
     std::condition_variable cv_work, cv_done;
@@ -133,6 +135,11 @@ struct DirectFile::Impl {
     std::deque<Completion> done;
     bool stop = false;
     std::vector<std::thread> pool;
+
+    Pending pend(const ReadRequest& r) const { return Pending{r.offset, r.buffer, r.length, r.tag, mirrored ? LabMirror::get().pick(r.length) : -1}; }
+    static void settle(int drive, uint32_t length, bool ok = true) {
+        if (drive >= 0) LabMirror::get().done(drive, length, ok);
+    }
 
 #if defined(BASALT_HAS_IO_URING)
     struct Uring {
@@ -142,6 +149,7 @@ struct DirectFile::Impl {
             uint32_t length = 0;
             uint32_t done = 0;
             uint64_t tag = 0;
+            int drive = -1;
         };
 
         static constexpr uint64_t kPollEvfdTag = ~0ULL;
@@ -275,7 +283,9 @@ struct DirectFile::Impl {
             std::memset(&sqe, 0, sizeof sqe);
             const Req& r = reqs[id];
             sqe.opcode = IORING_OP_READ;
-            if (fixed_file) {
+            if (r.drive > 0) {   // lab: LAB_MIRROR: the copy on another drive
+                sqe.fd = LabMirror::get().fd(r.drive);
+            } else if (fixed_file) {
                 sqe.flags = IOSQE_FIXED_FILE;
                 sqe.fd = 0;
             } else {
@@ -293,6 +303,7 @@ struct DirectFile::Impl {
 
         void fail(uint32_t id) {
             Req& req = reqs[id];
+            settle(req.drive, req.length);
             ready.push_back(Completion{req.tag, 0, false, (uint32_t) submit_error});
             free_ids.push_back(id);
         }
@@ -308,13 +319,16 @@ struct DirectFile::Impl {
                     continue;
                 }
                 if (!closing) fail((uint32_t) sqes[idx].user_data);
+                else settle(reqs[(uint32_t) sqes[idx].user_data].drive, reqs[(uint32_t) sqes[idx].user_data].length);
                 --inflight_io;
             }
             sq_tail_local = head;
             sq_pending = 0;
             __atomic_store_n(sq_tail, head, __ATOMIC_RELEASE);
-            if (!closing)
-                for (uint32_t id : overflow) fail(id);
+            for (uint32_t id : overflow) {
+                if (!closing) fail(id);
+                else settle(reqs[id].drive, reqs[id].length);
+            }
             overflow.clear();
         }
 
@@ -371,7 +385,7 @@ struct DirectFile::Impl {
                 id = (uint32_t) reqs.size();
                 reqs.emplace_back();
             }
-            reqs[id] = Req{p.offset, p.buffer, p.length, 0, p.tag};
+            reqs[id] = Req{p.offset, p.buffer, p.length, 0, p.tag, p.drive};
             if (submit_error != 0) fail(id);
             else overflow.push_back(id);
         }
@@ -403,21 +417,30 @@ struct DirectFile::Impl {
                 const uint32_t id = (uint32_t) ud;
                 if (inflight_io > 0) --inflight_io;
                 Req& req = reqs[id];
-                if (closing) continue;
+                if (closing) { settle(req.drive, req.length); continue; }
+                if (req.drive > 0 && res <= 0 && res != -EINTR && submit_error == 0) {   // a copy that fails or ends early: the file itself has it
+                    settle(req.drive, req.length, false);
+                    req.drive = -1, req.done = 0;
+                    overflow.push_back(id);
+                    continue;
+                }
                 if (res < 0) {
                     const int err_no = -res;
                     if (err_no == EINTR && submit_error == 0) {
                         overflow.push_back(id);
                     } else {
+                        settle(req.drive, req.length);
                         ready.push_back(Completion{req.tag, 0, false, (uint32_t) err_no});
                         free_ids.push_back(id);
                     }
                 } else if (res == 0) {
+                    settle(req.drive, req.length);
                     ready.push_back(Completion{req.tag, req.done, true, 0});
                     free_ids.push_back(id);
                 } else {
                     req.done += (uint32_t) res;
                     if (req.done >= req.length || (no_buffering && (req.done % DirectFile::alignment()) != 0)) {
+                        settle(req.drive, req.length);
                         ready.push_back(Completion{req.tag, req.done, true, 0});
                         free_ids.push_back(id);
                     } else if (submit_error != 0) {
@@ -582,6 +605,7 @@ struct DirectFile::Impl {
         }
         for (auto& s : shards) {
             s->thread.join();
+            for (const Pending& p : s->in) settle(p.drive, p.length);
             s->ring.close_ring(no_buffering);
         }
         shards.clear();
@@ -618,7 +642,7 @@ struct DirectFile::Impl {
             {
                 std::lock_guard<std::mutex> lk(s->mu);
                 for (size_t i = at; i < std::min(count, at + part); ++i)
-                    s->in.push_back(Pending{reqs[i].offset, reqs[i].buffer, reqs[i].length, reqs[i].tag});
+                    s->in.push_back(pend(reqs[i]));
             }
             s->ring.nudge();
         }
@@ -638,15 +662,21 @@ struct DirectFile::Impl {
         for (;;) {
             cv_work.wait(lk, [&] { return stop || !queue.empty(); });
             if (stop && queue.empty()) return;
-            const Pending p = queue.front();
+            Pending p = queue.front();
             queue.pop_front();
             lk.unlock();
             uint32_t total = 0;
             bool ok = true;
             uint32_t os_error = 0;
             auto* dst = static_cast<uint8_t*>(p.buffer);
+            int from = p.drive > 0 ? LabMirror::get().fd(p.drive) : fd;
             while (total < p.length) {
-                const ssize_t got = pread(fd, dst + total, p.length - total, (off_t) (p.offset + total));
+                const ssize_t got = pread(from, dst + total, p.length - total, (off_t) (p.offset + total));
+                if (from != fd && got <= 0 && !(got < 0 && errno == EINTR)) {   // a copy that fails or ends early: the file itself has it
+                    settle(p.drive, p.length, false);
+                    p.drive = -1, from = fd, total = 0;
+                    continue;
+                }
                 if (got < 0) {
                     if (errno == EINTR) continue;
                     ok = false;
@@ -658,6 +688,7 @@ struct DirectFile::Impl {
                 total += (uint32_t) got;
                 if (no_buffering && (total % DirectFile::alignment()) != 0) break;   // unaligned short O_DIRECT read is EOF
             }
+            settle(p.drive, p.length);
             lk.lock();
             // only a waiter that found the list empty is blocked, so only the first completion needs to wake it
             const bool was_empty = done.empty();
@@ -700,6 +731,7 @@ bool DirectFile::open(const std::string& path, std::string& err, int workers, Fi
         err = "DirectFile: cannot open " + path + " (" + os_error_text((uint32_t) errno) + ")";
         return false;
     }
+    impl_->mirrored = LabMirror::get().covers(impl_->fd);
 #if defined(BASALT_HAS_IO_URING)
     impl_->scheduling = scheduling;
 #else
@@ -776,6 +808,7 @@ void DirectFile::close() {
     impl_->fd = -1;
     impl_->no_buffering = false;
     impl_->writable = false;
+    impl_->mirrored = false;
     impl_->size.store(0, std::memory_order_release);
     impl_->done.clear();
     impl_->queue.clear();
@@ -813,7 +846,7 @@ size_t DirectFile::submit_batch(const ReadRequest* reqs, size_t count, std::stri
         impl_->burst_reads += accepted;
         if (sharded) return accepted;
         for (size_t i = 0; i < accepted; ++i)
-            u.queue_read(Pending{reqs[i].offset, reqs[i].buffer, reqs[i].length, reqs[i].tag});
+            u.queue_read(impl_->pend(reqs[i]));
         u.pump_overflow(impl_->fd);
         u.submit_pending();
         return accepted;
@@ -822,7 +855,7 @@ size_t DirectFile::submit_batch(const ReadRequest* reqs, size_t count, std::stri
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
         for (size_t i = 0; i < accepted; ++i)
-            impl_->queue.push_back(Pending{reqs[i].offset, reqs[i].buffer, reqs[i].length, reqs[i].tag});
+            impl_->queue.push_back(impl_->pend(reqs[i]));
     }
     if (accepted == 1) impl_->cv_work.notify_one();
     else impl_->cv_work.notify_all();

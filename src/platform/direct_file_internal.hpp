@@ -15,6 +15,7 @@ struct Pending {
     void* buffer;
     uint32_t length;
     uint64_t tag;
+    int drive = -1;   ///< lab: LAB_MIRROR: the copy it is read from (0: the file itself, counted), -1: a file without copies
 };
 
 inline bool valid_workers(int workers, std::string& err) {

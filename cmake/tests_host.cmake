@@ -78,6 +78,15 @@ foreach(_t cpu_test compiler_test region_test process_pipe_test system_test file
   set_tests_properties(platform_${_t} PROPERTIES TIMEOUT 120)
 endforeach()
 
+# lab: LAB_MIRROR: the reads of a pack shared between its drive and a second drive's copy (CPU only, the POSIX reader's).
+if(NOT WIN32)
+  add_executable(lab_mirror_test tests/platform/lab_mirror_test.cpp)
+  target_link_libraries(lab_mirror_test PRIVATE platform Threads::Threads)
+  target_include_directories(lab_mirror_test PRIVATE include)
+  basalt_cpu_test(NAME lab_mirror_test COMMAND lab_mirror_test "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(lab_mirror_test PROPERTIES TIMEOUT 120)
+endif()
+
 # A mismatch between cl's /showIncludes output and Ninja's prefix silently drops header dependencies.
 # Check the actual dependency log for a header included directly by the compiler test.
 if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND CMAKE_GENERATOR MATCHES "^Ninja")

@@ -3,6 +3,7 @@
 
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/lab_mirror.hpp"
 #include "basalt/platform/memory.hpp"
 
 #include <algorithm>
@@ -177,13 +178,14 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
     std::vector<Progress> progress(blobs.size());
     const bool aligned = direct_.needs_alignment();
     pieces_.clear();
+    const uint64_t piece = std::min<uint64_t>(piece_, platform::LabMirror::get().piece());   // lab: smaller ones for two drives
     for (size_t i = 0; i < blobs.size(); ++i) {
         const Blob& b = blobs[i];
         if (b.bytes == 0) { complete(b, true); continue; }
         const uint64_t end = b.off + b.bytes, whole_end = end / kAlign * kAlign;
         const bool in_place = large_ && (b.off - reinterpret_cast<uintptr_t>(b.dst)) % kAlign == 0;
         for (uint64_t at = b.off / kAlign * kAlign, to = 0; at < end; at = to) {
-            to = at + piece_;
+            to = at + piece;
             if (in_place) to = at >= b.off && at < whole_end ? std::min(at + kInPlace, whole_end) : at + kAlign;
             const uint64_t lo = std::max(at, b.off), hi = std::min(to, end);
             const uint64_t from = aligned ? at : lo;
