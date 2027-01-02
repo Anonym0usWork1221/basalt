@@ -270,6 +270,11 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             }
             continue;
         }
+        // Use the mapped blob until reclaim returns this home. A RAM place would duplicate the returned home.
+        if (!homes_out_.empty()) {
+            const auto& out = homes_out_[(size_t) layer];
+            if (std::find(out.begin(), out.end(), e) != out.end()) continue;
+        }
         if (looks_ahead()) {   // on its way already: the lookup waits for that read
             Later* on = nullptr;
             for (const auto& b : later_)
