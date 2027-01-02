@@ -1,10 +1,9 @@
 // src/models/deepseek41/kernels/tensor_rows.cu - lab: LAB_TENSOR: a prompt's partial rows packed for the way to the other card, and the sum of two packed ones (tensor_rows.hpp).
 #include "models/deepseek41/tensor_rows.hpp"
 
-#include <cuda_bf16.h>
+#include "basalt/throw.hpp"
 
-#include <stdexcept>
-#include <string>
+#include <cuda_bf16.h>
 
 namespace basalt::models::deepseek41 {
 namespace {
@@ -60,7 +59,7 @@ __global__ void k_tensor_add(const uint32_t* __restrict__ first, const uint32_t*
 }
 
 void check(const char* what) {
-    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) basalt::throw_runtime("%s: %s", what, cudaGetErrorString(e));
 }
 
 }  // namespace

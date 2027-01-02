@@ -15,8 +15,9 @@ struct LabMirror {   // not there: one drive
 }  // namespace basalt::platform
 #else
 
+#include "basalt/platform/clock.hpp"
+
 #include <algorithm>
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>

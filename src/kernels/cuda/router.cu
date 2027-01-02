@@ -32,7 +32,6 @@
 
 #include <cmath>
 #include <cstdlib>
-#include <stdexcept>
 #include <type_traits>
 
 namespace basalt::kernels {
@@ -740,7 +739,7 @@ __global__ void route_decide_kernel(const float* __restrict__ logits, const floa
 
 void route_decide(const float* logits, const float* bias, int n_tokens, const RouterArgs& a, const RouteDecide& d, void* stream) {
     if (n_tokens < 1 || n_tokens * a.k > kRouteDecideMax || a.n_expert < a.k || a.n_expert > kMaxExpert || a.k > 16 || a.prior > 0.0f || d.turn == nullptr || d.tail_rank < 1)
-        throw std::invalid_argument("route_decide: unsupported geometry");
+        basalt::throw_invalid("route_decide: unsupported geometry");
     route_decide_kernel<<<n_tokens, (a.n_expert + 31) & ~31, 0, (cudaStream_t) stream>>>(logits, bias, a.n_expert, a.k, a.weight_scale, (int) a.gate, n_tokens, d, a.held);
 }
 
