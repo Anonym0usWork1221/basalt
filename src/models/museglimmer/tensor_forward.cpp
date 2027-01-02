@@ -504,7 +504,9 @@ uint64_t Session::batch_kernels(int64_t full_keys) const {
         int most = 0;
         for (const model::BatchWindow::Seg& s : view_->w.segs)
             most = std::max(most, std::min(s.row0 + s.rows, r0 + kRows) - std::max(s.row0, r0));
-        k |= (uint64_t) attn_group_rows(most, g_.window) << 16 | (uint64_t) attn_group_rows(most, full_keys) << 32;
+        const bool one = view_->w.rows - r0 == 1;   // the last call's only row (a window layer's cells are always fp16)
+        k |= (uint64_t) attn_group_rows(most, g_.window, one) << 16 |
+             (uint64_t) attn_group_rows(most, full_keys, one && m_.kv_type() == KvType::F16) << 32;
     }
     return k;
 }
