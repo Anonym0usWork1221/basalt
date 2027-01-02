@@ -6,6 +6,7 @@ import threading
 import time
 
 from serve.engine.errors import EngineDied, EngineError
+from serve.engine.id_text import write_ids
 from serve.prompt import PromptText
 from serve.engine.process_lines import request_err
 
@@ -123,7 +124,11 @@ class EngineSlots:
             res = free(fields)
             if on_done is not None:
                 on_done(res, received)
-        threading.Thread(target=wait, daemon=True).start()
+        try:
+            threading.Thread(target=wait, daemon=True).start()
+        except RuntimeError:
+            # No worker took ownership. Keep the slot reserved through BDONE or engine retirement.
+            wait()
         return None
 
     def _note_bdone(self, slot: int, f: list[str]):
@@ -351,6 +356,9 @@ class EngineSlots:
                 with self.slot_cv:
                     turn = after_epoch is None or self.ctl_epoch > after_epoch or not shorter()
                 if turn and self.ctl.acquire(timeout=0.5):
+                    if cancel.is_set():
+                        self.ctl.release()
+                        return False
                     # a much shorter waiting request goes first: a decoder asking again is not held behind long reads
                     with self.slot_cv:
                         behind = not due(entry) and (shorter() or gave_way())
@@ -377,7 +385,8 @@ class EngineSlots:
                         self._count_passed(entry[0], self.wait_lens[:at])
                     self.admitting = getattr(self, "admitting", 0) + 1
                     self.ctl_epoch += 1
-                    self.slot_cv.notify_all()
+                # Withdrawing a cancelled read can also let a longer request proceed.
+                self.slot_cv.notify_all()
         return True
 
     def _count_passed(self, tokens: int, before: list) -> None:
@@ -464,7 +473,7 @@ class EngineSlots:
             payload = f"PROMPT {ids.nbytes}{ids.header_words()}\n{ids.text}"
         else:
             cached = getattr(ids, "geni_str", None)
-            id_text = cached if isinstance(cached, str) else ",".join(str(int(t)) for t in ids)
+            id_text = cached if isinstance(cached, str) else write_ids(ids)
             payload = "PROMPTI" + (" img" if embeddings else "") + " " + id_text + "\n"
         line, born = self._prompt_exchange(payload, expected_gen=expected_gen)
         f = line.split()
@@ -508,10 +517,23 @@ class EngineSlots:
     def _meet(self, handle: int, born: int, adapter: str = "") -> tuple[list[int], set[int]]:
         """The tokens each slot covers and the slots whose latest turn this prompt keeps. The caller holds the
         control lines. The engine's counts of what each idle slot holds also correct ours."""
-        self._send(f"PMATCH {handle} adapter={adapter}" if adapter else f"PMATCH {handle}")
-        line = self._drain_control("PMATCH", born=born)
-        if line is None:
-            raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
+        with self.slot_cv:
+            if self.gen != born or getattr(self, "starting", False):
+                raise EngineDied("the engine restarted before matching this prompt")
+            owner = self._run
+        cmd = f"PMATCH {handle} adapter={adapter}" if adapter else f"PMATCH {handle}"
+        self._send(cmd, target=(owner.proc, owner.wlock))
+        line = self._drain_control("PMATCH", born=born, owner=owner)
+        with self.slot_cv:
+            if self._run is not owner or self.gen != born or getattr(self, "starting", False):
+                raise EngineDied("the engine restarted while matching this prompt")
+            if line is not None:
+                return self._apply_match(line)
+        # The child may still be exiting. Other slots and restart need the condition meanwhile.
+        raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code(run=owner)})")
+
+    def _apply_match(self, line: str) -> tuple[list[int], set[int]]:
+        """Apply the reply only while the matching run still owns the slots (slot_cv held)."""
         if line.startswith("ERR"):
             raise request_err(line[4:].strip())
         meet = [0] * self.batch
