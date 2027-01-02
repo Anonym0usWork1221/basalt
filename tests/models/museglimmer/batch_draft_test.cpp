@@ -102,6 +102,8 @@ int main(int argc, char** argv) {
         {954, 7963, 323, 11698, 373}, {954, 7963, 323, 6996, 373, 310}, {26, 589, 3168, 373}, {702, 1574, 954, 6996, 323, 290, 6996}};
     std::vector<model::ModelSession*> s;
     for (auto& p : started.sessions) s.push_back(p.get());
+    check((s[0]->idle_copy_limit() == 0) == tensor && (s[0]->prompt_fold_window() == 1) == tensor,
+          "an idle slot's end is copied and a short prompt folds into the windows, except in tensor mode");
     int32_t next[2 * kSlots] = {};
     int64_t pos[2 * kSlots] = {};
     for (int i = 0; i < 2 * kSlots; ++i) {
@@ -226,6 +228,149 @@ int main(int argc, char** argv) {
             check(redraw == rows[i][last], "slot redraws the same last pick");
             next[i] = rows[i][last], next[j] = rows[j][last];
         }
+    }
+    // Single-GPU graph reuse: keep total rows (24, spanning row 16) and group widths (rg_win=4, rg_glob=4) fixed
+    // across 8 stages (> kStage=4, wrapping the pinned staging ring twice) while shifting both slot membership/order
+    // and the segment boundary across row 16 on the same captured graph.
+    if (!split) {
+        struct Stage { int slots[3]; int lens[3]; };
+        const Stage stages[8] = {
+            // Each first chunk needs five groups, keeping both group-count buckets at eight.
+            {{0, 1, 2}, {10, 10, 4}}, {{1, 2, 3}, {11, 6, 7}},
+            {{2, 3, 0}, {9, 8, 7}},   {{3, 0, 1}, {11, 8, 5}},
+            {{0, 2, 3}, {9, 10, 5}},  {{3, 1, 0}, {6, 12, 6}},
+            {{1, 3, 2}, {10, 9, 5}},  {{2, 0, 1}, {7, 11, 6}},
+        };
+        bool all_match = true;
+        for (int st = 0; st < 8; ++st) {
+            model::ModelSession* sub[3] = {};
+            model::DecodeRequest req_b[3] = {}, req_t[3] = {};
+            int32_t tok[3][16] = {}, out_b[3][16] = {}, out_t[3][16] = {};
+            for (int k = 0; k < 3; ++k) {
+                const int sl = stages[st].slots[k], len = stages[st].lens[k];
+                sub[k] = s[(size_t) sl];
+                tok[k][0] = next[sl];
+                for (int r = 1; r < len; ++r) tok[k][r] = (r & 1) ? 323 : 290;
+                req_b[k].tokens = tok[k], req_b[k].n_tokens = len, req_b[k].pos = pos[sl], req_b[k].row_tokens = out_b[k];
+                req_t[k].tokens = tok[k], req_t[k].n_tokens = len, req_t[k].pos = pos[kSlots + sl], req_t[k].row_tokens = out_t[k];
+            }
+            need(sub[0]->decode_batch(sub, req_b, 3), "reused-graph row-16 stage");
+            for (int k = 0; k < 3; ++k) {
+                const int sl = stages[st].slots[k], tw = kSlots + sl, len = stages[st].lens[k], last = len - 1;
+                need(s[(size_t) tw]->decode_window(req_t[k]), "reused-graph twin");
+                all_match = all_match && std::memcmp(out_b[k], out_t[k], (size_t) len * sizeof(int32_t)) == 0;
+                float lp_b[kernels::kLogprobStride] = {}, lp_t[kernels::kLogprobStride] = {};
+                need(s[(size_t) sl]->row_logprobs(last, 1, out_b[k] + last, 0, lp_b), "reused-graph logprob");
+                need(s[(size_t) tw]->row_logprobs(last, 1, out_t[k] + last, 0, lp_t), "reused-graph twin logprob");
+                all_match = all_match && lp_b[0] == lp_t[0];
+                next[sl] = out_b[k][last], next[tw] = out_t[k][last];
+                pos[sl] += len, pos[tw] += len;
+            }
+        }
+        check(all_match, "reused 24-row graph matches solo twins across 8 ring-wrapping stages with shifting slots and row-16 boundaries");
+    }
+    // Borrowed single-GPU batch logits lifetime: A+B lets A read copy_logits immediately, then staging B+C on the
+    // same shared storage advances blog_gen so A's stale reads fail cleanly while B's stay exact.
+    if (!split) {
+        const int vocab = started.model->desc().n_vocab;
+        std::vector<float> got_a((size_t) vocab), ref_a((size_t) vocab), got_b((size_t) vocab), ref_b((size_t) vocab);
+        model::ModelSession* ab[2] = {s[0], s[1]};
+        int32_t tok_ab[2] = {next[0], next[1]}, pick_ab[2] = {}, pick_t[2] = {};
+        model::DecodeRequest req_ab[2] = {}, req_t[2] = {};
+        for (int k = 0; k < 2; ++k) {
+            req_ab[k].tokens = &tok_ab[k], req_ab[k].n_tokens = 1, req_ab[k].pos = pos[k], req_ab[k].next_token = &pick_ab[k];
+            req_t[k].tokens = &tok_ab[k], req_t[k].n_tokens = 1, req_t[k].pos = pos[kSlots + k], req_t[k].next_token = &pick_t[k];
+        }
+        need(s[0]->decode_batch(ab, req_ab, 2), "lifetime batch A+B");
+        for (int k = 0; k < 2; ++k) need(s[(size_t) (kSlots + k)]->decode_window(req_t[k]), "lifetime twin A+B");
+        need(s[0]->copy_logits(0, got_a.data()), "A copy_logits after A+B");
+        need(s[(size_t) kSlots]->copy_logits(0, ref_a.data()), "twin A copy_logits after A+B");
+        check(std::memcmp(got_a.data(), ref_a.data(), got_a.size() * sizeof(float)) == 0,
+              "A's borrowed batch logits match its solo twin before the next batch stages");
+        for (int k = 0; k < 2; ++k) {
+            next[k] = pick_ab[k], next[kSlots + k] = pick_t[k];
+            ++pos[k], ++pos[kSlots + k];
+        }
+        model::ModelSession* bc[2] = {s[1], s[2]};
+        int32_t tok_bc[2] = {next[1], next[2]}, pick_bc[2] = {}, pick_tbc[2] = {};
+        model::DecodeRequest req_bc[2] = {}, req_tbc[2] = {};
+        for (int k = 0; k < 2; ++k) {
+            const int sl = k + 1;
+            req_bc[k].tokens = &tok_bc[k], req_bc[k].n_tokens = 1, req_bc[k].pos = pos[sl], req_bc[k].next_token = &pick_bc[k];
+            req_tbc[k].tokens = &tok_bc[k], req_tbc[k].n_tokens = 1, req_tbc[k].pos = pos[kSlots + sl], req_tbc[k].next_token = &pick_tbc[k];
+        }
+        need(s[1]->decode_batch(bc, req_bc, 2), "lifetime batch B+C");
+        for (int k = 0; k < 2; ++k) need(s[(size_t) (kSlots + k + 1)]->decode_window(req_tbc[k]), "lifetime twin B+C");
+        float lp_a[kernels::kLogprobStride] = {};
+        int32_t redraw_a = -1;
+        check(!s[0]->copy_logits(0, got_a.data()).ok() && !s[0]->row_logprobs(0, 1, &next[0], 0, lp_a).ok() &&
+                  !s[0]->resample_row(0, nullptr, nullptr, redraw_a).ok(),
+              "staging B+C on shared storage invalidates A's borrowed logits cleanly");
+        need(s[1]->copy_logits(0, got_b.data()), "B copy_logits after B+C");
+        need(s[(size_t) (kSlots + 1)]->copy_logits(0, ref_b.data()), "twin B copy_logits after B+C");
+        check(std::memcmp(got_b.data(), ref_b.data(), got_b.size() * sizeof(float)) == 0,
+              "B's borrowed batch logits match its solo twin after B+C");
+        for (int k = 0; k < 2; ++k) {
+            const int sl = k + 1;
+            next[sl] = pick_bc[k], next[kSlots + sl] = pick_tbc[k];
+            ++pos[sl], ++pos[kSlots + sl];
+        }
+    }
+    // A lone window wider than a slot's own logits leaves its rows on the same storage. They are its twin's in two windows of 16
+    // (logits, log probabilities, a row drawn again without its pick), the twin's windows leave them alone, and a batch of two
+    // other slots makes them stale every time: run directly, captured, and replayed from its graph.
+    need(s[0]->round_begin(1), "a lone slot's round");
+    if (const int limit = s[0]->window_limit(pos[0]); s[0]->max_lookup_window() >= 32 && (limit == 0 || limit >= 32)) {
+        const int vocab = started.model->desc().n_vocab;
+        std::vector<float> wide((size_t) vocab), half((size_t) vocab), lp_wide(32 * kernels::kLogprobStride), lp_half(lp_wide);
+        int32_t text[32], picks[2][32] = {};
+        for (int k = 0; k < 32; ++k) text[k] = k == 0 ? next[0] : 1 + (k * 3967) % vocab;
+        for (int round = 0; round < 4; ++round) {
+            model::DecodeRequest r;
+            r.tokens = text, r.n_tokens = 32, r.pos = pos[0], r.row_tokens = picks[0];
+            need(s[0]->decode_window(r), "a wide window");
+            int32_t again[2] = {-1, -1};
+            std::vector<uint32_t> allow((size_t) (vocab + 31) / 32, ~0u);
+            const int32_t refused = picks[0][20];
+            allow[(size_t) refused / 32] &= ~(1u << (refused % 32));
+            bool same = true;
+            for (int h = 0; h < 32; h += 16) {
+                r.tokens = text + h, r.n_tokens = 16, r.pos = pos[kSlots] + h, r.row_tokens = picks[1] + h;
+                need(s[kSlots]->decode_window(r), "its twin's two");
+                need(s[kSlots]->row_logprobs(0, 16, picks[1] + h, 0, lp_half.data() + (size_t) h * kernels::kLogprobStride), "the twin's log probabilities");
+                for (int k = 0; k < 16; ++k) {
+                    need(s[0]->copy_logits(h + k, wide.data()), "a wide window's row");
+                    need(s[kSlots]->copy_logits(k, half.data()), "the twin's row");
+                    same = same && std::memcmp(wide.data(), half.data(), wide.size() * sizeof(float)) == 0;
+                }
+                if (h == 16) need(s[kSlots]->resample_row(4, allow.data(), nullptr, again[1]), "the twin's row drawn again");
+            }
+            need(s[0]->row_logprobs(0, 32, picks[0], 0, lp_wide.data()), "the wide window's log probabilities");
+            need(s[0]->resample_row(20, allow.data(), nullptr, again[0]), "a wide window's row drawn again");
+            check(same && std::memcmp(picks[0], picks[1], sizeof picks[0]) == 0 &&
+                      std::memcmp(lp_wide.data(), lp_half.data(), lp_wide.size() * sizeof(float)) == 0 && again[0] == again[1] && again[0] != refused,
+                  "a wide window's rows, log probabilities and a refused pick's second draw are its twin's in windows of 16");
+            model::DecodeRequest others[2] = {};
+            int32_t tok[2], pick[2][2] = {};
+            for (int k = 0; k < 2; ++k) {
+                tok[k] = next[1 + k];
+                others[k].tokens = &tok[k], others[k].n_tokens = 1, others[k].pos = pos[1 + k], others[k].next_token = &pick[0][k];
+            }
+            need(s[1]->decode_batch(s.data() + 1, others, 2), "two other slots' batch");
+            check(!s[0]->copy_logits(20, wide.data()).ok() && !s[0]->row_logprobs(0, 32, picks[0], 0, lp_wide.data()).ok() &&
+                      !s[0]->resample_row(20, nullptr, nullptr, again[0]).ok(),
+                  "the batch makes the wide window's rows stale, time " + std::to_string(round + 1));
+            for (int k = 0; k < 2; ++k) {
+                const int t = kSlots + 1 + k;
+                others[k].pos = pos[t], others[k].next_token = &pick[1][k];
+                need(s[(size_t) t]->decode_window(others[k]), "their twins alone");
+                check(pick[0][k] == pick[1][k], "and its picks are those of the twins alone");
+                next[1 + k] = pick[0][k], next[t] = pick[1][k];
+                ++pos[1 + k], ++pos[t];
+            }
+        }
+    } else {
+        std::printf("skip: no window of 32 rows for a lone slot here\n");
     }
     // Reject per-session row_tokens requests exceeding verify_rows() (16) before batch_take can overflow logits_.
     {
