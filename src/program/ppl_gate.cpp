@@ -100,7 +100,7 @@ bool PplGate::Session::stream_row(int64_t pos, const std::vector<float>& lg) {
         return lg[(size_t) a] > lg[(size_t) b] || (lg[(size_t) a] == lg[(size_t) b] && a < b);
     });
     std::lock_guard<std::mutex> lock(g_.out_mu_);
-    bool ok = std::fprintf(g_.out_, "%lld\t%d\t%.6f\t%.6f", (long long) pos, tgt, lg[(size_t) tgt] - lse, lse) >= 0;
+    bool ok = std::fprintf(g_.out_, "%lld\t%d\t%.6f\t%.6f", (long long) (pos + (int64_t) tag * 10'000'000), tgt, lg[(size_t) tgt] - lse, lse) >= 0;
     for (size_t j = 0; j < k && ok; ++j)
         ok = std::fprintf(g_.out_, "\t%d:%.6f", ids[j], lg[(size_t) ids[j]] - lse) >= 0;
     return ok && std::fputc('\n', g_.out_) != EOF;

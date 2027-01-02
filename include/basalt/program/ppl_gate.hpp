@@ -44,6 +44,7 @@ public:
     // one request's gate stream over the shared base and output
     struct Session {
         explicit Session(PplGate& g) : g_(g) {}
+        int tag = 0;   ///< lab: LAB_SCORE_SLOTS: a stream's rows are written at position + tag * 10^7
         Session(const Session&) = delete;
         Session& operator=(const Session&) = delete;
 

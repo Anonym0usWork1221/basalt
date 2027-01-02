@@ -9,7 +9,8 @@ Flow Request::begin_quality_gate(const std::string& base, const std::string& out
     ppl_own.reset();
     if (req_ppl < 0 && req_score < 0) return Flow::proceed;
     // Neither stream format identifies the request. Reject it before score=N can replace slot zero's one-token handoff.
-    if (req_score >= 0 && runtime_.admit_slot >= 0) {
+    static const bool slots = std::getenv("LAB_SCORE_SLOTS") != nullptr;   // lab: several streams are scored at once; each row's position says whose it is (PplGate::Session::tag)
+    if (req_score >= 0 && runtime_.admit_slot >= 0 && !slots) {
         std::printf("ERR score: score=N needs a solo request\n");
         return Flow::next;
     }
@@ -31,7 +32,8 @@ Flow Request::begin_quality_gate(const std::string& base, const std::string& out
     }
     if (req_score >= 0) {   // the prompt is the stream up to the first scored row; the rest is forced
         n = (decltype(n)) (req_score + 1);
-        max_new = (decltype(max_new)) (ppl->end() - ppl->first());
+        if (runtime_.admit_slot < 0) max_new = (decltype(max_new)) (ppl->end() - ppl->first());
+        else ppl->tag = runtime_.admit_slot + 1;
     }
     req_temperature = 0.0f;
     req_think_temperature = -1.0f;

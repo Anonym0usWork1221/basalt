@@ -45,6 +45,8 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         w.d.n_tokens = w.T;
         w.d.pos = sl.p;
         w.d.next_token = &w.out[(size_t) w.T - 1];
+        static const bool as_reply = std::getenv("LAB_SCORE_SLOTS") != nullptr;   // lab: by the rules of a reply's rows, which are less careful than a prompt's tail
+        if (as_reply && w.T > 1) w.d.row_tokens = w.out.data(), w.d.next_token = nullptr, w.d.drafted = true;   // (and every row's scores: a shared window hands over the last one's alone otherwise)
         return;
     }
     w.headless = w.reading && s.prompt_fold_headless();
