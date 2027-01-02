@@ -32,12 +32,18 @@
                 p = (std::remove_reference_t<decltype(p)>) v;
                 return true;
             };
+            const auto rows = [&] {   // a stopped chunk's stand in a workspace of this size already
+                if (!part_ || part_->card != c) return buf(cd.x, C * kHcMult * n);
+                cd.x = std::exchange(part_->x, nullptr);
+                cd.allocs.push_back(cd.x);
+                return true;
+            };
             // Both HC updates overwrite x. Engram, attention and routed output share scratch in stream order.
             const size_t scratch = prefillp::engram_scratch_rows(cap_);
             // - attn dies at attention hc_post before moe is written by routed FFN.
             // - cur holds only the first attention input, consumed before the shared FFN writes sh.
             // - normed dies after shared+routed FFN read it, before sum = moe + sh is written (add keeps 3 disjoint pointers).
-            bool ok = buf(cd.x, C * 4 * n) && buf(cd.kv_dev, scratch * n) && buf(cd.cur, C * n) && buf(cd.normed, C * n) &&
+            bool ok = rows() && buf(cd.kv_dev, scratch * n) && buf(cd.cur, C * n) && buf(cd.normed, C * n) &&
                       buf(cd.coef_a, C * kHcCoef) && buf(cd.coef_f[0], C * kHcCoef) && buf(cd.coef_f[1], C * kHcCoef) &&
                       buf(cd.hc_ws, hc_mixes_workspace_floats(cap_)) && buf(cd.rlogits, C * (size_t) g_.n_expert) &&
                       buf(cd.rw, C * 8) && buf(cd.ids, C * 8) &&

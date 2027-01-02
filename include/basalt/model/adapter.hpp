@@ -215,7 +215,7 @@ struct PrefillCallbacks {
     std::function<void(int)> live;       ///< an estimate from a driver thread inside a chunk
     std::function<bool()> stop;          ///< true ends the read at a chunk's end
     int total_tokens = 0;                ///< what the whole prompt still has to read, this part included: sizes the workspaces
-    PrefillDrop* drop = nullptr;         ///< optional: this part may be given up. A model that cannot do so leaves it alone
+    PrefillPause* pause = nullptr;       ///< optional: this part may stop between two layers. A model that cannot do so leaves it alone
 };
 
 struct PrefillRequest : PrefillCallbacks {
@@ -258,10 +258,11 @@ public:
     /// prefill_window_rows(); streaming-MoE models can return a wider chunk here so solo reads on slots >= 1 do not
     /// stream their RAM expert tier twice as often.
     virtual int prefill_alone_rows() const { return prefill_window_rows(); }
-    /// The grid the first part of such a read ends on when it is finer than prefill_alone_rows(): a request that comes right behind
-    /// a long one gets its turn there (BYIELD). The parts behind it hold up to prefill_alone_rows() rows and end on this grid too.
-    /// 0: every part ends on the one grid.
-    virtual int prefill_alone_first_rows() const { return 0; }
+    /// How many of the `n` tokens from `pos` on are the chunk that stopped between two layers there (PrefillPause): the read goes on
+    /// with exactly them. 0: none, or the chunk is another prompt's.
+    virtual int prefill_paused_rows(const int32_t* tokens, int64_t n, int64_t pos) const { (void) tokens; (void) n; (void) pos; return 0; }
+    /// The request of that chunk is gone: what it holds goes back.
+    virtual void forget_paused() {}
     /// The fewest rows a chunk of that grid holds; a shorter first or last one is read with its neighbor (a model whose
     /// prompt path computes a short chunk in another precision). 0: the first and last chunks are what the grid leaves.
     virtual int prefill_alone_min_rows() const { return 0; }

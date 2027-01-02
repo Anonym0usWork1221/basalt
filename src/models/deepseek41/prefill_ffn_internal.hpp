@@ -130,7 +130,7 @@ public:
     }
     bool init(std::string& err, bool peer_windows);
     bool prime_files(int il, int rows, std::string& err) override;
-    void chunk_layers(const std::vector<int>& tokens) override;
+    void chunk_layers(const std::vector<int>& tokens, int first) override;
     void forget_rows() override {
         for (auto& layer : rows_seen_) std::fill(layer.begin(), layer.end(), 0u);
     }
@@ -304,6 +304,7 @@ private:
     bool ahead_ = false, ahead_primed_ = false, ahead_ready_ = false;
     int run_layers_ = 0;
     std::vector<int> layer_tokens_;                 // [layer] the chunk's tokens through it
+    int first_ = 0;                                 // the first of them this run computes
     std::vector<std::vector<uint8_t>> on_peer_;     // [layer][expert] the second card computes it in a long chunk
     static constexpr int kAheadBlobs = prefillp::kAheadSlots * kStageExperts;
     static constexpr int kAheadDesc = 24;

@@ -238,6 +238,9 @@ public:
                          void* stream, std::string& err) override;
     bool open_batch(int max_tokens, std::string& err, void* loan = nullptr) override;
     void close_batch() override;
+    void batch_regions(int il, int T, std::vector<core::DeviceRegion>& out) const override {
+        if (batch_) batch_->carried(il, T, out);
+    }
     bool enable_batch_dual(std::string& err) override;
     void disable_batch_dual() override;
     void set_batch_slot(int slot) override;

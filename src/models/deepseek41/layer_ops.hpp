@@ -82,6 +82,11 @@ public:
     /// released with its other workspaces so the expert tier plans for them.
     virtual bool open_batch(int max_tokens, std::string& err, void* = nullptr) { (void) max_tokens; (void) err; return true; }
     virtual void close_batch() {}
+    /// What the layers from `layer` on read of a chunk of `n_tokens` in those workspaces, beside its rows: with it a chunk that
+    /// stopped before `layer` goes on in new ones.
+    virtual void batch_regions(int layer, int n_tokens, std::vector<core::DeviceRegion>& out) const {
+        (void) layer; (void) n_tokens; (void) out;
+    }
     virtual bool enable_batch_dual(std::string& err) { (void) err; return false; }
     virtual void disable_batch_dual() {}
     virtual void set_batch_slot(int slot) { (void) slot; }

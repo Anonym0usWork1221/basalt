@@ -49,6 +49,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "basalt/artifact/dequant.hpp"
@@ -173,7 +174,6 @@ public:
     model::Result prepare() override;
     size_t running_bytes() const override;
     // session_state.cpp
-    void running_regions(core::RunningState& s) const;
     model::Result running_state(int64_t pos, bool save, core::RunningState& s) override;
     model::Result running_restored(int64_t pos, const uint8_t*) override;
     model::Result set_low_memory(bool low, int64_t& expert_slots) override;
@@ -229,14 +229,16 @@ public:
     std::vector<CardKv> kv_unmapped_by_card() const override;
     // A slot's prompt reads in chunks of the canonical grid. The prompt path shares the expert tier, the CPU pool and the
     // second cards' shares with the windows, so every chunk reads on the serving thread and the windows run between chunks.
-    // While no other slot is decoding, the first part ends at the next multiple of kHomeChunk, so that a request that comes right
-    // behind a long one soon gets its turn (BYIELD). The parts behind it are the chunk the workspaces hold (up to kMaxChunk), so the
-    // experts stream once for each.
+    // While no other slot is decoding, a part is as wide as the largest chunk, so that the experts stream once for its tokens. A
+    // request that comes meanwhile does not wait for its end: the chunk stops between two layers, its rows stay on their card,
+    // and it goes on with the next layer once the read is admitted again.
     int prefill_window_rows() const override { return prefillp::kGridChunk; }
-    int prefill_alone_rows() const override {
-        return prefillp::alone_rows(prefill_ && !short_prompt_ ? prefill_->capacity() : 0, m_.tiers().reproducible);
+    int prefill_alone_rows() const override { return prefillp::alone_rows(pausable()); }
+    int prefill_paused_rows(const int32_t* tokens, int64_t n, int64_t pos) const override {
+        const int held = paused_ && paused_->adapter == adapter_ ? (int) paused_->tokens.size() : 0;
+        return held > 0 && held <= n && paused_->same(tokens, held, pos) ? held : 0;
     }
-    int prefill_alone_first_rows() const override { return prefillp::kHomeChunk; }
+    void forget_paused() override;
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
 
     // ---- batch windows (docs/architecture/batching.md): several sessions' windows in one pass through the weights, on this
@@ -298,6 +300,14 @@ private:
     void detach_short_prompt();
     void release_short_prompt();
     void close_prompt_path(bool reset_prompt = true);
+    // Whether a read of this session may stop between two layers: not while another one's chunk is held, and not with
+    // --reproducible, whose tiers stay as the whole read found them.
+    bool pausable() const { return !m_.tiers().reproducible && (!m_.paused_holder() || m_.paused_holder() == this); }
+    std::unique_ptr<PausedChunk> take_paused();
+    void lose_paused();
+    void read_anew(int64_t pos, size_t tokens);
+    bool drop_paused();
+    uint64_t paused_bytes(int card) const { return paused_ && paused_->card == card ? paused_->x_bytes : 0; }
     void tap_features();
     bool flush_features(int64_t upto, std::string& err);
     // session_decode.cpp
@@ -470,6 +480,8 @@ private:
     bool short_prompt_ = false;   // prefill_ is a short read's and stays between reads
     bool in_prompt_ = false;      // a multi-chunk prompt is in flight (more chunks follow)
     int reopen_plan_ = 0;         // a read closed between its chunks for the windows: the tokens its path was planned for
+    std::unique_ptr<PausedChunk> paused_;   // the chunk at hist_'s end that stopped between two layers
+    int64_t anew_ = -1;           // where a stopped chunk lost its rows before it went on: it is read again, this time without a stop
     std::unique_ptr<VisionEncoder> vis_;
     int vis_merge_ = 3, vis_min_pixels_ = 0;
     bool vis_borrowed_ = false;

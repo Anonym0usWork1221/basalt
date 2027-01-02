@@ -80,11 +80,15 @@ def main():
                 elif f[0] in ("T", "BT"):
                     raise AssertionError("long admission answered before yielding")
                 elif f[0] == "BADM":
-                    assert f[1:] == ["1", "0"] and asked and 8192 <= at < len(prompt) - 1, (f, at)
+                    assert f[1:] == ["1", "0"] and asked and 0 <= at < len(prompt) - 1, (f, at)
                     assert at % args.grid == 0, at
                     break
             print(f"secondary admission yielded at {at}", flush=True)
             tokens = resume_beside_short(eng, prompt, short, at)
+            said = log.read_text(errors="replace")
+            assert ("stops before layer" in said) == (", from layer " in said), "a stopped chunk was read again"
+            if "--reproducible" not in extra:
+                assert "stops before layer" in said, "the read did not stop between two layers"
             reused, replay = solo(eng, 1, prompt)
             assert reused >= 4096 and replay == tokens, (reused, tokens, replay)
             reused, _ = solo(eng, 0, short)

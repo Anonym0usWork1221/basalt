@@ -241,7 +241,7 @@ bool PrefillFfnImpl::start_ahead() {
     pf_list_.assign((size_t) nl, {});
     pf_base_.assign((size_t) nl + 1, 0);
     for (int l = 0; l < nl; ++l) {
-        for (int e = 0; e < g_.n_expert; ++e) {
+        for (int e = 0; l >= first_ && e < g_.n_expert; ++e) {
             const core::ExpertTier::Source src = tier_->locate(l, e);
             if (src.dev || src.pinned || src.peer) continue;
             pf_idx_[(size_t) l][(size_t) e] = (int32_t) pf_list_[(size_t) l].size();
@@ -262,14 +262,14 @@ bool PrefillFfnImpl::start_ahead() {
     pf_released_ = 0;
     pf_failed_ = false;
     pf_stop_ = false;
-    issued_ = consumed_ = 0;
+    issued_ = consumed_ = (int64_t) first_ * ((g_.n_expert + kStageExperts - 1) / kStageExperts);
     ahead_blob_issued_ = 0;
     std::fill(std::begin(ahead_slot_owner_), std::end(ahead_slot_owner_), -1);
     if (pf_base_.back() > 0) {
         pf_on_ = true;
         pf_th_ = std::thread([this] { prefetch_loop(run_layers_); });
     }
-    prepare_peer(tier_lo_);
+    prepare_peer(tier_lo_ + first_);
     return true;
 }
 

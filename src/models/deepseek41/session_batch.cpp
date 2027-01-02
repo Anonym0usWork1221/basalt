@@ -208,6 +208,7 @@ bool Session::batch_prologue(const int32_t* tokens, int T, int64_t pos, bool car
         std::string e;
         if (!m_.embedding_row(tokens[t], row, e)) return fail(e);
     }
+    forget_paused();
     hist_.resize((size_t) pos);
     hist_.insert(hist_.end(), tokens, tokens + T);
     kv_valid_ = std::min(kv_valid_, pos);

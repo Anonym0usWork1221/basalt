@@ -5,6 +5,7 @@
 // keep the causal order inside the chunk. With gpu-mode split the layers divide over two cards: a layer and its
 // buffers stand on the card that runs it, and the chunk crosses the cut through staging the hand-off orders around.
 #include "basalt/core/card_link.hpp"
+#include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/core/device_copy.hpp"
@@ -59,8 +60,8 @@ constexpr uint64_t kSplitShareHeadroom = 128ull << 20;
 
 class PrefillImpl final : public Prefill {
 public:
-    PrefillImpl(DsModel& m, LayerOps* const ops[2], void* const stream[2], int cap)
-        : m_(m), g_(m.geo()), cap_(cap) {
+    PrefillImpl(DsModel& m, LayerOps* const ops[2], void* const stream[2], int cap, std::unique_ptr<PausedChunk> part)
+        : m_(m), g_(m.geo()), cap_(cap), part_(std::move(part)) {
         nc_ = m_.cards() > 1 ? 2 : 1;
         xcut_ = m_.split_at();
         for (int c = 0; c < nc_; ++c) {
@@ -99,6 +100,7 @@ public:
 #include "prefill_impl_lifecycle.inc"
 
     bool left_rows() const override { return left_rows_; }
+    std::unique_ptr<PausedChunk> take_paused() override { return std::move(part_); }
 
     // The prompt-skip cut layer when enabled and its shape allows it, else -1.
     int skip_layer() const {
@@ -121,13 +123,14 @@ public:
         static_assert(prefillp::kDualMinChunkTokens >= kDsparkWindow, "paired tail must hold the draft feature window");
         const int yl = skip_layer();
         const prefillp::Dims pd = m_.prompt_dims();
+        pause_ = callbacks.pause;
         for (int off = 0; off < n;) {
             const int T = std::min(cap_, n - off);
             err_.clear();
             // Pair two consecutive chunks layer-major across 0..yl-1 when chunk 0 stops at layer yl, halving cold-expert H2D.
             const int rem0 = n - off - T;
             const int T1 = rem0 > 0 ? std::min(cap_, rem0) : 0;
-            const bool pair_ok = dual_ready_ && nc_ == 1 && tokens && !embd && dump_dir_.empty() &&
+            const bool pair_ok = dual_ready_ && nc_ == 1 && tokens && !embd && !pause_ && dump_dir_.empty() &&
                                  prefillp::dual_pair_shape_ok(pd, cap_, T, T1, cut_ - (pos0 + off), yl) &&
                                  cd_[0].ffn && cd_[0].ffn->can_dual_ahead(T);
             int step = T;
@@ -153,8 +156,6 @@ public:
                 }
             }
             core::progress_at("deepseek41 prefill: preparing chunk from token", pos0 + off);
-            // only a part that is one chunk: what an earlier chunk of it has written could not be put back
-            drop_ = n <= cap_ ? callbacks.drop : nullptr;
             // Queued layer ticks borrow this call's live callback until the streams finish.
             struct DrainOnFailure {
                 PrefillImpl* owner;
@@ -166,7 +167,10 @@ public:
                                 : chunk(tokens ? tokens + off : nullptr,
                                         embd ? embd + (size_t) off * g_.n_embd : nullptr, T, pos0 + off, off, hist,
                                         next_ptr, next_T, callbacks.live);
-            if (!ok && drop_ && drop_->dropped) return true;   // given up: Session puts the chunk's start back
+            if (!ok && pause_ && pause_->paused) {
+                pause_->tokens = off;
+                return true;
+            }
             if (!ok) {
                 err = err_.empty() ? "deepseek41: prefill failed" : err_;
                 return false;
@@ -368,6 +372,62 @@ private:
         return true;
     }
 
+    // What the layers from `il` on read of the chunk's earlier ones beside its rows: the cards' rings and compressors and, on the
+    // card of layer il - 1, its FFN's pre-mix and the attention's tables.
+    core::RunningState carried(int il, int T) const {
+        core::RunningState s;
+        op_[0]->turn_regions(s.regions);
+        s.stream = st_[0];
+        if (nc_ > 1) {
+            op_[1]->turn_regions(s.peer_regions);
+            s.peer_stream = st_[1];
+            s.peer_device = dev_[1];
+        }
+        if (il == 0) return s;
+        const int c = m_.card_of(il - 1);
+        std::vector<core::DeviceRegion>& regions = c == 0 ? s.regions : s.peer_regions;
+        regions.push_back({cd_[c].coef_f[(il - 1) & 1], (size_t) T * kHcCoef * sizeof(float)});
+        op_[c]->batch_regions(il, T, regions);
+        return s;
+    }
+    bool put_back(const core::RunningState& s, const uint8_t* bytes, std::string& err) {
+        core::OnDevice here(dev_[0]);
+        if (!core::running_copy_in(s, bytes, err)) return false;
+        for (int c = 0; c < nc_; ++c) op_[c]->turn_restored();
+        return true;
+    }
+
+    // Stops a chunk before layer `il`: part_ takes its rows and what else the layers from there on read, and the cards' rings and
+    // compressors are the chunk's start again (`start`).
+    bool stop_before(int il, const int32_t* tokens, int T, int64_t pos0, int cut, const std::vector<uint8_t>& start) {
+        sync_streams();
+        auto p = std::make_unique<PausedChunk>();
+        p->pos0 = pos0;
+        p->tokens.assign(tokens, tokens + T);
+        p->cap = cap_;
+        p->cut = cut;
+        p->layer = il;
+        p->card = m_.card_of(il - 1);
+        p->device = dev_[p->card];
+        const core::RunningState s = carried(il, T);
+        p->carried.reset(new uint8_t[s.bytes()]);
+        std::string err;
+        {
+            core::OnDevice here(dev_[0]);
+            if (!core::running_copy_out(s, p->carried.get(), err)) return fail(err);
+        }
+        if (!put_back(carried(0, T), start.data(), err)) return fail(err);
+        Card& cd = cd_[p->card];
+        cd.allocs.erase(std::find(cd.allocs.begin(), cd.allocs.end(), (void*) cd.x));
+        p->x = std::exchange(cd.x, nullptr);
+        p->x_bytes = (uint64_t) cap_ * kHcMult * g_.n_embd * sizeof(float);
+        basalt::log::info("basalt deepseek41", "prefill chunk of %d tokens stops before layer %d of %d (%.0f MiB of it stay on the card)\n", T, il,
+                          g_.n_layers, (double) p->x_bytes / 1048576.0);
+        part_ = std::move(p);
+        pause_->paused = true;
+        return false;
+    }
+
     // `embd` set: the chunk is input embeddings, not tokens (picture rows).
     // `next` and `next_T`: the chunk after this one, whose Engram reads start now.
     bool chunk(const int32_t* tokens_in, const float* embd, int T, int64_t pos0, int off, std::vector<int32_t>& hist,
@@ -394,12 +454,24 @@ private:
         // attention has written the cache, the chunk is done. A dump still gets all of it.
         const int n_ffn = cut == T ? yl : g_.n_layers - (dump_dir_.empty() ? 1 : 0);
 
+        // a chunk that stopped goes on with its next layer, and one that may stop keeps the cards' running state of its start
+        const std::unique_ptr<PausedChunk> part = std::move(part_);
+        const int first = part && part->cut == cut && part->same(tokens, T, pos0) ? part->layer : 0;
+        std::vector<uint8_t> start;
+        if (pause_) {
+            const core::RunningState s = carried(0, T);
+            start.resize(s.bytes());
+            core::OnDevice here(dev_[0]);
+            if (!core::running_copy_out(s, start.data(), err)) return fail(err);
+        }
+        if (first > 0 && !put_back(carried(first, T), part->carried.get(), err)) return fail(err);
+
         // Engram rows for every Engram layer: reuse lookahead if it matches, else issue only the first Engram layer
         // before embedding lookup so its SSD reads overlap embeddings and layer 0 without mutex or I/O contention from
         // later layers or the next chunk. Later Engram layers and `ahead_` are queued after GPU work is in flight.
         const EngramInfo& en = m_.pack().engram;
         const int n_cols = en.hash.n_cols();
-        const std::vector<size_t> eng_order = prefillp::engram_layer_order(en.layers, n_run, embd != nullptr);
+        const std::vector<size_t> eng_order = prefillp::engram_layer_order(en.layers, n_run, embd != nullptr, first);
         EngramReads cur;
         struct Close {
             PrefillImpl* s;
@@ -428,7 +500,7 @@ private:
         }
 
         // cur is free until the first layer. Upload each row once and expand it into x on the same stream.
-        {
+        if (first == 0) {
             core::OnDevice here(dev_[0]);
             const int rows = prefillp::kEmbedRows;
             float* const emb = host_->embed.data();
@@ -453,9 +525,9 @@ private:
             // the FFNs take their card's layers in its order: card 0's entries are layer 0 up, card 1's the cut up
             const size_t n0 = std::min(layer_tokens.size(), nc_ > 1 ? (size_t) xcut_ : layer_tokens.size());
             if (cd_[0].ffn && n0 > 0)
-                cd_[0].ffn->chunk_layers(std::vector<int>(layer_tokens.begin(), layer_tokens.begin() + (ptrdiff_t) n0));
+                cd_[0].ffn->chunk_layers(std::vector<int>(layer_tokens.begin(), layer_tokens.begin() + (ptrdiff_t) n0), std::min(first, (int) n0));
             if (nc_ > 1 && cd_[1].ffn && layer_tokens.size() > (size_t) xcut_)
-                cd_[1].ffn->chunk_layers(std::vector<int>(layer_tokens.begin() + xcut_, layer_tokens.end()));
+                cd_[1].ffn->chunk_layers(std::vector<int>(layer_tokens.begin() + xcut_, layer_tokens.end()), std::max(0, first - xcut_));
         }
 
         EngramTiming timing;   // the chunk's Engram staging: SSD wait, CPU dequant, and the GPU's wait at its layer
@@ -505,7 +577,7 @@ private:
             held[c] = true;
             return true;
         };
-        float* pre_prev = nullptr;
+        float* pre_prev = first > 0 ? cd_[m_.card_of(first - 1)].coef_f[(first - 1) & 1] : nullptr;
         HcArgs hca;
         hca.n_embd = (int) n;
         hca.rms_eps = 1e-20f;
@@ -524,14 +596,16 @@ private:
             core::OnDevice here(dev_[0]);
             cudaEventRecord(ev_.back(), st_[0]);
         }
+        if (nc_ > 1 && first > xcut_) {   // the hand-off was before the stop
+            core::OnDevice here(dev_[1]);
+            cudaEventRecord(ev_in_, st_[1]);
+        }
 
         // a host function queued after each layer reports the layers done when the GPU gets there: no synchronization
         ticks_.resize((size_t) n_run);
-        for (int il = 0; il < n_run; ++il) {
-            if (drop_ && prefillp::may_give_up(il, n_run) && drop_->requested()) {
-                drop_->dropped = true;
-                return false;
-            }
+        for (int il = first; il < n_run; ++il) {
+            if (pause_ && prefillp::may_pause(il, first, n_run) && pause_->requested())
+                return stop_before(il, tokens, T, pos0, cut, start);
             core::progress_at("deepseek41 prefill: submitting layer", il, pos0);
             const int card = m_.card_of(il);
             core::OnDevice here(dev_[(size_t) card]);
@@ -657,28 +731,30 @@ private:
         if (chunk_done && !chunk_done(T, pos0, err)) return fail(err);
         {
             float attn_ms = 0, ffn_ms = 0, all_ms = 0;
-            for (int il = 0; il < n_run; ++il) {
+            for (int il = first; il < n_run; ++il) {
                 attn_ms += elapsed_ms(ev_[(size_t) il * 3], ev_[(size_t) il * 3 + 1]);
                 ffn_ms += elapsed_ms(ev_[(size_t) il * 3 + 1], ev_[(size_t) il * 3 + 2]);
             }
             // the whole is each card's span, end to end; events only time across one card's timeline
             const int last0 = std::min(n_run, nc_ > 1 ? xcut_ : n_run) - 1;
-            all_ms = elapsed_ms(ev_.back(), ev_[(size_t) last0 * 3 + 2]);
+            if (first <= last0) all_ms = elapsed_ms(ev_.back(), ev_[(size_t) last0 * 3 + 2]);
             // the first layer also carries the one-time tier load; the rest scale to a whole pass
             float rest_ms = all_ms;
-            if (last0 > 0) rest_ms = elapsed_ms(ev_[2], ev_[(size_t) last0 * 3 + 2]);
+            if (first < last0) rest_ms = elapsed_ms(ev_[(size_t) first * 3 + 2], ev_[(size_t) last0 * 3 + 2]);
             if (nc_ > 1 && n_run > xcut_) {
                 const float t = elapsed_ms(ev_in_, ev_[(size_t) (n_run - 1) * 3 + 2]);
                 all_ms += t;
                 rest_ms += t;
             }
-            const float pass_ms = n_run > 1 ? rest_ms * (float) n_run / (float) (n_run - 1) : all_ms;
-            char far_note[48] = "";   // not `far`: a macro on Windows
+            const int timed = n_run - first - 1;
+            const float pass_ms = timed > 0 ? rest_ms * (float) n_run / (float) timed : all_ms;
+            char far_note[48] = "", on_note[32] = "";   // not `far`: a macro on Windows
             if (cut > 0) std::snprintf(far_note, sizeof far_note, ", %d of them to layer %d", cut, yl);
-            basalt::log::info("basalt deepseek41", "prefill chunk of %d tokens%s: attention %.0f ms, ffn %.0f ms, engram %.0f ms "
-                         "(wait %.0f, io %.0f, dequant %.0f, host %.0f), other %.0f ms; layers 1.. %.0f ms (%.0f ms per pass)\n",
-                         T, far_note, attn_ms, ffn_ms, timing.wait + timing.io + timing.dequant + timing.host, timing.wait, timing.io,
-                         timing.dequant, timing.host, all_ms - attn_ms - ffn_ms, rest_ms, pass_ms);
+            if (first > 0) std::snprintf(on_note, sizeof on_note, ", from layer %d on", first);
+            basalt::log::info("basalt deepseek41", "prefill chunk of %d tokens%s%s: attention %.0f ms, ffn %.0f ms, engram %.0f ms "
+                         "(wait %.0f, io %.0f, dequant %.0f, host %.0f), other %.0f ms; layers %d.. %.0f ms (%.0f ms per pass)\n",
+                         T, far_note, on_note, attn_ms, ffn_ms, timing.wait + timing.io + timing.dequant + timing.host, timing.wait, timing.io,
+                         timing.dequant, timing.host, all_ms - attn_ms - ffn_ms, first + 1, rest_ms, pass_ms);
         }
         rollback.commit = true;
         return true;
@@ -717,7 +793,8 @@ private:
     std::string err_;
     std::string dump_dir_;
     bool dual_ready_ = false;
-    model::PrefillDrop* drop_ = nullptr;   // the part at work may be given up
+    model::PrefillPause* pause_ = nullptr;   // the run may stop between two layers
+    std::unique_ptr<PausedChunk> part_;      // the stopped chunk this workspace was made for, then the one it stopped in
 };
 
 #include "prefill_split_shares.hpp"
@@ -725,18 +802,24 @@ private:
 
 }  // namespace
 
-std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps& ops, void* stream, int max_chunk,
-                                      std::string& err, bool peer_windows) {
+PausedChunk::~PausedChunk() {
+    if (!x) return;
+    core::OnDevice here(device);
+    cudaFree(x);
+}
+
+std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps& ops, void* stream, int max_chunk, std::string& err,
+                                      bool peer_windows, std::unique_ptr<PausedChunk> part) {
     LayerOps* op[2] = { &ops, &ops };
     void* st[2] = { stream, stream };
-    auto p = std::make_unique<PrefillImpl>(model, op, st, max_chunk);
+    auto p = std::make_unique<PrefillImpl>(model, op, st, max_chunk, std::move(part));
     if (!p->init(err, peer_windows)) return nullptr;
     return p;
 }
 
 std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps* const ops[2], void* const stream[2], int max_chunk,
-                                      std::string& err) {
-    auto p = std::make_unique<PrefillImpl>(model, ops, stream, max_chunk);
+                                      std::string& err, std::unique_ptr<PausedChunk> part) {
+    auto p = std::make_unique<PrefillImpl>(model, ops, stream, max_chunk, std::move(part));
     if (!p->init(err)) return nullptr;
     return p;
 }

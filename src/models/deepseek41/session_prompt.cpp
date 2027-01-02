@@ -1,19 +1,19 @@
 // src/models/deepseek41/session_prompt.cpp - Session prompt prefill: chunks, images, embeddings, the prompt path open and close, and the feature taps.
 #include "models/deepseek41/session_internal.hpp"
 
-#include "basalt/core/checkpoint_transfer.hpp"
-
 namespace basalt::models::deepseek41 {
 
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (!can_resume(r.pos, r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0))) return {model::Status::Error, kSkippedRows};
+    const bool goes_on = paused_ && paused_->adapter == adapter_ && paused_->same(r.tokens, r.n_tokens, r.pos);
+    if (paused_ && !goes_on) forget_paused();
     sync_rewind(r.pos);
     settle_tier();
     {
         std::string fe;
         if (!flush_features(r.pos, fe)) return {model::Status::Error, fe};
     }
-    if (!in_prompt_ || r.pos == 0) {
+    if (!goes_on && (!in_prompt_ || r.pos == 0)) {
         forget_tier_use();   // the prompt's first chunk: its topic may differ from the last one's
         reopen_plan_ = 0;
     }
@@ -24,7 +24,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         // a read closed between chunks for the windows reopens for its remaining tokens, so a short
         // trailing remainder stays on the short-prompt path beside the warm VRAM tier instead of re-lending it
         const int prev_plan = reopen_plan_;
-        const int plan_tokens = prefillp::plan_chunk_tokens(reopen_plan_, r.total_tokens, r.n_tokens, r.more);
+        const int plan_tokens = std::max(prefillp::plan_chunk_tokens(reopen_plan_, r.total_tokens, r.n_tokens, r.more),
+                                         goes_on ? paused_->cap : 0);   // a stopped chunk needs workspaces of the size it began in
         reopen_plan_ = 0;
         // a final short tail after a yield boundary runs decode windows on the whole tier
         // instead of reopening a prompt workspace just for a handful of tokens
@@ -72,29 +73,25 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (split_) prefill_->open_split_shares(plan_tokens, /*allow_skip=*/r.rows_after >= 0);
             tap_features();
             kv_valid_ = std::min(kv_valid_, r.pos);
-            core::RunningState start;   // of a part that may be given up
-            std::vector<uint8_t> start_bytes;
-            if (r.drop) {
-                const core::OnDevice here(cs_[0].dev);
-                running_regions(start);
-                start_bytes.resize(start.bytes());
-                if (!core::running_copy_out(start, start_bytes.data(), err)) return prompt_failed(err);
-            }
-            if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r, r.next_tokens, r.next_n))
+            lose_paused();   // the workspaces have taken it, or the chunk is read anew
+            const bool anew = std::exchange(anew_, -1) == r.pos;
+            model::PrefillCallbacks calls = r;
+            if (short_prompt_ || anew || !pausable()) calls.pause = nullptr;
+            if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, calls, r.next_tokens, r.next_n))
                 return prompt_failed(err);
-            if (r.drop && r.drop->dropped) {   // its cells lie behind r.pos, where the next part writes them anew
-                reopen_plan_ = plan_tokens;
-                close_prompt_path(/*reset_prompt=*/false);
-                const core::OnDevice here(cs_[0].dev);
-                if (!core::running_copy_in(start, start_bytes.data(), err)) return prompt_failed(err);
-                for (int c = 0; c < nc_; ++c) op_[(size_t) c]->turn_restored();
-                return {};
-            }
             kv_valid_ = (int64_t) hist_.size();
-            if (prefill_->left_rows()) whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);
-            if (!r.more) {
+            if (prefill_->left_rows() && (int64_t) hist_.size() > r.pos)
+                whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);
+            const bool stopped = calls.pause && calls.pause->paused;
+            if (stopped) {
+                paused_ = prefill_->take_paused();
+                paused_->adapter = adapter_;
+                m_.paused_holder() = this;
+                in_prompt_ = true;
+            }
+            if (!r.more && !stopped) {
                 close_prompt_path();
-            } else if (r.between) {   // the windows run on the whole tier between the chunks
+            } else if (r.between || stopped) {   // the windows run on the whole tier between the chunks
                 reopen_plan_ = plan_tokens;
                 close_prompt_path(/*reset_prompt=*/false);
             }
@@ -191,6 +188,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     const auto lend = [&] {
         if (!t0) return false;
         cudaStreamSynchronize(stream_on(0));
+        drop_paused();
         t0->lend_all();
         return true;
     };
@@ -261,6 +259,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     // No stop is given here: only an unsafe rewind is refused. whole_from_ stays across the picture, also when the read gives
     // way again before the text after it.
     if (!can_resume(pos, std::numeric_limits<int64_t>::max())) return {model::Status::Error, kSkippedRows};
+    forget_paused();
     sync_rewind(pos);
     settle_tier();
     std::string err;
@@ -334,7 +333,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int64_t rows_after,
             err = "deepseek41: cannot read the free device memory: " + why;
             return false;
         }
-        free_b = std::min(free_b, f);
+        free_b = std::min(free_b, f + paused_bytes(c));
     }
     // the reserve stays free through the read: the chunk halves to fit above it
     std::string te;
@@ -366,12 +365,16 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int64_t rows_after,
         return false;
     }
     for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap /= 2) {
+        if (paused_ && cap > paused_->cap) continue;   // its rows stand in a workspace of that size
+        if (paused_ && cap < paused_->cap) lose_paused();
         std::string e;
         LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};
         void* sts[2] = {stream_on(0), stream_on(head_)};
         const bool windows = widen && cap == prefillp::kMaxChunk;
-        prefill_ = split_ ? make_prefill(m_, ops_a, sts, cap, e)
-                          : make_prefill(m_, *op_[0], stream_on(0), cap, e, windows);
+        const int64_t part_at = paused_ ? paused_->pos0 : -1;
+        const size_t part_tokens = paused_ ? paused_->tokens.size() : 0;
+        prefill_ = split_ ? make_prefill(m_, ops_a, sts, cap, e, take_paused())
+                          : make_prefill(m_, *op_[0], stream_on(0), cap, e, windows, take_paused());
         const uint64_t after = windows ? margin :
             prefillp::chunk_bytes(d, cap, plan_t) - prefillp::workspace_bytes(d, cap) + margin;
         bool fits = prefill_ != nullptr;
@@ -382,7 +385,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int64_t rows_after,
         }
         if (fits) {
             cudaGetLastError();   // a larger size that did not fit left its error behind
-            if (!windows && dual_prompt_ok(tokens, cap, rows_after, text_prompt)) {
+            if (!windows && part_at < 0 && dual_prompt_ok(tokens, cap, rows_after, text_prompt)) {   // a stopped chunk goes on alone
                 // If KV growth or allocator overhead left free VRAM just shy of the dual-chunk threshold,
                 // borrow the deficit from any remaining segmented tier slots before trying to enable dual.
                 const uint64_t want_free = prefillp::dual_enable_free_bytes(d, cap, after, margin);
@@ -430,6 +433,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int64_t rows_after,
             return true;
         }
         prefill_.reset();
+        if (part_at >= 0) read_anew(part_at, part_tokens);   // the stopped chunk's rows went with these workspaces
         cudaGetLastError();   // nor is its error the next size's: the first kernel launched there would end the engine with it
         if (!e.empty()) err = e;
         if (retained) return false;
@@ -473,24 +477,28 @@ uint64_t Session::prefill_lend_bytes(int tokens, int64_t rows_after, bool text_p
 // workspaces so the remaining hottest experts stay resident in VRAM; fall back to lend_all() otherwise.
 void Session::lend_tiers(uint64_t need_bytes) {
     std::string te;
+    if (need_bytes == 0) drop_paused();   // everything: a stopped chunk's rows too
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         if (core::ExpertTier* t = op_[(size_t) c]->expert_tier(te)) {
-            if (need_bytes > 0 && t->partial_lend() && t->lend(need_bytes)) continue;
+            if (need_bytes > paused_bytes(c) && t->partial_lend() && t->lend(need_bytes - paused_bytes(c))) continue;
             t->lend_all();
         }
     }
 }
 
 bool Session::ensure_positions(int64_t positions, std::string& err) {
-    for (int pass = 0;; ++pass) {
+    for (;;) {
         int c = 0;
         while (c < nc_ && op_[(size_t) c]->ensure_positions(positions, err)) ++c;
         if (c == nc_) return true;
-        // a kept prompt workspace's copy-ahead buffer is room the caches may have: once, then the growth is tried again
-        if (pass || !prefill_ || !prefill_->drop_ahead()) return false;
-        basalt::log::info("basalt deepseek41", "copies ahead given back: the caches need their room at %lld positions",
-                          (long long) positions);
+        // a kept prompt workspace's copy-ahead buffer and a stopped chunk's rows are room the caches may have: each once, then the
+        // growth is tried again
+        if (prefill_ && prefill_->drop_ahead())
+            basalt::log::info("basalt deepseek41", "copies ahead given back: the caches need their room at %lld positions",
+                              (long long) positions);
+        else if (!drop_paused())
+            return false;
         err.clear();
     }
 }
@@ -501,6 +509,7 @@ bool Session::ensure_positions(int64_t positions, std::string& err) {
 model::Result Session::prompt_failed(const std::string& err, model::Status status) {
     in_prompt_ = false;
     reopen_plan_ = 0;
+    forget_paused();
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         cudaStreamSynchronize(stream_on(c));
@@ -547,13 +556,46 @@ bool Session::open_prompt_path(int n_tokens, bool text_prompt) {
     if (!split_ && t->can_keep_for_prompt()) {
         uint64_t free_b = 0, total = 0;
         if (core::device_memory(m_.card_device(0), free_b, total, e) &&
-            t->keep_for_prompt(prefill_lend_bytes(n_tokens, 0, text_prompt) + m_.context_bytes(), free_b)) return true;
+            t->keep_for_prompt(prefill_lend_bytes(n_tokens, 0, text_prompt) + m_.context_bytes(), free_b + paused_bytes(0))) return true;
     }
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e)) tc->shrink();
     }
     return false;
+}
+
+void Session::forget_paused() {
+    anew_ = -1;
+    if (paused_) take_paused().reset();
+}
+
+std::unique_ptr<PausedChunk> Session::take_paused() {
+    if (paused_) m_.paused_holder() = nullptr;
+    return std::move(paused_);
+}
+
+// The rows of a stopped chunk went back before it went on. It is read again from its first layer, and that time it does not stop: a
+// read gets on however often its rows are taken.
+void Session::read_anew(int64_t pos, size_t tokens) {
+    anew_ = pos;
+    basalt::log::info("basalt deepseek41", "the stopped chunk of %zu tokens at %lld gave its rows back: it is read again", tokens,
+                      (long long) pos);
+}
+
+void Session::lose_paused() {
+    if (!paused_) return;
+    const int64_t pos = paused_->pos0;
+    const size_t tokens = paused_->tokens.size();
+    forget_paused();
+    read_anew(pos, tokens);
+}
+
+// Gives back the rows of the stopped chunk, whichever session holds it. False: there was none.
+bool Session::drop_paused() {
+    auto* holder = static_cast<Session*>(m_.paused_holder());
+    if (holder) holder->lose_paused();
+    return holder != nullptr;
 }
 
 void Session::settle_tier() {

@@ -158,6 +158,14 @@ public:
         return true;
     }
 
+    void carried(int il, int T, std::vector<core::DeviceRegion>& out) const override {
+        const int source = index_source(il);
+        if (source >= 0 && source != il) out.push_back({slots_[slot_].ids, (size_t) T * kTopK * sizeof(int32_t)});
+        if (index_mode(il) != IndexMode::Level2) return;
+        out.push_back({cand_, (size_t) T * kMaxCandBlocks * sizeof(int32_t)});
+        out.push_back({cand_n_, (size_t) T * sizeof(int32_t)});
+    }
+
     float* adapter_scratch() const override { return ad_z_; }
 
     void rebind(const AttnCaches& caches) override {

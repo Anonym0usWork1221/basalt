@@ -155,6 +155,8 @@ public:
     /// The session whose short read's workspaces stay between its reads (the tier plans room for one such set): a session
     /// about to make prompt workspaces has the holder give its set back first.
     void*& short_prompt_holder() const { return short_holder_; }
+    /// The session that holds a chunk stopped between two layers (PausedChunk), one at a time: its rows take room on a card.
+    void*& paused_holder() const { return paused_holder_; }
     /// Reusable short-prompt Prefill and AttnBatch workspaces shared across sessions (rebound per slot with zero GPU allocs).
     std::shared_ptr<Prefill>& shared_prefill() const { return shared_prefill_; }
     std::shared_ptr<AttnBatch>& shared_attn_batch(int card) const { return shared_attn_batch_[(size_t) card]; }
@@ -274,6 +276,7 @@ private:
     mutable std::array<std::shared_ptr<void>, 2> decode_iws_;
     mutable std::array<std::shared_ptr<void>, 2> ops_scratch_, window_rows_;
     mutable void* short_holder_ = nullptr;
+    mutable void* paused_holder_ = nullptr;
     mutable std::shared_ptr<Prefill> shared_prefill_;
     mutable std::array<std::shared_ptr<AttnBatch>, 2> shared_attn_batch_;
     mutable std::array<int, 2> shared_attn_batch_cap_{0, 0};

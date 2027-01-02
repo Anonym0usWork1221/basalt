@@ -127,10 +127,15 @@ void Runtime::drain_partial_releases() {
     // request has gone, unless it holds the same prompt again under a new handle (after a wait for KV room) and
     // the read waits for that one. Else the part read stays as the slot's idle conversation, for the pool to take.
     for (const auto& [handle, replacement] : released) {
-        for (BSlot& sl : bs) {
+        for (size_t i = 0; i < bs.size(); ++i) {
+            BSlot& sl = bs[i];
             if (!sl.partial || sl.partial_owner == 0 || sl.partial_owner != handle) continue;
-            if (replacement != 0) sl.partial_owner = replacement;
-            else sl.end_partial();
+            if (replacement != 0) {
+                sl.partial_owner = replacement;
+                continue;
+            }
+            sl.end_partial();
+            slot_session((int) i).forget_paused();
         }
     }
 }

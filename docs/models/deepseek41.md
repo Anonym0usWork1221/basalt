@@ -290,11 +290,12 @@ One request runs at a time unless `--max-running N` asks for up to 64 slots, on 
 rings, compressor state, logits and drafter rows are one region of the card's KV pool, mapped with its first position, and its
 compressed caches come from the same pool as the conversation grows; the expert tier is sized beside one conversation of the whole
 context, as with one slot. A slot's prompt reads in 4,096-token chunks of the canonical grid with the other slots' windows between
-them ([continuous batching](../architecture/continuous.md#experts-in-ram)). While no other slot writes, it reads up
-to the next multiple of 8,192 tokens first and from there in the largest chunks the cards hold (16,384 tokens at most), so its
-experts stream fewer times; a shorter request that waits gets its turn at a chunk's end, or at once when less than four
-fifths of a larger chunk are done (that chunk is read again later, 8,192 tokens first). With `--reproducible` all of these
-chunks end at multiples of 8,192. With experts in RAM a batch's rows reach other experts
+them ([continuous batching](../architecture/continuous.md#experts-in-ram)). While no other slot writes, it reads in the
+largest chunks the cards hold, up to 16,384 tokens, as with one slot, so its experts stream fewer times. A shorter request that waits
+stops such a chunk between two layers and gets its turn; the chunk's rows stay on the card meanwhile (1.25 GiB for 16,384 tokens), and
+the read goes on with the next layer. One chunk waits like this at a time: meanwhile another slot's read takes parts of 8,192 tokens and
+gives way at their ends. With `--reproducible` a slot's chunks end at multiples of 8,192 tokens and give way only there.
+With experts in RAM a batch's rows reach other experts
 than one slot's window, so a request's tokens are not the same alone and batched.
 
 ## Lossy flags

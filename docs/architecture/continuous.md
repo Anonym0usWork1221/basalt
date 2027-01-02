@@ -204,13 +204,13 @@ before a window runs, and a reply past its first window is never held for it (`p
 send its first token from its own prompt read; it then waits with the others for its second.
 
 With no slot running, an admission reads in parts of `prefill_alone_rows`, and can give way to a shorter request between two.
-A model with wide parts can end the first one sooner (`prefill_alone_first_rows`), so that a request that comes right behind a long
-one does not wait for a wide part; a read that gave way goes on with one part on that finer grid, until it knows what its workspaces
-hold, and then with wide parts again. A shorter request that comes while a wide part is read does not wait for its end either, unless
-most of the part is done: the part is given up (`PrefillRequest::drop`), the model puts its state back to the part's start, and the
-request gets its turn there. DeepSeek V4.1 gives a part up until four fifths of its layers are done, about the time a part on the finer
-grid takes, so the request comes no later than with the finer parts alone. The read then goes on with a part on the finer grid, which is
-never given up, so it gets on however many requests come.
+A model can also stop a part between two of its layers while a request waits (`PrefillRequest::pause`). Its session keeps what the
+layers have made of the chunk so far, the shorter request gets its turn, and the read goes on with the next layer
+(`prefill_paused_rows`), so no row is read twice. Between the windows of running slots such a chunk goes on whole and stops once for
+them. What it holds goes back when its request has gone (`forget_paused`), or sooner when the card needs the memory; the chunk is then
+read again from its start, that time without a stop. DeepSeek V4.1 stops a chunk this way, and lets one that went on run half of the
+layers before it stops again, so a read gets on however many requests come. It keeps one stopped chunk at a time: until that one goes
+on, other slots read in parts of 8192 rows and give way at their ends.
 A first or last part shorter than `prefill_alone_min_rows` (0 by default) is read with its neighbor: Qwen3.8-Flash-Next and
 Qwen4-35B-A3B compute a chunk of fewer than 2048 rows on another expert path, with other rounding, so a short part would
 change the read's bits. They only advertise the alone grid on one card when the current residency table and verifier
@@ -247,7 +247,8 @@ slot waits for another's turn.
 | `copies_cells()`, `can_copy_cells_from(from, positions)`, `copy_cells_from(from, positions)` | with two or more slots, a request can start from another slot's checkpoint, even while that slot decodes. A source missing the checkpoint's draft window is skipped before comparing it with the request's own prefix and the RAM/disk tiers. The chosen source's cells are copied device to device, then its running state. |
 | `idle_copy_limit()`, `copy_idle_end(from, positions)` | Optional extension of the selected checkpoint through a completed text reply. The source must be idle, its committed IDs and next pick must match, and its draft window must still be available. The whole original suffix must fit the model's short read (and `prompt_fold_at` its place) so the extension does not switch from batched prompt arithmetic to decode arithmetic. The destination gets independent state, not shared writable pages. |
 | `running_state(pos, save, rs)`, `running_restored(pos, head)` | the recurrent state's checkpoints |
-| `prefill_window_rows()`, `prefill_beside_rows()`, `prefill_between_min_rows()`, `prefill_burst_rows()`, `prefill_alone_rows()`, `prefill_alone_min_rows()`, `prefill_alone_first_rows()`, `prefill_chunk(r)` with `r.beside` | the canonical grid, the shortest chunk read beside windows, the shortest read split between windows, the shortest read not read whole in a burst, the grid with no slot running, its shortest part and the finer grid of its first one, and reads beside windows |
+| `prefill_window_rows()`, `prefill_beside_rows()`, `prefill_between_min_rows()`, `prefill_burst_rows()`, `prefill_alone_rows()`, `prefill_alone_min_rows()`, `prefill_chunk(r)` with `r.beside` | the canonical grid, the shortest chunk read beside windows, the shortest read split between windows, the shortest read not read whole in a burst, the grid with no slot running and its shortest part, and reads beside windows |
+| `prefill_chunk(r)` with `r.pause`, `prefill_paused_rows(tokens, n, pos)`, `forget_paused()` | a part that stops between two layers for a request that waits, the chunk it goes on with, and its end when that request has gone |
 | `batch_rows()`, `round_rows(slots)`, `ModelAdapter::max_slots()` | the rows a batch window holds, the draft rows a round of that many slots fills, the most slots |
 | `measured_rounds()`, `routed_experts()` | when `measured_rounds()` is true with non-zero `routed_experts()`, `DraftCost` prices draft rows in one unsplit batch window from measured window timings; without `routed_experts()`, `GroupPolicy` and `SpecPolicy` shape groups and whole-round drafting |
 | `BatchSession` hooks (`batch_stage`, `batch_forward`, ...) | the decode rows, as in [batched decoding](batching.md) |

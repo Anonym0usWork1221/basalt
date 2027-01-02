@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <thread>
+#include <utility>
 
 namespace serving_session_test {
 using namespace basalt::program::serve;
@@ -40,6 +41,7 @@ struct Session final : basalt::model::ModelSession {
     int64_t fold_turn_limit = 0;
     int64_t prompt_fold_turn_limit() const override { return fold_turn_limit; }
     int64_t between_min_rows_ = 0, burst_rows_ = 0;
+    int beside_rows_ = 1;
     int max_win = 1, max_lookup = 1, max_greedy_lookup = 1;
     bool copy_drafts_on = false;
     int64_t limit_from = -1;
@@ -60,6 +62,13 @@ struct Session final : basalt::model::ModelSession {
     static constexpr int64_t kWindow = 128;   // window width including the current row
     bool leaves_rows = false;   // a read's rows are whole only from one window before its stop
     int64_t whole_from = 0;
+    // A model whose reads may stop between two of their layers (PrefillPause). A chunk that goes on runs half of them first.
+    static constexpr int kLayers = 8;
+    bool pausing = false;
+    struct Stopped { std::vector<int32_t> tokens; int64_t pos = 0; int layer = 0; } stopped;
+    int64_t layer_rows = 0;   // rows times the layers run on them
+    int stops = 0, forgotten = 0;
+    std::function<void(int)> on_layer;
 
     Session(const void* owner, Counts& counts, bool copying) : owner(owner), counts(counts), copying(copying) {}
     static uint64_t step(uint64_t h, int32_t token) { return h * 6364136223846793005ULL + uint32_t(token) + 1; }
@@ -79,6 +88,32 @@ struct Session final : basalt::model::ModelSession {
         return pos == 0 || pos >= whole_from || (pos >= state.position && stop - kWindow >= whole_from);
     }
     int prefill_window_rows() const override { return window_rows_; }
+    int prefill_paused_rows(const int32_t* tokens, int64_t n, int64_t pos) const override {
+        const auto held = (int64_t) stopped.tokens.size();
+        return pos == stopped.pos && held <= n && std::equal(stopped.tokens.begin(), stopped.tokens.end(), tokens) ? (int) held : 0;
+    }
+    void forget_paused() override {
+        forgotten += stopped.layer > 0;
+        stopped = {};
+    }
+    // True: the chunk stopped.
+    bool run_layers(const basalt::model::PrefillRequest& r) {
+        const std::vector<int32_t> rows(r.tokens, r.tokens + r.n_tokens);
+        if (stopped.pos != r.pos || stopped.tokens != rows) forget_paused();
+        const int first = std::exchange(stopped, {}).layer;
+        for (int l = first; l < kLayers; ++l) {
+            if (l > 0 && r.pause && (first == 0 || 2 * (l - first) >= kLayers) && r.pause->requested()) {
+                stopped = {rows, r.pos, l};
+                r.pause->paused = true;
+                ++stops;
+                return true;
+            }
+            layer_rows += r.n_tokens;
+            if (on_layer) on_layer(l);
+        }
+        return false;
+    }
+    int prefill_beside_rows() const override { return beside_rows_; }
     int64_t prefill_between_min_rows() const override { return between_min_rows_; }
     int64_t prefill_burst_rows() const override { return burst_rows_; }
     int64_t beside_step_tokens() const override { return step_tokens_; }
@@ -113,6 +148,7 @@ struct Session final : basalt::model::ModelSession {
                 basalt::model::beside_take(basalt::model::beside_slice_cost(r.n_tokens, 2, 8, r.pos));
             }
         }
+        if (pausing && run_layers(r)) return {};
         auto result = feed(r.tokens, r.n_tokens, r.pos);
         if (result.ok() && r.progress) r.progress(r.n_tokens);
         if (on_read) on_read();

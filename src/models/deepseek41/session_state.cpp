@@ -38,8 +38,12 @@ void Session::save_profile(const char* why) {
     }
 }
 
-// What a chunk or a window writes over: the cards' rings and compressors.
-void Session::running_regions(core::RunningState& s) const {
+model::Result Session::running_state(int64_t pos, bool save, core::RunningState& s) {
+    if (!ops_) return {model::Status::NotImplemented, "no state yet"};
+    if (save) {
+        if (!prefillp::may_save(pos, whole_from_)) return {model::Status::Error, kSkippedRows};
+        sync_rewind(pos);
+    }
     op_[(size_t) 0]->turn_regions(s.regions);
     s.stream = stream_on(0);
     if (split_) {   // the head card's pieces follow the others in the checkpoint's bytes, moved on their own card
@@ -47,15 +51,6 @@ void Session::running_regions(core::RunningState& s) const {
         s.peer_stream = stream_on(head_);
         s.peer_device = cs_[(size_t) head_].dev;
     }
-}
-
-model::Result Session::running_state(int64_t pos, bool save, core::RunningState& s) {
-    if (!ops_) return {model::Status::NotImplemented, "no state yet"};
-    if (save) {
-        if (!prefillp::may_save(pos, whole_from_)) return {model::Status::Error, kSkippedRows};
-        sync_rewind(pos);
-    }
-    running_regions(s);
     return {};
 }
 
@@ -82,6 +77,7 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
     }
     for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
     release_short_prompt();
+    drop_paused();
     expert_slots = 0;
     if (low) {
         for (int c = 0; c < nc_; ++c) {
@@ -117,6 +113,7 @@ model::Result Session::set_vram_reserve(int64_t mib, int64_t& expert_slots) {
     }
     for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
     release_short_prompt();
+    drop_paused();
     expert_slots = 0;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
@@ -178,6 +175,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     if (positions > m_.context()) return {model::Status::Error, "deepseek41: positions past the context"};   // no room would help
     if (model::Result b = kv_back(positions); !b.ok()) return b;
     std::string e;
+    forget_paused();
     kv_valid_ = 0;
     if (!op_[(size_t) 0]->restore_cache(stream_on(0), kv, e)) return {model::Status::Error, e};
     if (split_) {
@@ -208,6 +206,7 @@ model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positi
     const auto& src = static_cast<const Session&>(from);
     if (model::Result backed = kv_back(positions); !backed.ok()) return backed;
     std::string err;
+    forget_paused();
     kv_valid_ = 0;
     for (int c = 0; c < nc_; ++c) {
         if (!op_[c]->copy_prefix(*src.op_[c], positions, src.stream_on(c), stream_on(c), err)) {
@@ -241,6 +240,7 @@ model::Result Session::set_history(const int32_t* tokens, int64_t n) {
 
 void Session::kv_trim(int64_t positions) {
     const int64_t keep = std::max<int64_t>(0, positions);
+    if (paused_ && keep < paused_->pos0 + (int64_t) paused_->tokens.size()) lose_paused();
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         op_[(size_t) c]->trim_to(keep);

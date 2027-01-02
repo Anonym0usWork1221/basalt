@@ -166,6 +166,11 @@ Flow SessionRequest::read_to(int64_t to) {
         return admission_can_yield(runtime_.admit_slot, rt_.bs.size(), ppl != nullptr, runtime_.o.prompt_cache) &&
                (rt_.batch_running() ? rt_.session().prefill_window_rows() > 0 : rt_.session().prefill_alone_rows() > 0);
     };
+    // Once a lagged turn read reaches `ck_to`, finish its remaining <= lag rows so the checkpoint at `ck_to` is saved.
+    const auto past_lagged = [&](int64_t p) {
+        return (ck_to >= 0 && ck_to < to && p >= ck_to) ||
+               std::any_of(std::begin(late_media_), std::end(late_media_), [&](int64_t c) { return c >= 0 && p >= c; });
+    };
     const bool cap_span = can_yield || admission_yieldable() || blocks_.size() > 64;
     if (!rt_.batch_running()) runtime_.burst_held = 0;
     const bool one_part = part_end - part_from < rt_.session().prefill_between_min_rows() ||
@@ -300,14 +305,13 @@ Flow SessionRequest::read_to(int64_t to) {
                                                     runtime_.o.prompt_cache);
             const bool batch_running = rt_.batch_running();
             const int alone_rows = gridded && !batch_running ? rt_.session().prefill_alone_rows() : 0;
-            const int first_rows = rt_.session().prefill_alone_first_rows();
+            const int paused_rows = gridded ? rt_.session().prefill_paused_rows(ids32.data() + at, text_end - at, at) : 0;
             const PromptGridSlice gs = plan_prompt_grid(
                 at, text_end, gridded, batch_running, rt_.session().prefill_window_rows(), alone_rows,
                 rt_.session().prefill_beside_rows(), one_part, rt_.session().prefill_alone_min_rows(),
-                rt_.session().prefill_running_min_rows(), first_rows,
-                (at == read_from && !resumed_partial) || resumed_chunk > 0);
+                rt_.session().prefill_running_min_rows(), paused_rows);
             const int grid = gs.grid;
-            const int64_t end = gs.end;
+            int64_t end = gs.end;
             on_grid = grid > 0;
             between = gs.between;
             ran = batch_running;
@@ -337,12 +341,12 @@ Flow SessionRequest::read_to(int64_t to) {
                 };
                 pr.yield = &give_way;
             }
-            // a shorter request that comes early in a part wider than the finer grid does not wait for its end: the part is given up
-            basalt::model::PrefillDrop drop;
-            if (part_may_drop(gs, at, first_rows, batch_running) && spans.empty() && admission_yieldable() &&
-                !(ck_to >= 0 && ck_to < to && at >= ck_to)) {
-                drop.requested = [this] { return yield_waits(); };
-                pr.drop = &drop;
+            // A request that waits does not wait for the part's end: the model may stop between two layers and go on from there.
+            // A chunk that goes on between running slots' windows stops once for them.
+            basalt::model::PrefillPause pause;
+            if (grid > 0 && (!batch_running || paused_rows > 0) && spans.empty() && admission_yieldable() && !past_lagged(at)) {
+                pause.requested = [this, windows = gs.between] { return windows || yield_waits(); };
+                pr.pause = &pause;
             }
             const auto start = Clock::now();
             chunk_start = start;
@@ -382,12 +386,7 @@ Flow SessionRequest::read_to(int64_t to) {
                 mark_first_phase(FirstTokenTiming::Read);
             }
             if (failed) return Flow::error;
-            if (drop.dropped && r.ok() && !runtime_.halted()) {
-                // the read goes on with a part on the finer grid, which is never given up: it gets on however many requests come
-                if (yield_admission(first_rows)) return Flow::quit;
-                resumed_chunk = first_rows;
-                continue;
-            }
+            if (pause.paused) end = at + pause.tokens;
             if (pass && r.ok() && !runtime_.halted()) runtime_.keep_check(std::move(*pass));
             if (r.ok() && give_way.tokens == 0 && !runtime_.halted() && user_at > at && user_at <= end &&
                 user_at != ck_to && end - user_at <= rt_.session().checkpoint_lag_rows() &&
@@ -408,11 +407,8 @@ Flow SessionRequest::read_to(int64_t to) {
                 // a shorter request waits (BYIELD): the read gives way at this chunk's end, its part kept in its slot
                 // A lone grid can be withdrawn after its part (for example, if a room check succeeded but the
                 // prompt had to borrow expert slots). In that case finish the read without giving way.
-                // Once a lagged turn read reaches `ck_to`, finish its remaining <= lag rows so the checkpoint at `ck_to` is saved.
-                const bool past_lagged_ck = (ck_to >= 0 && ck_to < to && at >= ck_to) ||
-                                            std::any_of(std::begin(late_media_), std::end(late_media_), [&](int64_t c) { return c >= 0 && at >= c; });
                 const bool mid_image = as_text && next_block_ < blocks_.size() && blocks_[next_block_].at < at;
-                if (r.ok() && grid > 0 && at < text_end && !past_lagged_ck && !mid_image &&
+                if (r.ok() && grid > 0 && at < text_end && !past_lagged(at) && !mid_image &&
                     (batch_running || rt_.session().prefill_alone_rows() > 0) && yield_admission()) return Flow::quit;
                 if (r.ok() && at < text_end && !beside) {
                     mark_first_phase(FirstTokenTiming::Other);
@@ -454,10 +450,7 @@ Flow SessionRequest::read_to(int64_t to) {
         progress_line("PP", at);
         // The full projected block has landed. Keep the image and its state together.
         if (image && at < to && can_yield && n - 1 - at > kWindowReadMax && yield_requested()) return park_prompt(0);
-        const bool image_past_lagged_ck = (ck_to >= 0 && ck_to < to && at >= ck_to) ||
-                                          std::any_of(std::begin(late_media_), std::end(late_media_),
-                                                      [&](int64_t c) { return c >= 0 && at >= c; });
-        if (image && at < to && !image_past_lagged_ck && admission_yieldable() && n - 1 - at > kWindowReadMax &&
+        if (image && at < to && !past_lagged(at) && admission_yieldable() && n - 1 - at > kWindowReadMax &&
             yield_admission())
             return Flow::quit;
     }
@@ -617,15 +610,15 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
 // Whether the server has asked this admission's read to give way. The line stays for yield_admission.
 bool SessionRequest::yield_waits() {
     std::lock_guard<std::mutex> lk(runtime_.in_mu);
-    return std::find(runtime_.in_lines.begin(), runtime_.in_lines.end(), "BYIELD " + std::to_string(runtime_.admit_slot)) !=
-           runtime_.in_lines.end();
+    const std::string want = "BYIELD " + std::to_string(runtime_.admit_slot);
+    return std::find(runtime_.in_lines.begin(), runtime_.in_lines.end(), want) != runtime_.in_lines.end();
 }
 
 // A batch admission's read gives way to a shorter waiting request when the server asks (BYIELD <slot>): the slot keeps the
 // prompt read so far (cells and running state at `at`, a chunk boundary of the canonical grid), marked partial, and the
 // same request goes on from there when it is admitted again (request_restore.cpp), reading the same chunks it would have.
-// `chunk`: the finer grid its next part ends on, after a part that was given up (0: the parts go on as they were).
-bool SessionRequest::yield_admission(int64_t chunk) {
+// A chunk that stopped between two layers begins at `at`; its session holds what the layers made so far.
+bool SessionRequest::yield_admission() {
     runtime_.answer_left();
     const int b = runtime_.admit_slot;
     if (!admission_can_yield(b, runtime_.bs.size(), ppl != nullptr, runtime_.o.prompt_cache)) return false;
@@ -647,7 +640,6 @@ bool SessionRequest::yield_admission(int64_t chunk) {
     sb.cached = true;
     sb.partial = true;
     sb.partial_from0 = read_from == 0 || resumed_from0;
-    sb.partial_chunk = chunk;
     sb.partial_prompt = ids32;
     sb.partial_imgs = runtime_.req_imgs;
     sb.partial_owner = held_handle;
@@ -670,6 +662,7 @@ bool SessionRequest::yield_admission(int64_t chunk) {
 }
 
 Flow SessionRequest::complete_begin() {
+    if (yielded_at < 0) rt_.session().forget_paused();   // a read that ended behind a stopped chunk does not go on
     if (!basalt::core::diagnostics().decode_timing || windows == 0) return Flow::proceed;
     using Host = basalt::core::DecodeHostTiming;
     const double w = (double) windows;

@@ -13,12 +13,15 @@ struct PrefillYield {
     int chunk_rows = 0;
 };
 
-/// A long part that may be given up before its layers are through, because another request waits for its turn.
-struct PrefillDrop {
-    /// Asked between two layers until finishing the part is the shorter way. True: give the part up.
+/// A part of a read that may stop between two layers, because another request waits for its turn.
+struct PrefillPause {
+    /// Asked between two layers. True: stop here.
     std::function<bool()> requested;
-    /// Set when the part was given up: the read returns Ok, and the session stands at the part's start again as before it.
-    bool dropped = false;
+    /// Set when the part stopped: the read returns Ok, and the session stands `tokens` tokens into the part, where the chunk it
+    /// was in begins. What that chunk's layers made so far is kept: a read of the same rows from there goes on with the next
+    /// layer (ModelSession::prefill_paused_rows).
+    bool paused = false;
+    int tokens = 0;
 };
 
 /// Keep the original partition when a read continues: balancing the remainder would move its chunk boundaries.  A read

@@ -1,6 +1,7 @@
 // src/models/deepseek41/attn_batch.hpp - attention of a chunk of prompt tokens for one layer.
 #pragma once
 
+#include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/models/deepseek41/attn.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
 
@@ -37,6 +38,8 @@ public:
     virtual bool run(int layer, int64_t pos0, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
     /// Only the compressor of a kv-source layer over T tokens: their compressed latents and index keys.
     virtual bool compress_only(int layer, int64_t pos0, int n_tokens, const float* x, void* stream, std::string& err) = 0;
+    /// What the layers from `layer` on read of the earlier ones' tables of a chunk of `n_tokens`.
+    virtual void carried(int layer, int n_tokens, std::vector<core::DeviceRegion>& out) const = 0;
     /// The scratch of an adapter's step over up to kAttnBatchRows rows, free between its calls.
     virtual float* adapter_scratch() const = 0;
     /// Rebinds to another session's caches without reallocating the scratch workspaces.

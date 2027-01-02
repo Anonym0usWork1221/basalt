@@ -172,7 +172,7 @@ bool PrefillFfnImpl::rebind(LayerOps& ops, std::string& err) {
     return true;
 }
 
-void PrefillFfnImpl::chunk_layers(const std::vector<int>& tokens) {
+void PrefillFfnImpl::chunk_layers(const std::vector<int>& tokens, int first) {
     core::OnDevice here(device_);
     blob_reads_.finish();
     if (ids_staged_layer_ >= 0) {
@@ -185,6 +185,7 @@ void PrefillFfnImpl::chunk_layers(const std::vector<int>& tokens) {
     }
     run_layers_ = (int) tokens.size();
     layer_tokens_ = tokens;
+    first_ = first;
     early_layer_ = -1;
     if (!has_stq_) recent_.resize(tokens.size());
 }
@@ -201,15 +202,16 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
     if (ids_staged_layer_ >= 0 && !stage_ok(cudaEventSynchronize(ids_ev_out_), err)) return false;
     ids_staged_layer_ = -1;
     ids_x_f16_ready_ = false;
-    if (il == tier_lo_) {
+    if (il == tier_lo_ + first_) {
         if (!stage_ok(stop_prefetch(), err)) return false;
         ahead_ = false;
         ahead_primed_ = true;
-        if (!peer_windows_ && !has_stq_ && tier_ && (int64_t) T * g_.n_used >= prefillp::kAheadPairs && !chunk_all_vram_iq(T)) {
+        const int rows = layer_tokens_.front();   // the chunk's: one that goes on takes the path it started on
+        if (!peer_windows_ && !has_stq_ && tier_ && (int64_t) rows * g_.n_used >= prefillp::kAheadPairs && !chunk_all_vram_iq(rows)) {
             ahead_ = start_ahead();
             if (ahead_) {
                 const int lim =
-                    (has_share() && (int64_t) T * (int64_t) g_.n_embd * 4 >= (128ll << 20)) ? 0 : -1;
+                    (has_share() && (int64_t) T * (int64_t) g_.n_embd * 4 >= (128ll << 20)) ? first_ : -1;
                 while (can_issue_next(lim))
                     if (!issue_next(err)) return false;
             }
@@ -284,11 +286,11 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         if (!tier_ && !terr.empty()) basalt::log::warn("basalt deepseek41", "prefill reads experts from the file (%s)", terr.c_str());
     }
     const bool ed = ops_ && ops_->adapts_chunk(il, At::ExpertDown);
-    if (!layer_is_exl3(el) && il == tier_lo_ && !ahead_primed_) {
+    if (!layer_is_exl3(el) && il == tier_lo_ + first_ && !ahead_primed_) {
         if (!stage_ok(stop_prefetch(), err)) return false;
         ahead_ = false;
-        if (!ed && !peer_windows_ && !has_stq_ && tier_ && (int64_t) T * K >= prefillp::kAheadPairs &&
-            !chunk_all_vram_iq(T))
+        if (!ed && !peer_windows_ && !has_stq_ && tier_ && (int64_t) layer_tokens_.front() * K >= prefillp::kAheadPairs &&
+            !chunk_all_vram_iq(layer_tokens_.front()))
             ahead_ = start_ahead();
     }
     if (!ed && !layer_is_exl3(el) && !ahead_ && all_vram_iq(il, T)) {

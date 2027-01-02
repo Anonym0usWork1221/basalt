@@ -59,7 +59,7 @@ struct Harness {
     Harness() {
         opts.conversation_idle_seconds = 1;
         started.model = std::make_unique<FakeModel>();
-        started.sessions.push_back(std::make_unique<FakeSession>());
+        for (int b = 0; b < 3; ++b) started.sessions.push_back(std::make_unique<FakeSession>());
         rt = std::make_unique<SessionRuntime>(opts, model_file, err, started);
         rt->bs.resize(3);
         owner = rt->hold_prompt({kPrompt, false});

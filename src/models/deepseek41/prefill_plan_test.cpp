@@ -409,17 +409,11 @@ int main() {
     CHECK(plan_chunk(d, 24 * GiB, kMargin, 554).chunk == 1024);
     CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2).chunk == kMaxChunk / 2);
     CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2 + 1).chunk == kMaxChunk);
-    // a part of a slot's read alone is the chunk it holds: the largest one until the workspaces are open, never less than kHomeChunk,
-    // always a multiple of it; with --reproducible kHomeChunk whatever the workspaces hold
-    // A boundary yield closes the workspace. Resume on the home grid until the new capacity is known.
-    CHECK(alone_rows(0, false) == kHomeChunk);
-    CHECK(alone_rows(kMaxChunk, false) == kMaxChunk);
-    CHECK(alone_rows(kHomeChunk, false) == kHomeChunk && alone_rows(kMinChunk, false) == kHomeChunk);
-    CHECK(alone_rows(0, true) == kHomeChunk);
-    // a wide part makes way for a shorter request until four fifths of its layers are done, not before the first one
-    CHECK(!may_give_up(0, 40) && may_give_up(1, 40) && may_give_up(31, 40) && !may_give_up(32, 40) && !may_give_up(39, 40));
-    for (int c = kMinChunk; c <= kMaxChunk; c *= 2)
-        CHECK(alone_rows(c, false) % kHomeChunk == 0 && alone_rows(c, true) == kHomeChunk);
+    // a part of a slot's read alone: the largest chunk where a request that waits stops it between two layers, else kHomeChunk
+    CHECK(alone_rows(true) == kMaxChunk && alone_rows(false) == kHomeChunk && kMaxChunk % kHomeChunk == 0);
+    // not before the first layer nor for the last three; a chunk that went on runs half of the layers before it stops again
+    CHECK(!may_pause(0, 0, 40) && may_pause(1, 0, 40) && may_pause(36, 0, 40) && !may_pause(37, 0, 40) && !may_pause(39, 0, 40));
+    CHECK(!may_pause(5, 5, 40) && !may_pause(24, 5, 40) && may_pause(25, 5, 40) && !may_pause(39, 20, 40));
     // dual-chunk eligibility geometry shared by tier lending and run_rows
     {
         Dims flash = d;
@@ -535,6 +529,9 @@ int main() {
         CHECK(engram_layer_order(layers, 21, /*picture_rows=*/false) == (std::vector<size_t>{1, 0}));
         CHECK(engram_layer_order(layers, 10, /*picture_rows=*/false) == (std::vector<size_t>{1}));
         CHECK(engram_layer_order(layers, 1, /*picture_rows=*/false).empty());
+        // a chunk that goes on behind a stop reads the rows of the layers still to run
+        CHECK(engram_layer_order(layers, 40, /*picture_rows=*/false, 15) == (std::vector<size_t>{0, 3}));
+        CHECK(engram_layer_order(layers, 21, /*picture_rows=*/false, 16).empty());
         CHECK(engram_layer_order({}, 40, /*picture_rows=*/false).empty());
     }
 

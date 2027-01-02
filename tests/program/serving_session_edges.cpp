@@ -676,6 +676,77 @@ void serving_session_edges() {
             fixture.finish();
         }
     }
+    for (const int slot : {0, 1}) {
+        // A read that stops between two layers for a request that waits goes on with the next layer: every layer runs once on
+        // every row, whichever part it stopped in, and the reply is the one of a read that never stopped.
+        const std::vector<int32_t> prompt(20001, 9);
+        const auto open = [](Fixture& fixture) {
+            for (auto* s : fixture.sessions) {
+                s->window_rows_ = 8192;
+                s->beside_rows_ = 1 << 30;   // the windows run between the chunks
+                s->pausing = true;
+            }
+        };
+        Fixture whole(true, 0, 2);
+        open(whole);
+        whole.admit(slot, whole.hold(prompt));
+        whole.finish();
+        const auto reply = whole.sessions[(size_t) slot]->state;
+        for (const int64_t at : {0, 8192}) {
+            Fixture fixture(true, 0, 2);
+            open(fixture);
+            auto& rt = *fixture.runtime;
+            auto* session = fixture.sessions[(size_t) slot];
+            const auto held = [&](int64_t pos) {
+                return session->prefill_paused_rows(prompt.data() + pos, (int64_t) prompt.size() - pos, pos);
+            };
+            const auto owner = fixture.hold(prompt);
+            session->on_layer = [&](int l) {
+                if (l == 2 && session->state.position == at) rt.in_lines.push_back("BYIELD " + std::to_string(slot));
+            };
+            check(fixture.admit(slot, owner) == 0, "the long prompt is read from its start");
+            session->on_layer = {};
+            check(rt.bs[(size_t) slot].partial && (int64_t) rt.bs[(size_t) slot].ids.size() == at,
+                  "the read gives way before its part's end");
+            check(session->stops == 1 && held(at) == 8192, "the session holds the stopped chunk");
+            const std::vector<int32_t> other(8192, 8);
+            check(session->prefill_paused_rows(other.data(), 8192, at) == 0, "the chunk is not another prompt's");
+            fixture.admit(1 - slot, fixture.hold(std::vector<int32_t>(100, 5)), false, 32);   // more than the turn before a read
+            check(rt.bs[(size_t) (1 - slot)].active, "the shorter request has its turn");
+            check(fixture.admit(slot, owner) == at, "the request goes on from its part");
+            check(session->stops == 2, "the chunk that goes on stops once for the running slot's windows");
+            check(session->layer_rows == (int64_t) Session::kLayers * 20000, "every layer ran once on every row");
+            check(session->forgotten == 0 && held(at) == 0, "nothing of the chunk was given up");
+            fixture.finish();
+            check(session->state.position == reply.position && session->state.hash == reply.hash,
+                  "the reply is the one of a read that never stopped");
+        }
+        // The stopped chunk is given up when its request has gone, when another prompt takes its slot, and when the read ends.
+        enum class End { gone, other, halted };
+        for (const End end : {End::gone, End::other, End::halted}) {
+            Fixture fixture(true, 0, 2);
+            open(fixture);
+            auto& rt = *fixture.runtime;
+            auto* session = fixture.sessions[(size_t) slot];
+            const auto owner = fixture.hold(prompt);
+            session->on_layer = [&](int l) {
+                if (l != 2) return;
+                rt.in_lines.push_back("BYIELD " + std::to_string(slot));
+                if (end == End::halted) rt.stop_req.store(true);
+            };
+            fixture.admit(slot, owner);
+            session->on_layer = {};
+            check(session->stops == 1 && rt.bs[(size_t) slot].partial == (end != End::halted), "the read stops in its first part");
+            if (end == End::gone) {
+                rt.prompt_command("PFREE " + std::to_string(owner));
+                fixture.admit(1 - slot, fixture.hold(std::vector<int32_t>(100, 5)));
+            } else if (end == End::other) {
+                check(fixture.admit(slot, fixture.hold(std::vector<int32_t>(9001, 8))) == 0, "the other prompt is read from its start");
+            }
+            check(session->forgotten == 1 && session->stopped.tokens.empty(), "the stopped chunk is given up");
+            fixture.finish();
+        }
+    }
     std::error_code error;
     check(std::filesystem::remove_all(std::filesystem::path(reinterpret_cast<const char8_t*>(dir.c_str())), error) > 0 && !error,
           "all streaming file readers close before the store directory is removed");

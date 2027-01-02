@@ -1,6 +1,7 @@
 // src/models/deepseek41/prefill.hpp - batched prompt processing for DeepSeek-V4.1: a chunk of tokens per layer call.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -13,6 +14,28 @@ namespace basalt::models::deepseek41 {
 
 class DsModel;
 class LayerOps;
+
+/// A chunk that stopped between two layers (model::PrefillPause). Its rows stay on the card that wrote them, in the allocation its
+/// workspace made for them; what else the layers from `layer` on read of the earlier ones lies on the host.
+struct PausedChunk {
+    int64_t pos0 = 0;
+    std::vector<int32_t> tokens;
+    int cap = 0;     ///< the workspace's chunk: `x` holds that many rows
+    int cut = 0;     ///< its rows that end at the prompt-skip layer
+    int layer = 0;   ///< the layer it goes on with
+    int adapter = 0;   ///< the conversation's (Session::set_adapter)
+    int card = 0, device = 0;
+    float* x = nullptr;   ///< [cap][4][n_embd]
+    uint64_t x_bytes = 0;
+    std::unique_ptr<uint8_t[]> carried;   ///< the cards' rings and compressors, the last FFN's pre-mix, the attention's tables
+    PausedChunk() = default;
+    PausedChunk(const PausedChunk&) = delete;
+    PausedChunk& operator=(const PausedChunk&) = delete;
+    ~PausedChunk();
+    bool same(const int32_t* t, int n, int64_t pos) const {
+        return pos == pos0 && n == (int) tokens.size() && std::equal(tokens.begin(), tokens.end(), t);
+    }
+};
 
 class Prefill {
 public:
@@ -30,6 +53,8 @@ public:
                      const int32_t* next_tokens = nullptr, int next_n = 0) = 0;
     /// The last run left rows short of the last layers.
     virtual bool left_rows() const = 0;
+    /// The chunk the last run stopped in. The workspace gave its rows away and can only be closed.
+    virtual std::unique_ptr<PausedChunk> take_paused() { return nullptr; }
     /// The same for n rows of input embeddings [n][n_embd] (an encoded picture) in place of token embeddings. The
     /// rows take the image router bias and no Engram; they enter `hist` as -1 (a dead id for the n-gram hash).
     virtual bool run_embeddings(const float* rows, int n, int64_t pos0, std::vector<int32_t>& hist, std::string& err,
@@ -58,13 +83,14 @@ public:
     virtual bool drop_ahead() { return false; }
 };
 
-/// `ops` and `stream` (a cudaStream_t) outlive the result.
-std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps& ops, void* stream, int max_chunk,
-                                      std::string& err, bool peer_windows = false);
+/// `ops` and `stream` (a cudaStream_t) outlive the result. `part`: a stopped chunk from a workspace of this size. Its rows are this
+/// one's now, and the run that starts with it goes on where it stopped.
+std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps& ops, void* stream, int max_chunk, std::string& err,
+                                      bool peer_windows = false, std::unique_ptr<PausedChunk> part = nullptr);
 
 /// With gpu-mode split: the layers below `model.split_at()` run on `ops[0]` and `stream[0]`, the rest on `ops[1]` and
 /// `stream[1]` (cudaStream_t); the chunks' state crosses the cut through the object's staging. They outlive the result.
 std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps* const ops[2], void* const stream[2], int max_chunk,
-                                      std::string& err);
+                                      std::string& err, std::unique_ptr<PausedChunk> part = nullptr);
 
 }  // namespace basalt::models::deepseek41

@@ -28,6 +28,7 @@ constexpr int kGridChunk = 4096;                   // the canonical grid of a sl
 constexpr uint64_t kMargin = 1ull << 30;           // left free after a long prompt's workspaces
 constexpr uint64_t kShortMargin = 1ull << 28;      // ... and after a short one's, whose memory the tier plans for
 constexpr int64_t kKeepPositions = 32768;          // a new sequence keeps the caches of this many positions
+static_assert(kMaxChunk <= kKeepPositions);        // ... so a prompt's first chunk that stopped finds its finished layers' cells again
 constexpr uint64_t kTrimBytes = 256ull << 20;      // ... and gives back the rest only when it is at least this much
 constexpr int64_t kStageRows = 16384;              // (token, slot) rows one expert launch handles
 constexpr int kStageExperts = 32;                  // experts staged per launch, two launches in flight
@@ -75,18 +76,16 @@ inline bool may_resume(int64_t pos, int64_t held, int64_t stop, int64_t whole, i
     return may_decode(pos, whole) || (pos >= held && whole_from(stop, window) >= whole);
 }
 
-/// The tokens of a part of a slot's read while no other slot decodes, behind its first one (kHomeChunk). The workspaces are planned
-/// for the whole prompt (plan_chunk), so a part is the chunk they hold: every chunk streams the experts again. `open`: that chunk,
-/// 0 before the first part or after a yield closes the workspace. Until it reopens, a wide part could span two chunks
-/// and prevent rollback on the next yield. Reproducible runs keep the home grid independent of free memory.
-inline int alone_rows(int open, bool reproducible) {
-    return reproducible ? kHomeChunk : std::max(open, kHomeChunk);
-}
+/// The grid of a slot's read while no other slot decodes: the widest chunk, for every chunk streams the experts again. `pausable`: a
+/// request that waits stops it between two layers (may_pause). Else its turn comes at a part's end, so the parts stay at kHomeChunk.
+inline int alone_rows(bool pausable) { return pausable ? kMaxChunk : kHomeChunk; }
 
-/// Whether a wide part may still be given up for a shorter request before layer `il` of `layers`. Every layer streams its experts, so
-/// the layers done are the time spent, and a part of kHomeChunk takes about four fifths of a wide one's: up to there that request
-/// would have had its turn on the finer grid too. Past it the part is finished.
-inline bool may_give_up(int il, int layers) { return il > 0 && 5 * il < 4 * layers; }
+/// Whether a chunk may stop before layer `il` of `layers` for a request that waits. `first`: the layer it went on with after the last
+/// stop (0: none). From there it runs half of the layers first, so the read gets on however many requests come. The last three
+/// layers take less time than closing the workspaces and opening them again.
+inline bool may_pause(int il, int first, int layers) {
+    return il > 0 && il + 3 < layers && (first == 0 || 2 * (il - first) >= layers);
+}
 
 // A direct read can land in a pinned slot if both ends round out inside the expert
 // section. Otherwise FileReads handles the unaligned ends in its own scratch.
@@ -408,11 +407,11 @@ inline int64_t keep_positions(int64_t backed, const std::vector<int>& ratios, Ca
 
 /// Indices into `layers` of the Engram layers a chunk running layers 0..n_run-1 applies, in layer order.
 /// Picture rows (`picture_rows == true`) skip Engram completely, so none are staged or timed.
-inline std::vector<size_t> engram_layer_order(const std::vector<int>& layers, int n_run, bool picture_rows) {
+inline std::vector<size_t> engram_layer_order(const std::vector<int>& layers, int n_run, bool picture_rows, int first = 0) {
     std::vector<size_t> order;
     if (picture_rows) return order;
     for (size_t k = 0; k < layers.size(); ++k)
-        if (layers[k] >= 0 && layers[k] < n_run) order.push_back(k);
+        if (layers[k] >= first && layers[k] < n_run) order.push_back(k);
     std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return layers[a] < layers[b]; });
     return order;
 }
