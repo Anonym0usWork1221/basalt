@@ -172,7 +172,9 @@ void ExpertTier::aside_start(const kernels::cpu::NativeFmt& f, int n) {
                     else aside_go_.wait(seen, std::memory_order_acquire);
                 seen = now;
                 if (aside_quit_.load(std::memory_order_acquire)) return;
-                pool_->run_split_multi_native(*aside_fmt_, cpu_jobs_, aside_n_, /*decode=*/true);
+                if (pool_->groups() > 1) {   // the way of start_cpu_rows, held no longer than the batch takes
+                    if (pool_->start_split_multi_native(*aside_fmt_, cpu_jobs_, aside_n_)) pool_->finish_split_multi_native();
+                } else pool_->run_split_multi_native(*aside_fmt_, cpu_jobs_, aside_n_, /*decode=*/true);
                 aside_done_.store(seen, std::memory_order_release);
             }
         });
@@ -254,7 +256,7 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
     read_layer_ = layer;
     later_land(false);
     blobs_.clear();
-    n_early_ = 0;
+    n_early_ = early_by_[0] = early_by_[1] = 0;
     if (!named_.empty())
         for (int i = 0; i < k; ++i)
             if (ids[i] >= 0 && ids[i] < n_expert_ && named_[base + ids[i]]) named_[base + ids[i]] = 0, ++early_used_;
@@ -288,7 +290,7 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
                 read_index_[i] = at;
                 reading[i] = true;
                 later_reads_->raise(&on->job, /*now=*/true);
-                ++early_met_;
+                ++early_met_, ++early_by_[on->by_map];
                 continue;
             }
         }
@@ -304,11 +306,11 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
                           place_ptr(layer, slot, e), &read_states_[read], whole_pages_});
         reading[i] = true;
     }
-    if (n_early_ > 0 || !blobs_.empty()) core::LabQueueReads::needed().store(1, std::memory_order_relaxed);
+    if (n_early_ > 0 || !blobs_.empty()) core::LabQueueReads::needed().fetch_or(who(), std::memory_order_relaxed);
     if (blobs_.empty()) return true;
     read_ += (int64_t) blobs_.size();
     static const bool share = std::getenv("LAB_GHOST_SHARE") != nullptr;   // lab: reads ahead go on beside the ones a layer waits for
-    if (!later_.empty() && !share) core::LabQueueReads::blocking().store(1, std::memory_order_relaxed);
+    if (!later_.empty() && !share) core::LabQueueReads::blocking().fetch_or(who(), std::memory_order_relaxed);
     reads_.start(blobs_);
     return true;
 }
@@ -348,7 +350,7 @@ bool ExpertTier::finish_reads(std::string& err) {
     n_early_ = 0;
     const bool all = reads_.wait(err) && early_ok;
     if (direct_vram_ssd_ && direct_pending_.empty()) finish_dispatch(all);
-    if (!later_.empty()) core::LabQueueReads::blocking().store(0, std::memory_order_relaxed), core::LabQueueReads::needed().store(0, std::memory_order_relaxed);
+    if (!later_.empty()) core::LabQueueReads::blocking().fetch_and(~who(), std::memory_order_relaxed), core::LabQueueReads::needed().fetch_and(~who(), std::memory_order_relaxed);
     if (all) return true;
     if (direct_vram_ssd_) return false;   // staging slots have no RAM-tier mapping to invalidate
     // A failed blob may have partially overwritten its place. Invalidate its mapping after the whole batch settles.
@@ -370,15 +372,18 @@ bool ExpertTier::run_reading_cpu(int layer, const float* x, const Lookup& lk, co
     Lookup sub = lk;
     auto& lab = lab::Clock::get();
     auto lap = lab::Clock::C::now();
+    double waited = 0.0;   // lab: note_wait
+    const auto wait_lap = [&] { const auto from = lap; lab.lap(lab::kReadWait, lap), waited += std::chrono::duration<double, std::milli>(lap - from).count(); };
     int n;
     while ((n = next_landed(left, sub.reading, lk.k, err)) > 0) {
-        lab.lap(lab::kReadWait, lap);
+        wait_lap();
         if (start) start_cpu_rows(layer, x, sub, start, tok, row, rows, /*reading=*/true, after);
         else start_cpu(layer, x, sub, rows, /*reading=*/true, after);
         finish_cpu();
         lab.lap(lab::kReadCpu, lap);
     }
-    lab.lap(lab::kReadWait, lap);
+    wait_lap();
+    note_wait(waited);
     return n == 0;
 }
 

@@ -323,7 +323,6 @@ private:
     bool dual_prompt_ok(int tokens, int cap, int64_t rows_after, bool text_prompt) const;
     void lend_tiers(uint64_t need_bytes = 0, uint64_t less_second = 0);   // lab: LAB_NARROW: the second card needs that much less
     uint64_t narrow_less(int tokens) const;
-    bool quick_ = false;    // lab: LAB_AUTO
     void ask_before(int32_t token, int64_t pos);   ///< lab: the map that is asked before a step (SeeShared::before): for the token at `pos`, known since the last step ended
     void take_before();                            ///< ... its names, if they are here: what nobody holds is read
     int32_t before_token_ = -1;

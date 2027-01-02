@@ -4,6 +4,7 @@
 
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/lab_mirror.hpp"
 #include "basalt/platform/lab_small_reads.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/clock.hpp"
@@ -36,7 +37,27 @@ public:
         bool begun = false;          ///< under the queue's lock: its first piece is out, or about to be
         bool patient = false;        ///< read for a layer further on (LAB_FORESEE): not while a layer waits for the drive, nor while another store has such reads for nearer layers
         bool near = false;           ///< ... and it is one of those for nearer layers
+        bool counted = false;        ///< under the queue's lock: it is one of soon()
     };
+    /// LAB_ORDER=N: the reads ahead of both stores share one drive: a low read begins only while fewer than N pieces are in flight over all of them, a patient one below LAB_PATIENT_DEPTH (an expert's seven pieces keep the drive as
+    /// busy as thirty do, and what a layer waits for all of a sudden stands behind no more than these).
+    static int order() {
+        static const int n = [] { const char* v = std::getenv("LAB_ORDER"); return v != nullptr ? std::max(0, std::atoi(v)) : 0; }();
+        return n;
+    }
+    static std::atomic<int>& flying() {   ///< pieces of reads ahead in flight, over all stores
+        static std::atomic<int> n{0};
+        return n;
+    }
+    /// LAB_LOW_ALONE=1: no low read starts while a read that a layer waits for, or will within the window (asked for by a rough pass or the look ahead), is unfinished in any store: `soon` counts those.
+    static std::atomic<int>& soon() {
+        static std::atomic<int> n{0};
+        return n;
+    }
+    static bool low_alone() {
+        static const bool on = [] { const char* v = std::getenv("LAB_LOW_ALONE"); return v != nullptr && v[0] == '1'; }();
+        return on;
+    }
     static std::atomic<int>& nearer() {   ///< patient reads for the first card's layers still to come
         static std::atomic<int> n{0};
         return n;
@@ -75,9 +96,9 @@ public:
     }
     /// `bounce` false: every job has slack and lies as the file does, so nothing goes through buffers of the reader's own.
     bool open(const std::string& path, int fd, int depth, std::string& err, bool bounce = true) {
-        depth_ = std::clamp(depth, 1, kMost);
         fd_ = fd;
-        if (!file_.open(path, err, depth_, platform::FileCache::BypassOnLinux)) return false;
+        if (!file_.open(path, err, std::clamp(depth, 1, kMost), platform::FileCache::BypassOnLinux)) return false;
+        depth_ = std::clamp(many(depth), 1, kMost);
         if (bounce) buf_ = (uint8_t*) platform::alloc_aligned(kBuf * (size_t) depth_, kAlign);
         if (bounce && buf_ == nullptr) {
             err = "cannot allocate the lab's read buffers";
@@ -93,23 +114,29 @@ public:
         if (j->patient && j->near) nearer().fetch_add(1, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> g(mu_);
+            j->counted = false;
             (j->low ? low_ : q_).push_back(j);
+            count(j);
         }
         cv_.notify_all();
         file_.wake();
     }
-    /// A low job is wanted after all: by a layer that waits (`now`: ahead of every other job) or by the look ahead (behind them).
-    void raise(Job* j, bool now) {
+    /// A low job is wanted after all: by a layer that waits (`now`: ahead of every other job) or by the look ahead (behind them). `sure`: not only a map says so.
+    void raise(Job* j, bool now, bool sure = false) {
         {
             std::lock_guard<std::mutex> g(mu_);
-            if (j->patient && now) eager(j);
-            if (!j->low) return;
-            j->low = false;
-            const auto it = std::find(low_.begin(), low_.end(), j);
-            if (it == low_.end()) return;   // all its pieces are out
-            low_.erase(it);
-            if (now) q_.push_front(j);
-            else q_.push_back(j);
+            const bool stood_back = j->patient && (now || (sure && order() > 0));
+            if (stood_back) eager(j);
+            if (!j->low && !(stood_back && sure)) return;
+            if (j->low) {
+                j->low = false;
+                const auto it = std::find(low_.begin(), low_.end(), j);
+                if (it == low_.end()) return;   // all its pieces are out
+                low_.erase(it);
+                if (now) q_.push_front(j);
+                else q_.push_back(j);
+            }
+            count(j);
         }
         cv_.notify_all();
         file_.wake();
@@ -120,7 +147,7 @@ public:
         if (j->state.load(std::memory_order_acquire) != 0 || j->begun) return false;
         q_.erase(std::remove(q_.begin(), q_.end(), j), q_.end());
         low_.erase(std::remove(low_.begin(), low_.end(), j), low_.end());
-        eager(j);
+        eager(j), uncount(j);
         j->state.store(3, std::memory_order_release);
         return true;
     }
@@ -138,6 +165,14 @@ public:
     }
 
 private:
+    static int many(int pieces) { return platform::LabMirror::get().scale(pieces); }   ///< LAB_MIRROR: limits are in pieces of 1 MB for one drive
+    static void count(Job* j) {   // under the lock
+        if (j->counted || j->low || j->patient || j->state.load(std::memory_order_relaxed) != 0) return;
+        j->counted = true, soon().fetch_add(1, std::memory_order_relaxed);
+    }
+    static void uncount(Job* j) {
+        if (j->counted) j->counted = false, soon().fetch_sub(1, std::memory_order_relaxed);
+    }
     static void eager(Job* j) {   // under the lock: it waits for nothing any more, and nothing for it
         if (j->patient && j->near) nearer().fetch_sub(1, std::memory_order_relaxed);
         j->patient = false;
@@ -164,7 +199,7 @@ private:
         {
             std::lock_guard<std::mutex> g(mu_);
             for (std::deque<Job*>* q : {&q_, &low_}) q->erase(std::remove(q->begin(), q->end(), j), q->end());   // its owner may push it again at once
-            eager(j);
+            eager(j), uncount(j);
             j->state.store(j->ok ? 1 : 2, std::memory_order_release);
         }
         cv_.notify_all();
@@ -190,18 +225,24 @@ private:
         bool held_back = false;
         for (Job* j : q_) {
             if (j->next >= j->bytes) continue;
-            if (!j->patient || (!waits && (j->near || !others) && patient_out_ < patient_depth())) return j;
+            if (!j->patient) {
+                return j;
+            } else if (order() > 0 ? !waits && flying().load(std::memory_order_relaxed) < many(patient_depth())
+                                   : !waits && (j->near || !others) && patient_out_ < many(patient_depth()))
+                return j;
             held_back = true;
         }
         if (held_back) return nullptr;
         while (!low_.empty() && low_.front()->next >= low_.front()->bytes) low_.pop_front();
-        const bool held = low_out_ >= low_depth() || needed().load(std::memory_order_relaxed) > 0 || quiet().load(std::memory_order_relaxed) > 0;
+        const bool held = low_out_ >= many(low_depth()) || needed().load(std::memory_order_relaxed) > 0 || quiet().load(std::memory_order_relaxed) > 0 ||
+                          (order() > 0 ? flying().load(std::memory_order_relaxed) >= many(order()) : low_alone() && soon().load(std::memory_order_relaxed) > 0);
         if (low_.empty() || held) return nullptr;
         by_small_ = platform::lab_small_reads().load(std::memory_order_relaxed) > 0;
         return by_small_ ? nullptr : low_.front();
     }
     void run() {
         Piece at[kMost];
+        const uint64_t piece = std::min<uint64_t>(kPiece, platform::LabMirror::get().piece());
         int out = 0, held = 0;   // held: how often in a row nothing was allowed to start
         std::string err;
         platform::Completion done[kMost + 4];
@@ -212,7 +253,7 @@ private:
                 Job* j = pick(low, patient);
                 if (j == nullptr && by_small_ && platform::lab_small_reads_done()) j = pick(low, patient);
                 if (j == nullptr) break;
-                const uint64_t lo = j->off + j->next, from = lo / kAlign * kAlign, hi = std::min(from + kPiece, j->off + j->bytes);
+                const uint64_t lo = j->off + j->next, from = lo / kAlign * kAlign, hi = std::min(from + piece, j->off + j->bytes);
                 const uint64_t len = (hi - from + kAlign - 1) / kAlign * kAlign;
                 uint8_t* const to = j->dst + j->next;
                 const bool direct = j->slack && reinterpret_cast<uintptr_t>(to - (lo - from)) % kAlign == 0;
@@ -220,7 +261,7 @@ private:
                 low_out_ += low, patient_out_ += patient;
                 j->next += hi - lo;
                 ++j->out;
-                if ((direct || buf_ != nullptr) && file_.submit(from, direct ? to - (lo - from) : buf_ + (size_t) b * kBuf, (uint32_t) len, (uint64_t) b, err)) ++out;
+                if ((direct || buf_ != nullptr) && file_.submit(from, direct ? to - (lo - from) : buf_ + (size_t) b * kBuf, (uint32_t) len, (uint64_t) b, err)) ++out, flying().fetch_add(1, std::memory_order_relaxed);
                 else landed(at[b], false, nullptr);
             }
             if (out == 0) {
@@ -237,7 +278,7 @@ private:
             for (int c = 0; c < n; ++c) {
                 if (done[c].tag >= (uint64_t) depth_ || at[done[c].tag].j == nullptr) continue;
                 Piece& p = at[done[c].tag];
-                --out;
+                --out, flying().fetch_sub(1, std::memory_order_relaxed);
                 landed(p, done[c].ok && done[c].bytes >= p.skip + p.copy, buf_ + (size_t) done[c].tag * kBuf);
             }
         }

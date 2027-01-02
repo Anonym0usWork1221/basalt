@@ -481,6 +481,25 @@ bool ExpertTier::lend_bytes(uint64_t miss, bool scratch, uint64_t preserve, int 
     return true;
 }
 
+// lab: LAB_KEEP_LOW=a[:b] (MiB; the second card's apart): a request that finds less free gives places back until LAB_KEEP_FREE is free again. The windows of a chat make their graphs when a size first comes up and its
+// caches grow: after some thirty turns a card was down to 30 MiB, and the desktop on the first one takes 50 to 150 MiB more at times. Nothing of this may run on the card while the places go.
+void ExpertTier::keep_low() {
+    static const char* const low = std::getenv("LAB_KEEP_LOW");
+    static const char* const keeps = std::getenv("LAB_KEEP_FREE");
+    if (low == nullptr || keeps == nullptr || !partial_lend() || lent_per_layer_ > 0 || lent_bytes_ > 0) return;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    uint64_t free_b = 0, total_b = 0;
+    std::string why;
+    const uint64_t least = (uint64_t) std::max(0, std::atoi(lab_by_card(low, dev))) << 20, keep = (uint64_t) std::max(0, std::atoi(lab_by_card(keeps, dev))) << 20;
+    if (keep <= free_floor_ || !core::device_memory(-1, free_b, total_b, why) || free_b >= least) return;
+    cudaDeviceSynchronize();
+    const int64_t had = slots();
+    const bool ok = lend(keep - free_floor_);
+    if (ok && !reclaim(why)) basalt::log::warn(s_.area.c_str(), "VRAM expert tier stays closed: %s", why.c_str());
+    basalt::log::info(s_.area.c_str(), "lab: %lld MiB were free: %lld of %lld slots stay%s", (long long) (free_b >> 20), (long long) slots(), (long long) had, ok ? "" : " (none could go)");
+}
+
 bool ExpertTier::reclaim_to(int64_t boundary, std::string& err) {
     const int64_t base_cap = cache_.full_mapped_bytes();
     const int64_t max_boundary = base_cap + (ext_partial_lend() ? ext_.full_mapped_bytes() : 0);
@@ -625,8 +644,12 @@ bool ExpertTier::reclaim_slots(std::string& err, bool restore_lent, bool* no_roo
     if (base_partial || ext_partial || !homes_out_.empty()) {   // a bounded lend: map the unmapped tail(s) again
         // lab: LAB_KEEP_FREE=MiB: at least this much stays free behind a prompt. A chat's windows make their graphs when a size first comes up (80 MiB for its first replies), the desktop comes and
         // goes with 50 to 150 MiB, and a chat's caches grow: with the floor alone a card was full after some thirty turns, and the engine ended at the next graph
-        static const uint64_t lab_keep = [] { const char* v = std::getenv("LAB_KEEP_FREE"); return v != nullptr ? (uint64_t) std::max(0, std::atoi(v)) << 20 : (uint64_t) 0; }();
-        const uint64_t keep = std::max(lab_keep, (v8_tier && token_ > 0) ? std::max(free_floor_, reclaim_room) : (reclaim_room + free_floor_));
+        int lab_dev = 0;
+        cudaGetDevice(&lab_dev);
+        const char* const keeps = std::getenv("LAB_KEEP_FREE");   // (a:b: the second device's apart: no desktop there)
+        const uint64_t lab_keep = keeps != nullptr ? (uint64_t) std::max(0, std::atoi(lab_by_card(keeps, lab_dev))) << 20 : (uint64_t) 0;
+        // (where LAB_KEEP_FREE says what stays free, a part comes back down to just that: the start's whole reserve once left a card 950 MiB empty because 40 were missing)
+        const uint64_t keep = lab_keep > 0 ? std::max(free_floor_, lab_keep) : (v8_tier && token_ > 0) ? std::max(free_floor_, reclaim_room) : (reclaim_room + free_floor_);
         if (base_partial) {
             uint64_t free_b = 0, total_b = 0;
             std::string why;

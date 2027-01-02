@@ -75,6 +75,19 @@ void ExpertTier::append_profile(std::vector<std::pair<int32_t, int32_t>>& pairs)
 
 // Read the full profile, keeping experts in file order within each layer owned by this tier.
 bool ExpertTier::load_rank(std::string& err) {
+    if (!load_order(err)) return false;
+    if (!s_.owns) return true;
+    if (rank_.empty())
+        for (int l = 0; l < n_layers_; ++l)
+            for (int e = 0; e < n_expert_; ++e) rank_.push_back(e);
+    for (int l = 0; l < n_layers_; ++l) {
+        const auto at = rank_.begin() + (std::ptrdiff_t) l * n_expert_;
+        std::stable_partition(at, at + n_expert_, [&](int32_t e) { return s_.owns(l, e); });
+    }
+    return true;
+}
+
+bool ExpertTier::load_order(std::string& err) {
     const std::string& path = s_.expert_profile;
     if (path.empty()) return true;
     const int total_layers = s_.profile_layers > 0 ? s_.profile_layers : n_layers_;

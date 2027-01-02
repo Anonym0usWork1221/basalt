@@ -145,6 +145,7 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     ++promoted_;
     if (home) ++promoted_home_;
     ++claims_;
+    if (later && !home) wish_back(layer, o);   // lab
     if (later) {
         Queued q{{layer, e, slot, ev, home ? o : -1, place, stage}, dst, dma_src, home_to, bytes, home_bytes};
         queue_.push_back(q);

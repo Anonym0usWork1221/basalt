@@ -13,6 +13,7 @@ struct LabLater {
     int layer = -1, expert = -1;
     int32_t slot = -1;
     bool by_map = false;   ///< a learned map named it (LAB_FORESEE)
+    int64_t victim = -1;   ///< whose place it takes: until the read has begun the bytes are still there
 };
 
 /// LAB_HOT: an expert the routing wanted and the lossy rule left out.

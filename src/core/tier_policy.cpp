@@ -249,11 +249,11 @@ int compact_peer_slots(const PeerBlocks& blocks, const std::vector<std::vector<u
     return best;
 }
 
-std::vector<int64_t> layer_slots(int64_t per_layer, const std::vector<float>& weights, int64_t lo, int64_t hi) {
+std::vector<int64_t> layer_slots(int64_t per_layer, const std::vector<float>& weights, int64_t lo, int64_t hi, int64_t extra) {
     const size_t n = weights.size();
     std::vector<int64_t> out(n, 0);
     if (n == 0) return out;
-    const int64_t total = per_layer * (int64_t) n;
+    const int64_t total = per_layer * (int64_t) n + extra;
     double sum = 0;
     for (float w : weights) sum += w > 0 ? w : 0;
     std::vector<double> exact(n);

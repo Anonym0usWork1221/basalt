@@ -7,6 +7,7 @@
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/log.hpp"
 #include "basalt/program/expert_spill.hpp"
+#include "basalt/platform/lab_mirror.hpp"
 
 namespace basalt::core {
 
@@ -82,6 +83,18 @@ void ExpertTier::report(const char* tag) const {
         const double ms = pl->ms_multi_gu + pl->ms_multi_down;
         basalt::log::info(s_.area.c_str(), "TIER %s: the CPU pool's batches: %.0f MB in %.1f ms, %.1f GB/s", tag,
                           (double) pl->multi_bytes / 1e6, ms, (double) pl->multi_bytes / 1e6 / (ms > 0 ? ms : 1e-9));
+        if (const auto& r = pl->runs; r.n > 0)
+            basalt::log::info(s_.area.c_str(), "TIER %s: lab batches: %lld of %.2f experts and %.2f rows, %.0f us each to the last task's end (%.0f until the host was through), %.1f GB/s; under 100 us %lld, 200 %lld, 300 %lld, 500 %lld, 1000 %lld, longer %lld; %.1f of %.1f tasks a batch done for the other pool",
+                              tag, (long long) r.n, (double) r.experts / r.n, (double) r.rows / r.n, 1e3 * r.ms / r.n, 1e3 * r.host_ms / r.n, (double) pl->multi_bytes / 1e6 / std::max(1e-9, r.ms), (long long) r.by[0], (long long) r.by[1],
+                              (long long) r.by[2], (long long) r.by[3], (long long) r.by[4], (long long) r.by[5], (double) pl->helped() / r.n, (double) r.tasks / r.n);
+        if (pl->live_on()) {
+            const auto& c = pl->live_count;
+            const auto jobs = [&](int i) { return 100.0 * (double) c.jobs[i] / (double) std::max<int64_t>(1, c.jobs[0] + c.jobs[1] + c.jobs[2] + c.jobs[3]); };
+            const auto speed = [&](int i) { return (double) c.bytes[i] / 1e6 / (c.ms[i] > 0 ? c.ms[i] : 1e-9); };
+            basalt::log::info(s_.area.c_str(), "TIER %s: lab warm: batches not read ahead %lld (%.0f MB, %.1f GB/s), in part %lld (%.0f MB, %.1f GB/s), read ahead %lld (%.0f MB, %.1f GB/s); %.0f MB read ahead, %.0f MB of them used; of the experts %.0f%% not named, %.0f%% named and not begun, %.0f%% read in part, %.0f%% read", tag,
+                              (long long) c.n[0], (double) c.bytes[0] / 1e6, speed(0), (long long) c.n[1], (double) c.bytes[1] / 1e6, speed(1), (long long) c.n[2], (double) c.bytes[2] / 1e6, speed(2),
+                              (double) c.read / 1e6, (double) c.used / 1e6, jobs(0), jobs(1), jobs(2), jobs(3));
+        }
     }
     if (ready_ && ready_->uses() > 0)
         basalt::log::info(s_.area.c_str(), "TIER %s: ready experts: %.1f%% of %lld CPU experts from bit planes, %.1f%% written", tag,
@@ -96,11 +109,15 @@ void ExpertTier::report(const char* tag) const {
         basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into %s (%s)", tag, (long long) read_,
                           direct_vram_ssd_ ? "the staging ring" : visit_reads_ ? "the RAM tier by the windows" : "the RAM tier",
                           reads_.unbuffered() ? "unbuffered" : "through the file cache");
+    if (const std::string drives = platform::LabMirror::get().line(); !drives.empty()) basalt::log::info(s_.area.c_str(), "TIER %s: lab mirror: %s", tag, drives.c_str());
     if (heated_ + heated_card_ > 0)
         basalt::log::info(s_.area.c_str(), "TIER %s: lab heat: %lld experts of prompts kept on the card, %lld in RAM", tag, (long long) heated_card_, (long long) heated_);
     if (looks_ahead())
         basalt::log::info(s_.area.c_str(), "TIER %s: lab early: %lld experts read ahead, %lld of them asked for (%lld still on their way), %lld found no free reader", tag,
                           (long long) early_reads_, (long long) early_used_, (long long) early_met_, (long long) unlearned_);
+    if (core::LabQueueReads::order() > 0)
+        basalt::log::info(s_.area.c_str(), "TIER %s: lab order: %lld sure reads and %lld patient ones asked for; %lld experts kept their place that way", tag,
+                          (long long) asked_[0], (long long) asked_[1], (long long) stayed_);
     if (wait_[0].n + wait_[1].n + wait_[2].n > 0)
         basalt::log::info(s_.area.c_str(), "TIER %s: lab waits: %ld for an expert nobody had named (%ld experts), %.2f ms each; %ld for one a map had named (%ld), %.2f ms; %ld for one a look ahead had named (%ld), %.2f ms", tag, wait_[0].n,
                           wait_[0].experts, wait_[0].ms / std::max(1L, wait_[0].n), wait_[1].n, wait_[1].experts, wait_[1].ms / std::max(1L, wait_[1].n), wait_[2].n, wait_[2].experts, wait_[2].ms / std::max(1L, wait_[2].n));
@@ -120,8 +137,6 @@ void ExpertTier::report(const char* tag) const {
         cudaGetLastError();
     if (c[0] > 0 && c[6] > 0)   // lab: LAB_WAIT (route_by_weight counts it, route_tail_skip does not)
         basalt::log::info(s_.area.c_str(), "TIER %s: lab: the entries left out carried %.2f%% of the routed weight", tag, 100.0 * (double) c[6] * 1e-6 / ((double) c[0] / s_.top_k));
-    if (c[0] > 0 && c[7] > 0)   // lab: LAB_AUTO
-        basalt::log::info(s_.area.c_str(), "TIER %s: lab: the quick rules would have left out %.2f%% of it", tag, 100.0 * (double) c[7] * 1e-6 / ((double) c[0] / s_.top_k));
 }
 
 }  // namespace basalt::core

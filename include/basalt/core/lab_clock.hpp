@@ -4,8 +4,10 @@
 #include "basalt/log.hpp"
 #include "basalt/platform/clock.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace basalt::lab {
 
@@ -17,7 +19,6 @@ struct Clock {
     std::FILE* const wlog = [] { const char* v = std::getenv("LAB_WLOG"); return v != nullptr && *v != 0 ? std::fopen(v, "w") : nullptr; }();
     double part[kParts] = {};                        // the parts and counts of the lab's log, never cleared
     long n_reads_ = 0, n_cpu_ = 0, planned = 0;
-    long quick = 0;   // LAB_AUTO: windows under the quick rules
     double ms[kParts] = {}, layer_reads[4] = {};
     long windows = 0, reads = 0, rows = 0, cpu_layers = 0, now_ = 0;   // now_: the processor's experts
     C::time_point began = C::now(), first;           // first: when the window's first layer began
@@ -65,8 +66,8 @@ struct PromptClock {
     double ids = 0, stage = 0, read = 0, mb = 0;   // ms waiting for a layer's routing (its attention, and all before it), for a stage's copies, for the drive
     long blobs = 0, groups = 0, used = 0, layers = 0, ahead = 0, ahead_used = 0, up = 0, up_used = 0;   // up: LAB_EARLY_UP
     double plan = 0, join = 0, cpu_in = 0, cpu_run = 0;   // the host's planning of a layer; its wait for the processor's share; the share's inputs on their way, its computing
-    long cpu_experts = 0, cpu_rows = 0;
-    static PromptClock& get() { static PromptClock c; return c; }
+    long cpu_experts = 0, cpu_rows = 0, lent = 0;   // lent: LAB_LEND: experts of the second card that the first one computed
+    static PromptClock& get() { static thread_local PromptClock c; return c; }   // (LAB_TENSOR: each card's prompt has its own thread)
     static void lap(double& to, C::time_point& t) {
         const auto now = C::now();
         to += std::chrono::duration<double, std::milli>(now - t).count();

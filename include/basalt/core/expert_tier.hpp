@@ -373,9 +373,6 @@ public:
 
     void report(const char* tag) const;
     void save_order() const;   ///< lab: LAB_ORDER_SAVE
-    /// lab: LAB_AUTO: the part of the routed weight that the quick rules would have left out of the last windows, or did (a running mean over some ten of them, one window late), -1 when nothing was counted yet
-    double quick_lost_of_late() const { return quick_lost_; }
-    void set_quick(bool on) { quick_ = on; }                    ///< lab: LAB_AUTO: the quick rules hold from the next window on
     /// Fully resident windows can bypass lookup. Count their routes in request and shutdown statistics.
     void record_resident_routes(int64_t routes) { hits_ += routes; }
     /// The same windows' lookups per pair (layer-major), as the card counted them: the expert map's share of them.

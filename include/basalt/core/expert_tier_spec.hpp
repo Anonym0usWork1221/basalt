@@ -81,6 +81,9 @@ struct ExpertTierSpec {
     // workers rather than each holding half of them idle. Default null: every other model starts its own pool, unchanged.
     std::shared_ptr<kernels::cpu::ExpertPool> shared_pool;
     std::string expert_profile;   ///< the routing order of the experts (empty: the file's own)
+    /// lab: LAB_TENSOR: false for an expert (layer of this store, expert) that another store holds and computes: it comes last in the order, so nothing loads it. Null: all are its own.
+    std::function<bool(int layer, int expert)> owns;
+    int rank = 0;   ///< lab: LAB_TENSOR: which of the two cards
     bool learn_profile = false;    ///< count lookups independently of the map and victim policy
     /// When this tier covers only a slice of the model's layers (a `--gpu-mode split` card): the model's total MoE
     /// layer count and this tier's first layer in it. Used both to slice a full-model expert profile in `load_rank`

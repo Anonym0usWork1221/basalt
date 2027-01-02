@@ -421,8 +421,8 @@ int compact_peer_slots(const PeerBlocks& blocks, const std::vector<std::vector<u
 /// Slots per layer in proportion to `weights` (one per layer), `per_layer` a layer on average: the same total as every layer
 /// holding `per_layer`, each layer within [lo, hi]. Shares are rounded down, then the slots left go one at a time to the
 /// layers furthest below their exact share (the lower layer first on a tie), so the same weights always give the same
-/// layout. When the bounds cannot hold the total, it holds as much of it as they allow.
-std::vector<int64_t> layer_slots(int64_t per_layer, const std::vector<float>& weights, int64_t lo, int64_t hi);
+/// layout. When the bounds cannot hold the total, it holds as much of it as they allow. `extra`: so many slots more in all.
+std::vector<int64_t> layer_slots(int64_t per_layer, const std::vector<float>& weights, int64_t lo, int64_t hi, int64_t extra = 0);
 
 /// Misses of a layer go half to the CPU (rounded up) and the rest to the bus; the file-backed ones can only go to the
 /// CPU. Returns how many of the `pinned` misses the bus fetches, given `file` file-backed misses.

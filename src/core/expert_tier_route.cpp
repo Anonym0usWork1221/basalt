@@ -35,6 +35,11 @@ bool ExpertTier::held(int layer, int e) const {
 
 // The lossy routing flags' table, counters and zero row, once the slots are placed; off when every expert is held.
 bool ExpertTier::open_route(std::string& err) {
+    if (s_.owns && (cudaMalloc((void**) &zero_row_, (size_t) s_.n_embd * 4) != cudaSuccess || cudaMemset(zero_row_, 0, (size_t) s_.n_embd * 4) != cudaSuccess)) {   // lab: LAB_TENSOR: the other card's experts count nothing here
+        cudaGetLastError();
+        err = s_.name + ": no device memory for a row of zeros";
+        return false;
+    }
     if (s_.route_tail_skip <= 0 && s_.route_prior <= 0.0f) return true;
     bool all = true;
     for (int l = 0; all && l < n_layers_; ++l)
@@ -45,10 +50,10 @@ bool ExpertTier::open_route(std::string& err) {
         return true;
     }
     const size_t n = (size_t) n_layers_ * n_expert_;
-    // lab: 4 words more: the thresholds and rows of set_care and which rules hold, read on the card (a window's recorded graph would keep a kernel's own arguments for good)
+    // lab: 4 words more: the thresholds and rows of set_care, read on the card (a window's recorded graph would keep a kernel's own arguments for good)
     if (cudaMalloc((void**) &held_dev_, (n + 4) * 4) != cudaSuccess || cudaHostAlloc((void**) &held_pin_, (n + 4) * 4, cudaHostAllocPortable) != cudaSuccess ||
         cudaMalloc((void**) &route_counts_, 8 * 8) != cudaSuccess || cudaMemset(route_counts_, 0, 8 * 8) != cudaSuccess ||
-        cudaMalloc((void**) &zero_row_, (size_t) s_.n_embd * 4) != cudaSuccess || cudaMemset(zero_row_, 0, (size_t) s_.n_embd * 4) != cudaSuccess ||
+        (zero_row_ == nullptr && (cudaMalloc((void**) &zero_row_, (size_t) s_.n_embd * 4) != cudaSuccess || cudaMemset(zero_row_, 0, (size_t) s_.n_embd * 4) != cudaSuccess)) ||
         cudaMemset(held_dev_, 0xff, n * 4) != cudaSuccess || cudaEventCreateWithFlags(&held_ev_, cudaEventDisableTiming) != cudaSuccess) {
         cudaGetLastError();
         err = s_.name + ": cannot allocate the lossy routing flags' tables";
@@ -72,17 +77,6 @@ bool ExpertTier::open_route(std::string& err) {
 void ExpertTier::publish_held(cudaStream_t stream) {
     if (held_dev_ == nullptr) return;
     cudaEventSynchronize(held_ev_);   // the last publish's copies have read the staging
-    static const bool counts = std::getenv("LAB_AUTO") != nullptr;
-    if (counts && counts_pin_ == nullptr && route_counts_ != nullptr && cudaHostAlloc((void**) &counts_pin_, 64, cudaHostAllocPortable) == cudaSuccess) std::memset(counts_pin_, 0, 64);
-    if (counts_pin_ != nullptr) {
-        const unsigned long long rows = (counts_pin_[0] - counts_was_[0]) / (unsigned long long) std::max(s_.top_k, 1), quick = counts_pin_[7] - counts_was_[7];
-        if (counts_pin_[0] >= counts_was_[0] && counts_pin_[7] >= counts_was_[7] && rows > 0) {
-            const double q = 1e-6 * (double) quick / (double) rows;
-            quick_lost_ = quick_lost_ < 0.0 ? q : quick_lost_ + 0.1 * (q - quick_lost_);
-        }
-        std::memcpy(counts_was_, counts_pin_, 64);
-        cudaMemcpyAsync(counts_pin_, route_counts_, 64, cudaMemcpyDeviceToHost, stream);   // the windows until now; read at the next one's start
-    }
     // lab: whatever has landed counts from this window on. After a failure nothing does, but the table still goes out: an expert whose
     // slot was claimed has left it, and the card must not find the next one's bytes under its name.
     if (addr_dev_ != nullptr && lands_late()) land_arrived(-1);
@@ -101,8 +95,9 @@ void ExpertTier::publish_held(cudaStream_t stream) {
         }
         if (differs != 0) cudaMemcpyAsync(held_dev_, held_pin_, n * 4, cudaMemcpyHostToDevice, stream);
         if (addr_dev_ != nullptr) {
-            int32_t moved = 0;
+            int32_t moved = backing_pub_ != backing_epoch_;   // the same slots may lie elsewhere after memory was lent and taken back
             for (size_t i = 0; i < n; ++i) moved |= res[i] ^ slot_pub_[i];
+            backing_pub_ = backing_epoch_;
             if (moved != 0) {
                 for (size_t i = 0; i < n; ++i) slot_pub_[i] = res[i], addr_pin_[i] = res[i] >= 0 ? (unsigned long long) slot_ptr(res[i]) : 0ull;
                 cudaMemcpyAsync(addr_dev_, addr_pin_, n * 8, cudaMemcpyHostToDevice, stream);
@@ -134,8 +129,7 @@ void ExpertTier::publish_held(cudaStream_t stream) {
     if (care_fast_ >= 0.0f) {
         const size_t at = (size_t) n_layers_ * ne;
         std::memcpy(held_pin_ + at, &care_fast_, 4), std::memcpy(held_pin_ + at + 1, &care_slow_, 4), std::memcpy(held_pin_ + at + 2, &care_rows_, 4);
-        held_pin_[at + 3] = quick_ ? 1 : 0;
-        cudaMemcpyAsync(held_dev_ + at, held_pin_ + at, 16, cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(held_dev_ + at, held_pin_ + at, 12, cudaMemcpyHostToDevice, stream);
     }
     cudaEventRecord(held_ev_, stream);
 }
@@ -157,9 +151,6 @@ kernels::ResidentTabs ExpertTier::held_tabs(int layer) const {
     static const float wait_ram = std::getenv("LAB_WAIT_RAM") != nullptr ? (float) std::atof(std::getenv("LAB_WAIT_RAM")) : 0.f;   // lab: the same for experts in RAM
     t.wait_ram = wait_ram;
     if (!wait.empty()) t.wait = wait[std::min(wait.size() - 1, (size_t) (std::max(s_.profile_layer_lo, 0) + layer))];
-    static const bool auto_on = std::getenv("LAB_AUTO") != nullptr;
-    static const float ram_calm = std::getenv("LAB_AUTO_RAM") != nullptr ? (float) std::atof(std::getenv("LAB_AUTO_RAM")) : 0.12f;
-    if (auto_on && !wait.empty()) t.ram_calm = ram_calm, t.quick_wait = t.wait;
     if (care_fast_ >= 0.0f && held_dev_ != nullptr) t.wait = 1.0f, t.live = held_dev_ + (size_t) n_layers_ * n_expert_;
     return t;
 }

@@ -70,7 +70,7 @@ void ExpertTier::apply(const PeerMove& m) {
 // A layer's copies were claimed after its last lookup and before anything else reads its places: they land together,
 // in the order they were claimed, before its next lookup.
 void ExpertTier::land(int layer) {
-    finish_bulk();
+    if (!bulk_late_) finish_bulk();   // (lab: LAB_BULK_LATE: what has not landed counts as not there, and its place in RAM is not given away: poll_bulk, take_place)
     if (tier_failed_) return;
     if (lands_late()) return land_arrived(layer);
     issue(layer, 0);
@@ -183,7 +183,7 @@ void ExpertTier::settle(bool drain_restore) {
 
 void ExpertTier::begin_token(int n_tokens) {
     poll_bulk();   // lab
-    window_from_ = tick_ + 1;
+    window_from_ = tick_ + 1;   // lab
     if (!uses_.empty() && core::policy::use_half_life(token_, (uint64_t) n_tokens))
         for (uint16_t& u : uses_) u >>= 1;
     const int half_life = core::policy::look_half_life(s_.victim_half_life, homes_, frozen());
@@ -215,6 +215,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
     land(layer);
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
     const uint64_t now = ++tick_;
+    const float* const parts = std::exchange(parts_, nullptr);   // lab
     lk.k = k;
     if (reads_.is_open() && !direct_vram_ssd_ && !visit_reads_ && !read_misses(layer, ids, k, lk.reading, err)) return false;
     if (direct_vram_ssd_ || visit_reads_) std::fill(lk.reading, lk.reading + k, false);
@@ -224,7 +225,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         lk.experts[i] = e;
         lk.again[i] = false;
         lk.fetched[i] = false;
-        lk.dropped[i] = e == -1 && route_tail_skip_ > 0;
+        lk.dropped[i] = e == -1 && (route_tail_skip_ > 0 || s_.owns);
         if (lk.dropped[i]) {
             lk.dev[i] = lk.peer[i] = lk.host[i] = nullptr;
             continue;
@@ -235,7 +236,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         }
         const size_t idx = (size_t) layer * n_expert_ + e;
         stamp_[idx] = now;
-        if (!hot_.empty()) warm(idx, 1.0f);
+        if (!hot_.empty()) warm(idx, parts != nullptr && parts[i] < hot_from() ? 0.0f : 1.0f);
         map_.note(layer, e);
         if (!profile_looks_.empty()) ++profile_looks_[idx];
         if (!looks_.empty()) core::policy::count_look(looks_[idx]);

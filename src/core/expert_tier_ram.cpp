@@ -548,7 +548,7 @@ uint64_t ExpertTier::slot_cap(int layer, int32_t slot) const {
 std::vector<int64_t> ExpertTier::base_counts_for(int64_t per_layer, bool allow_weighted) const {
     const bool weighted = allow_weighted && !s_.layer_weights.empty() && (int) s_.layer_weights.size() == n_layers_;
     const int64_t cap = base_layer_cap_ > 0 ? std::clamp<int64_t>(base_layer_cap_, per_layer, n_expert_) : n_expert_;
-    return weighted ? core::policy::layer_slots(per_layer, s_.layer_weights, std::min<int64_t>(per_layer, s_.top_k), cap)
+    return weighted ? core::policy::layer_slots(per_layer, s_.layer_weights, std::min<int64_t>(per_layer, s_.top_k), cap, per_layer == rest_at_ ? rest_ : 0)
                     : std::vector<int64_t>((size_t) n_layers_, per_layer);
 }
 
@@ -642,6 +642,18 @@ int64_t ExpertTier::fit_tiered_slots(uint64_t free_b, uint64_t room_reserve, uin
     return lo;
 }
 
+void ExpertTier::fit_rest(int64_t per_layer, uint64_t free_b, uint64_t room_reserve, uint64_t floor_b) {   // lab: as fit_tiered_slots, by single slots
+    static const bool on = [] { const char* v = std::getenv("LAB_PLACES_REST"); return v != nullptr && std::atoi(v) != 0; }();
+    rest_at_ = -1, rest_ = 0;
+    if (!on || per_layer < 1 || per_layer >= n_expert_ || s_.layer_weights.empty() || free_b <= room_reserve + floor_b + (4ull << 20)) return;
+    const uint64_t avail = free_b - (room_reserve + floor_b) - (4ull << 20);
+    rest_at_ = per_layer;
+    for (rest_ = n_layers_ - 1; rest_ > 0 && tiered_base_bytes(per_layer) > avail; --rest_) {}
+    basalt::log::info(s_.area.c_str(), "lab: %lld places a layer and %lld more (%.0f MiB left)", (long long) per_layer, (long long) rest_, (double) (int64_t) (avail - tiered_base_bytes(per_layer)) / 1048576.0);
+}
+
+// The ext_ arena's classes mirror plan_layer_classes, but over the experts beyond the permanently pinned homes_.main:
+// ext_ is the dynamic LRU cache for [rank_off, n_expert_), so its Hall condition counts only those ranks.
 // The ext_ arena's classes mirror plan_layer_classes, but over the experts beyond the start's homes_.main: ext_ is the
 // dynamic LRU cache for [rank_off, n_expert_), so its Hall condition counts only those ranks.
 void ExpertTier::plan_ext_classes(int layer, int64_t N, std::vector<SlotClass>& out) const {

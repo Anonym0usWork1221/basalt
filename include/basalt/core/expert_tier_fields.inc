@@ -94,6 +94,7 @@ private:
     float* peer_rows_ = nullptr;            ///< the mapped rows the second cards share with the CPU pool, while open() runs
     int main_homes_ = 0;                    ///< the homes the main card can hold, while open() runs
     bool load_rank(std::string& err);
+    bool load_order(std::string& err);   // lab
     /// `n` copies in each layer, or with `base_shares` each layer's base arena share (base_n).
     bool seed_copies(int64_t n, bool base_shares = false);
     void seed_copies_enqueue(int64_t n, bool base_shares);
@@ -512,11 +513,10 @@ private:
     bool await_direct_ssd(cudaStream_t main, std::string& err);
 
     bool held(int layer, int e) const;
-    unsigned long long *counts_pin_ = nullptr, counts_was_[8] = {};   ///< lab: route_counts_ as of the last window's start
-    double quick_lost_ = -1.0; bool quick_ = true;
     int32_t* held_dev_ = nullptr;            ///< [layer * n_expert + e] 0 when a GPU holds it, else -1 (device)
     int32_t* held_pin_ = nullptr;            ///< its staging (pinned host)
     std::vector<int32_t> slot_pub_;          ///< lab: the slot (or -1) of every expert as published last
+    uint64_t backing_pub_ = ~0ull;           ///< lab: backing_epoch_ when the addresses went out last
     unsigned long long *addr_dev_ = nullptr, *addr_pin_ = nullptr; bool published_ = false;                 ///< lab: lookups go by held_pub_
     uint64_t window_from_ = 0;               ///< lab: the first stamp of the running window: what has it or a later one is in use
     std::vector<int32_t> held_pub_;          ///< what was published last

@@ -180,7 +180,8 @@ bool ExpertTier::probe_open(const Reserve& reserve, float* h_rows, uint64_t plan
     if (cap_per_layer_ >= 0) {
         p.copies = (int) std::min<int64_t>(p.copies, cap_per_layer_);
         p.main_homes = (int) std::min<int64_t>(p.main_homes, cap_per_layer_);
-    }
+    } else if (s_.expert_cache <= 0 && homes_.main == 0)
+        fit_rest(p.copies, free_b + floor_credit(p, reserve.copies), reserve.copies, p.vram_floor);   // lab
 
     // The second cards (model::PeerHooks): each owns a block of layers and holds that block's second-card homes, so every
     // layer has one. They open here, before the prompt buffers and the RAM reading below, so the RAM tier sees their host
