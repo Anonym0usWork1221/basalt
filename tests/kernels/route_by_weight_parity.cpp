@@ -17,7 +17,7 @@
 using namespace basalt::kernels;
 
 namespace {
-constexpr int kMaxExperts = 512, kCounts = 8;
+constexpr int kMaxExperts = 512, kCounts = 7;
 struct Geometry { int experts, top; };
 constexpr Geometry kGeometries[] = {{384, 6}, {512, 10}, {512, 16}};
 
@@ -30,12 +30,11 @@ int where(const std::vector<std::vector<int32_t>>& tab, int e) {   // 0 on a car
     return file ? 2 : 1;
 }
 
-struct Rule {   // what ResidentTabs carries; live: the four words on the card
-    float wait = 0.f, wait_ram = 0.f, ram_calm = -1.f, quick_wait = 0.f;
+struct Rule {   // what ResidentTabs carries; live: the three words on the card
+    float wait = 0.f, wait_ram = 0.f;
     bool live = false;
     float from[2] = {0.f, 0.f};
     uint32_t rows = 0;
-    int32_t quick = 0;
 };
 
 struct Window {
@@ -55,13 +54,12 @@ Window reference(const Window& in, const std::vector<std::vector<int32_t>>& tab,
         float sum = 0.f;
         for (int j = i - i % k; j < i - i % k + k; ++j) sum += in.w[(size_t) j];
         const int at = where(tab, in.ids[(size_t) i]), t = i / k;
-        const bool careful = r.live && t < 32 && ((r.rows >> t) & 1u) != 0, calm = r.ram_calm >= 0.f && r.live && r.quick == 0;
-        const float from = at == 0 ? 0.f : at == 1 ? (calm ? r.ram_calm : r.wait_ram) : r.live ? r.from[careful ? 1 : 0] : r.wait;
+        const bool careful = r.live && t < 32 && ((r.rows >> t) & 1u) != 0;
+        const float from = at == 0 ? 0.f : at == 1 ? r.wait_ram : r.live ? r.from[careful ? 1 : 0] : r.wait;
         part[(size_t) i] = in.w[(size_t) i] / (sum + 1e-20f);
         tail[(size_t) i] = in.w[(size_t) i] < from * sum;
         miss[(size_t) i] = from > 0.f;
         if (at != 0) out.wants[(size_t) i] = in.ids[(size_t) i];
-        if (r.quick_wait > 0.f && at == 2 && part[(size_t) i] < r.quick_wait) out.counts[7] += (unsigned long long) (part[(size_t) i] * 1e6f);
     }
     out.counts[0] = (unsigned long long) n;
     for (int i = 0; i < n; ++i) {
@@ -94,7 +92,7 @@ int main() {
     float *d_w = nullptr, *d_logits = nullptr, *d_bias = nullptr;
     unsigned long long* d_counts = nullptr;
     bool room = cudaMalloc(&d_ids, kRouteByWeightMax * 4) == cudaSuccess && cudaMalloc(&d_w, kRouteByWeightMax * 4) == cudaSuccess &&
-                cudaMalloc(&d_live, 4 * 4) == cudaSuccess && cudaMalloc(&d_counts, kCounts * 8) == cudaSuccess &&
+                cudaMalloc(&d_live, 3 * 4) == cudaSuccess && cudaMalloc(&d_counts, kCounts * 8) == cudaSuccess &&
                 cudaMalloc(&d_logits, 8 * kMaxExperts * 4) == cudaSuccess && cudaMalloc(&d_bias, kMaxExperts * 4) == cudaSuccess &&
                 cudaHostAlloc((void**) &h_wants, kRouteByWeightMax * 4, cudaHostAllocMapped) == cudaSuccess;
     for (auto& t : d_tab) room = room && cudaMalloc(&t, kMaxExperts * 4) == cudaSuccess;
@@ -123,20 +121,17 @@ int main() {
         Rule r;
         r.wait = it % 5 == 0 ? 1.f : 0.4f * unit();
         if (it % 2) r.wait_ram = 0.3f * unit();
-        if (it % 3 == 1) {   // the words on the card (LAB_WAIT_START, LAB_AUTO)
+        if (it % 3 == 1) {   // the words on the card (LAB_WAIT_START)
             r.live = true;
             r.from[0] = r.wait, r.from[1] = 0.2f * unit();
             r.rows = (uint32_t) rng();
-            r.quick = (int32_t) (rng() % 2);
-            if (it % 2) r.ram_calm = 0.2f * unit(), r.quick_wait = r.wait;
-            std::vector<int32_t> words(4);
+            std::vector<int32_t> words(3);
             std::memcpy(words.data(), r.from, 8);
             std::memcpy(&words[2], &r.rows, 4);
-            words[3] = r.quick;
             put(d_live, words);
             held.live = d_live;
         }
-        held.wait = r.live ? 1.f : r.wait, held.wait_ram = r.wait_ram, held.ram_calm = r.ram_calm, held.quick_wait = r.quick_wait;
+        held.wait = r.live ? 1.f : r.wait, held.wait_ram = r.wait_ram;
         Window in;
         const int pool = k + 2 + (int) (rng() % 60);   // few experts, so that several tokens ask for the same one
         for (int t = 0; t < tokens; ++t) {
@@ -160,15 +155,17 @@ int main() {
         entries += n, dropped += (long) want.counts[2];
     }
     // the experts the plain router would take, by rank: logits far enough apart that no rounding moves a rank
-    for (int it = 0; it < 1000; ++it) {
+    for (int it = 0; it < 2000; ++it) {
         const auto [experts, k] = kGeometries[it % 3];
-        const int tokens = 1 + (int) (rng() % 8);
+        const int tokens = 1 + (int) (rng() % 8), used = it < 1000 ? 6 : 1 + (int) (rng() % (uint32_t) k);
+        const float least = it < 1000 ? 0.f : 1.5f * unit() / (float) used, drive = it % 8 < 4 || it < 1000 ? 0.f : 0.001f + 1.5f * unit() / (float) used;
         std::vector<std::vector<int32_t>> tab;
         ResidentTabs held;
         tables(experts, tab, held);
         std::vector<float> logits, bias((size_t) experts, 0.f);
         std::vector<int32_t> want;
         const bool biased = it % 2, only_ram = it % 4 >= 2;
+        bool close = false;   // a part so near to a limit that rounding decides
         if (biased) bias[(size_t) (rng() % (uint32_t) experts)] = 100.f;   // one expert that every token takes first
         for (int t = 0; t < tokens; ++t) {
             std::vector<int> rank((size_t) experts);
@@ -178,14 +175,21 @@ int main() {
             for (int e = 0; e < experts; ++e) order[(size_t) rank[(size_t) e]] = e;
             for (int e = 0; e < experts; ++e) logits.push_back(8.f - 0.05f * (float) rank[(size_t) e]);
             std::stable_partition(order.begin(), order.end(), [&](int e) { return bias[(size_t) e] > 0.f; });
+            const auto weight = [&](int j) { return std::sqrt(std::log1p(std::exp(8. - 0.05 * rank[(size_t) order[(size_t) j]]))); };
+            double sum = 0.;
+            for (int j = 0; j < used; ++j) sum += weight(j);
             for (int j = 0; j < k; ++j) {
                 const int e = order[(size_t) j], at = where(tab, e);
-                want.push_back(at == 0 || (only_ram && at != 1) ? -1 : e);
+                const double part = weight(j) / sum;
+                close = close || std::fabs(part - least) < 1e-5 || std::fabs(part - drive) < 1e-5;
+                if (drive > 0.f && at == 2) want.push_back(j < used && part >= drive ? e | kWantFromDrive : -1);
+                else want.push_back(at == 0 || (only_ram && at != 1) || part < least ? -1 : e);
             }
         }
+        if (close) continue;
         put(d_logits, logits), put(d_bias, bias);
         std::fill_n(h_wants, kRouteByWeightMax, -7);
-        route_wants(d_logits, biased ? d_bias : nullptr, held, tokens, experts, k, h_wants, nullptr, only_ram);
+        route_wants(d_logits, biased ? d_bias : nullptr, held, tokens, experts, k, h_wants, nullptr, only_ram, least, used, drive);
         cudaDeviceSynchronize();
         bad += !std::equal(want.begin(), want.end(), h_wants);
         wished += std::count_if(want.begin(), want.end(), [](int32_t e) { return e >= 0; });

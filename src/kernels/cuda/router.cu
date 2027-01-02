@@ -21,6 +21,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "basalt/kernels/router.hpp"
+#include "route_tail_stage.cuh"
 
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/throw.hpp"
@@ -30,6 +31,8 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <cstdlib>
+#include <stdexcept>
 #include <type_traits>
 
 namespace basalt::kernels {
@@ -536,12 +539,13 @@ void router_logits_impl(const float* x, const W* gate, int n_tokens, const Route
             continue;
         }
         if constexpr (std::is_same_v<W, uint16_t>) {
-            if (a.n_embd == 5120 && nt >= 2 && nt <= 5 && a.n_expert % 4 == 0) {
+            if (a.n_embd == 5120 && nt <= 5 && a.n_expert % 4 == 0) {   // (lab: one token as well)
                 const auto go = [&]<int NT>() {
                     launch_pdl(router_logits_5120_bf16_stream_kernel<4, NT>, dim3(a.n_expert / 4), dim3(kLogitThreads), 0, st,
                                x + (size_t) t0 * a.n_embd, gate, a.n_expert, logits + (size_t) t0 * a.n_expert);
                 };
                 switch (nt) {
+                    case 1: go.template operator()<1>(); break;
                     case 2: go.template operator()<2>(); break;
                     case 3: go.template operator()<3>(); break;
                     case 4: go.template operator()<4>(); break;
@@ -698,6 +702,46 @@ void router_select_latent(const float* logits, const float* bias, int nt, float 
 
 bool router_select_latent_rows(int rows) {
     return (rows >= 1 && rows <= 4) || rows == 6 || rows == 8 || rows == 12 || rows == 16 || rows == 32;
+}
+
+namespace {
+__global__ void route_decide_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int n_expert, int k, float scale, int gate, int n_tokens, const RouteDecide d, const ResidentTabs held) {
+    __shared__ union {
+        SelectScratch sel;
+        TailScratch<kRouteDecideMax> tail;
+    } sh;
+    __shared__ int s_last;
+    const int t = (int) blockIdx.x, tid = (int) threadIdx.x, n = n_tokens * k;
+    router_select_token<false>(logits + (size_t) t * n_expert, bias, n_expert, k, scale, gate, d.ids + (size_t) t * k, d.w + (size_t) t * k, sh.sel, held, 0.f);
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        s_last = (int) atomicAdd(d.turn, 1u) + 1 == n_tokens;
+        if (s_last) *d.turn = 0;
+        __threadfence();
+    }
+    __syncthreads();
+    if (!s_last) return;
+    if (tid < n) {
+        const int32_t e = *(const volatile int32_t*) (d.ids + tid);
+        sh.tail.ids[tid] = d.rank >= 0 && e >= 0 && ((d.layer + e) & 1) != d.rank ? -1 : e;
+        sh.tail.w[tid] = *(const volatile float*) (d.w + tid);
+    }
+    __syncthreads();
+    route_tail_stage(sh.tail, held, n, k, d.tail_rank, n_expert, d.counts, d.wants);
+    __syncthreads();
+    if (tid >= n) return;
+    d.ids[tid] = sh.tail.ids[tid], d.w[tid] = sh.tail.w[tid];
+    if (d.to_w != nullptr) d.to_w[tid] = sh.tail.w[tid];
+    __threadfence_system();
+    if (d.to_ids != nullptr) d.to_ids[tid] = sh.tail.ids[tid];
+}
+}  // namespace
+
+void route_decide(const float* logits, const float* bias, int n_tokens, const RouterArgs& a, const RouteDecide& d, void* stream) {
+    if (n_tokens < 1 || n_tokens * a.k > kRouteDecideMax || a.n_expert < a.k || a.n_expert > kMaxExpert || a.k > 16 || a.prior > 0.0f || d.turn == nullptr || d.tail_rank < 1)
+        throw std::invalid_argument("route_decide: unsupported geometry");
+    route_decide_kernel<<<n_tokens, (a.n_expert + 31) & ~31, 0, (cudaStream_t) stream>>>(logits, bias, a.n_expert, a.k, a.weight_scale, (int) a.gate, n_tokens, d, a.held);
 }
 
 void router_select(const float* logits, const float* bias, int n_tokens, const RouterArgs& a, int32_t* ids, float* weights,

@@ -140,13 +140,10 @@ __global__ void __launch_bounds__(kRouteByWeightMax) route_by_weight_kernel(int3
         s_ids[tid] = e;
         const int at = e >= 0 && e < n_expert ? held.where(e) : 0;
         const bool careful = held.live != nullptr && tid / k < 32 && (((uint32_t) held.live[2] >> (tid / k)) & 1u);
-        const bool calm = held.ram_calm >= 0.f && held.live != nullptr && held.live[3] == 0;   // LAB_AUTO
-        const float from = at == 0 ? 0.f : at == 1 ? (calm ? held.ram_calm : held.wait_ram) : held.live != nullptr ? __int_as_float(held.live[careful ? 1 : 0]) : held.wait;
+        const float from = at == 0 ? 0.f : at == 1 ? held.wait_ram : held.live != nullptr ? __int_as_float(held.live[careful ? 1 : 0]) : held.wait;
         for (int j = tid - tid % k, m = j + k; j < m; ++j) sum += w[j];
         s_tail[tid] = w[tid] < from * sum;
         miss = from > 0.f;
-        if (held.quick_wait > 0.f && counts != nullptr && at == 2 && w[tid] / (sum + 1e-20f) < held.quick_wait)
-            atomicAdd(&counts[7], (unsigned long long) (w[tid] / (sum + 1e-20f) * 1e6f));
         if (wants != nullptr) wants[tid] = at != 0 ? e : -1;
     }
     __syncthreads();
@@ -166,21 +163,33 @@ __global__ void __launch_bounds__(kRouteByWeightMax) route_by_weight_kernel(int3
 
 // lab: one block a token, one thread an expert.
 __global__ void __launch_bounds__(512) route_wants_kernel(const float* __restrict__ logits, const float* __restrict__ bias, ResidentTabs held,
-                                                          int n_expert, int k, int32_t* __restrict__ out, bool only_ram) {
+                                                          int n_expert, int k, int32_t* __restrict__ out, bool only_ram, float least, int used, float drive) {
     __shared__ float s_b[512];
+    __shared__ float s_q[16];
     const int e = threadIdx.x, t = blockIdx.x;
-    float b = -INFINITY;
+    float b = -INFINITY, q = 0.f;
     if (e < n_expert) {
         const float x = logits[(size_t) t * n_expert + e], sp = x > 20.f ? x : logf(1.f + expf(x));
-        b = sqrtf(sp) + (bias != nullptr ? bias[e] : 0.f);
+        q = sqrtf(sp);
+        b = q + (bias != nullptr ? bias[e] : 0.f);
         if (isnan(b)) b = -INFINITY;
     }
     s_b[e] = b;
+    if (e < 16) s_q[e] = 0.f;
     __syncthreads();
-    if (e >= n_expert) return;
-    int rank = 0;
-    for (int j = 0; j < n_expert && rank < k; ++j) rank += s_b[j] > b || (s_b[j] == b && j < e);
-    if (rank < k) out[t * k + rank] = held.where(e) == 0 || (only_ram && held.where(e) != 1) ? -1 : e;
+    int rank = k;
+    if (e < n_expert) {
+        rank = 0;
+        for (int j = 0; j < n_expert && rank < k; ++j) rank += s_b[j] > b || (s_b[j] == b && j < e);
+        if (rank < used && rank < 16) s_q[rank] = q;
+    }
+    __syncthreads();
+    if (rank >= k) return;
+    float sum = 0.f;   // the weights are the chosen ones' parts of their sum
+    for (int j = 0; j < used && j < 16; ++j) sum += s_q[j];
+    const int at = held.where(e);
+    if (drive > 0.f && at != 0 && at != 1) out[t * k + rank] = rank < used && q >= drive * sum ? e | kWantFromDrive : -1;
+    else out[t * k + rank] = at == 0 || (only_ram && at != 1) || q < least * sum ? -1 : e;
 }
 
 // (a failed launch must not run on with a window half routed)
@@ -200,9 +209,9 @@ void route_by_weight(int32_t* ids, float* weights, const ResidentTabs& held, int
 }
 
 void route_wants(const float* logits, const float* bias, const ResidentTabs& held, int n_tokens, int n_expert, int k, int32_t* out,
-                 void* stream, bool only_ram) {
+                 void* stream, bool only_ram, float least, int used, float drive) {
     if (n_tokens < 1 || n_expert < k || n_expert > 512) return;
-    route_wants_kernel<<<n_tokens, (n_expert + 31) / 32 * 32, 0, (cudaStream_t) stream>>>(logits, bias, held, n_expert, k, out, only_ram);
+    route_wants_kernel<<<n_tokens, (n_expert + 31) / 32 * 32, 0, (cudaStream_t) stream>>>(logits, bias, held, n_expert, k, out, only_ram, least, used, drive);
     launched("route_wants");
 }
 

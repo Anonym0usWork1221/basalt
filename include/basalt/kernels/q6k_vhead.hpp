@@ -28,5 +28,14 @@ bool q6k_vhead_supported(int n_in, int n_out, int ncols);
 /// approximate (no rescoring); at `ncols` or more nothing is scored and `y` is left as it was.
 void q6k_vhead(const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
                void* scratch, void* stream, const int* col_from = nullptr);
+/// lab: the second stage alone, for inputs close to those of the last q6k_vhead on this scratch (same `y`, as many columns or more): the rows that stood out there are scored exactly for the new inputs, the others keep their logits.
+void q6k_vrescore(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* scratch, void* stream);
+/// lab: the first stage for a part of a table, which two cards divide: the approximate logits of the n_out rows `proxy` holds go to y[j * stride + r], or with `half_out` (mapped host memory) as fp16 to
+/// half_out[j * stride + r] instead (a store at a time, while the scan runs). At most 8 columns. What q6k_vrescore's thresholds are made of stays in `scratch` until q6k_vjoin.
+void q6k_vscan(const void* proxy, const void* x_q8_1, float* y, uint16_t* half_out, int n_in, int n_out, int ncols, int stride, void* scratch, void* stream);
+/// ... behind it: with `give` (mapped host memory, q6k_vmaxima_bytes) this card's maxima go there; else the thresholds are made of its own and `other`'s (may be null), so that the rows q6k_vrescore takes are
+/// those within the margin of the 64th largest of the whole table.
+size_t q6k_vmaxima_bytes(int ncols);
+void q6k_vjoin(void* scratch, int ncols, const void* other, void* give, void* stream);
 
 }  // namespace basalt::kernels

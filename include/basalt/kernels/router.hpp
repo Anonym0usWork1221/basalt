@@ -61,4 +61,20 @@ bool router_select_latent_rows(int rows);
 void router_select(const float* logits, const float* bias, int n_tokens, const RouterArgs& a, int32_t* ids, float* weights,
                    void* stream);
 
+/// lab: LAB_TENSOR: in one launch what router_select, the card's own experts alone (rank 0 or 1 takes those with (layer + expert) & 1 == rank; -1: all), route_tail_skip and the copy to the host do one after the other, with their
+/// bits. A block a token chooses; the last one to finish decides over all of them.
+struct RouteDecide {
+    int32_t* ids = nullptr;   ///< device [n_tokens * k]
+    float* w = nullptr;
+    int layer = 0, rank = -1;
+    int tail_rank = 0;        ///< route_tail_skip's
+    unsigned long long* counts = nullptr;
+    int32_t* wants = nullptr;    ///< mapped
+    int32_t* to_ids = nullptr;   ///< mapped: written last
+    float* to_w = nullptr;
+    uint32_t* turn = nullptr;    ///< device, 0 between two launches
+};
+constexpr int kRouteDecideMax = 64;   ///< entries
+void route_decide(const float* logits, const float* bias, int n_tokens, const RouterArgs& a, const RouteDecide& d, void* stream);
+
 }  // namespace basalt::kernels
