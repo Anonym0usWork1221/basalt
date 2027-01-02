@@ -12,6 +12,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
     if (model::Result t; tree_window(r, t)) return t;
     std::string err;
+    cells_valid_ = std::min(cells_valid_, r.pos);
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     const int cap = m_.verify_rows();
     for (int t0 = 0; t0 < r.n_tokens; t0 += cap) {
@@ -24,6 +25,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         if (!forward(r.tokens + t0, n, r.pos + t0, head, err, nullptr, false, left > t0 ? left - t0 : 0))
             return {model::Status::Error, "museglimmer: " + err};
         draft_commit(x_->draft.dacc, n, r.pos + t0, stream_);
+        cells_valid_ = r.pos + t0 + n;
         for (int i = 0; i < n; ++i) hist_.push_back(r.tokens[t0 + i]);
         head_rows_ = head;
         head_logits_ = window_logits(head);
@@ -146,6 +148,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     lay_tree(ds_->tree_h, N, r.pos, 0, pos);
     std::string err;
     window_words(words_needed(r), N);
+    cells_valid_ = std::min(cells_valid_, r.pos);
     if (!forward(ds_->tree_h->tokens, N, r.pos, N, err, pos, true)) return failed(err);
     head_rows_ = N;
     head_logits_ = logits_;
@@ -161,6 +164,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     if (!cards_met()) return no_pick("the cards' exchange", {});
     const int L = keep_path(r, N, pick_h_, path, stream_);
     if (L == 0) return failed("a card's stream failed");
+    cells_valid_ = r.pos + L;
     float* dacc = x_->draft.dacc;
     for (int k = 1; k < L; ++k)
         if (path[k] != k)
@@ -187,7 +191,10 @@ bool Session::settle_trees(const model::BatchView& v) {
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
         int32_t path[kTreeNodes];
         int L = sg.rows;
-        if (s.seg_nodes_ > 0 && (L = s.keep_path(v.reqs[i], s.seg_nodes_, s.seg_picks_, path, v.stream)) == 0) return false;
+        if (s.seg_nodes_ > 0) {
+            if ((L = s.keep_path(v.reqs[i], s.seg_nodes_, s.seg_picks_, path, v.stream)) == 0) return false;
+            s.cells_valid_ = v.reqs[i].pos + L;
+        }
         for (int k = 0; k < L; ++k, ++n) {
             const int from = sg.row0 + (s.seg_nodes_ > 0 ? path[k] : k);
             if (from != n)
@@ -220,6 +227,7 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
         err = b.message;
         return false;
     }
+    cells_valid_ = std::min(cells_valid_, r.pos);
     return true;
 }
 
@@ -386,9 +394,10 @@ void Session::batch_take(const model::BatchView& v, int i) {
     const float* blog = lead->active_blog_ ? lead->active_blog_ : sh_->blog;
     const int h = v.head[i];
     const int64_t V = g_.n_vocab;
-    if (seg_nodes_ == 0) {   // (a tree's kept path: keep_path)
+    if (seg_nodes_ == 0) {   // (a tree's kept path: settle_trees)
         hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
         hist_.insert(hist_.end(), r.tokens, r.tokens + r.n_tokens);
+        cells_valid_ = r.pos + r.n_tokens;
     }
     if (ds_) {
         if (no_context(v)) draft_reset(r.pos + r.n_tokens);   // a rewind can put these missing rows inside the old ring

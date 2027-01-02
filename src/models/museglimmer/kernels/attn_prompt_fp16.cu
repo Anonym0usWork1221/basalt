@@ -2,6 +2,8 @@
 // fp16 caches. Int8 ones run on attn_prompt.cu itself; prompt_attention (kernels.hpp) is the one place that chooses.
 // It branched from attn_prompt.cu at main 84d2c9d37, the state before #4528 (cc4911507), which is about int8 cells alone. What main
 // has changed there since, to see whether it belongs here too: git diff 84d2c9d37 HEAD -- src/models/museglimmer/kernels/attn_prompt.cu
+// Main sums its global layers in fp16 as well since #5116 (711e0c5c4), a score 32 dims at a time; here it is 16 (kScoreSteps), in
+// every layer.
 //
 // A prompt chunk's attention on the fp16 tensor cores, flash style, the
 // warps specialized: a producer stages each tile of keys and values with tensor copies (cp.async.bulk.tensor, a tile's

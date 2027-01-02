@@ -153,11 +153,101 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
 model::Result Session::running_restored(int64_t pos, const uint8_t*) {
     keep_before(pos);
     mirrored_ = 0;
+    cells_valid_ = std::min(cells_valid_, std::max<int64_t>(pos, 0));
     if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
     const bool was_stale = stale_;
     stale_ = false;
     if (was_stale) draft_reset(pos);
     else if (ds_) note_rewind(*ds_, pos);   // restore_cells already reset a parked or swapped slot
+    return {};
+}
+
+bool Session::cells_plan(const Session& from, int64_t positions, core::CellCopyPlan& plan) const {
+    if (&from == this || &from.m_ != &m_ || from.stale_ || positions < 0 || positions > m_.context() ||
+        positions > from.cells_valid_ || caches_.size() != from.caches_.size() ||
+        pooled_.size() != from.pooled_.size() || pooled_.size() != (size_t) m_.cards())
+        return false;
+    for (int c = 0; c < m_.cards(); ++c) {
+        if (!pooled_[(size_t) c].usable() || !from.pooled_[(size_t) c].usable()) return false;
+        if (!from.pooled_[(size_t) c].empty() && positions > from.pooled_[(size_t) c].backed()) return false;
+    }
+    const auto card_stream = [](const Session& s, int c) -> cudaStream_t {
+        if (c == 0) return s.stream_;
+        if (s.sh_ && s.sh_->tensor) return s.sh_->tensor->stream1;
+        return s.sh_ && s.sh_->split && (size_t) c < s.sh_->split->cards.size()
+            ? s.sh_->split->cards[(size_t) c].stream
+            : nullptr;
+    };
+    plan.add_stream(m_.device_of(0), stream_);
+    plan.add_stream(m_.device_of(0), from.stream_);
+    for (const Session* owner : {this, &from}) {
+        if (!owner->sh_) continue;
+        if (cudaStream_t bs = owner->sh_->prompt.beside_stream()) plan.add_stream(m_.device_of(0), bs);
+        if (!owner->sh_->split) continue;
+        const SplitShared& sp = *owner->sh_->split;
+        if (sp.stage0_stream) plan.add_stream(m_.device_of(0), sp.stage0_stream);
+        if (sp.head_stream) plan.add_stream(m_.device_of(0), sp.head_stream);
+        for (int c = 1; c < m_.cut().cards(); ++c)
+            if ((size_t) c < sp.cards.size() && sp.cards[(size_t) c].stream)
+                plan.add_stream(m_.device_of(c), sp.cards[(size_t) c].stream);
+    }
+    std::string err;
+    if (m_.tensor()) {   // each card has half of every cell, and a position's of all global layers lie side by side: one run a card
+        size_t l = 0;
+        while (g_.swa[l]) ++l;
+        for (int c = 0; c < m_.cards(); ++c) {
+            const SegKv& a = (c ? tensor_caches_ : caches_)[l];
+            const SegKv& b = (c ? from.tensor_caches_ : from.caches_)[l];
+            if (a.cs <= 0 || a.cs != b.cs || a.cap != b.cap || positions > a.cap) return false;
+            plan.contiguous(a.k, b.k, (size_t) (positions * a.cs), m_.device_of(c), card_stream(*this, c), card_stream(from, c));
+        }
+        return plan.valid(err);
+    }
+    const size_t row = cell_bytes();
+    for (int l = 0; l < g_.n_layers; ++l) {
+        const SegKv& a = caches_[(size_t) l];
+        const SegKv& b = from.caches_[(size_t) l];
+        if (a.cap != b.cap || a.cs != b.cs || a.vcs != b.vcs) return false;
+        if (g_.swa[(size_t) l]) continue;   // window cells are restored from the checkpoint's rings
+        if (positions > a.cap) return false;
+        const int c = m_.card_of(l);
+        const int dev = m_.device_of(c);
+        const cudaStream_t to_s = card_stream(*this, c), from_s = card_stream(from, c);
+        if (!to_s || !from_s) return false;
+        plan.rows(a.k, b.k, row, positions, a.cs, b.cs, dev, to_s, from_s);
+        plan.rows(a.v, b.v, row, positions, a.vcs, b.vcs, dev, to_s, from_s);
+    }
+    return plan.valid(err);
+}
+
+bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
+    const auto* src = dynamic_cast<const Session*>(&from);
+    core::CellCopyPlan plan;
+    return src != nullptr && cells_plan(*src, positions, plan);
+}
+
+model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
+    const auto* src = dynamic_cast<const Session*>(&from);
+    core::CellCopyPlan plan;
+    if (src == nullptr || !cells_plan(*src, positions, plan))
+        return {model::Status::Refused, "museglimmer: incompatible positional caches"};
+    std::string err;
+    if (!plan.drain(err) || !tensor_sync()) {
+        cells_valid_ = 0;
+        stale_ = true;
+        return {model::Status::Error, "museglimmer: " + err};
+    }
+    if (model::Result b = kv_back(positions); !b.ok()) return b;
+    keep_before(0);
+    mirrored_ = 0;
+    cells_valid_ = 0;
+    draft_reset(positions);
+    if (!plan.copy(err)) {
+        stale_ = true;
+        return {model::Status::Error, "museglimmer: " + err};
+    }
+    stale_ = false;
+    cells_valid_ = positions;
     return {};
 }
 
@@ -294,6 +384,7 @@ bool Session::tensor_cells(Image& kv, int64_t positions) {
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     keep_before(0);
     mirrored_ = 0;
+    cells_valid_ = 0;
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "museglimmer: positions past the context"};
     if (model::Result b = kv_back(positions); !b.ok()) return b;
     if (cudaStreamSynchronize(stream_) != cudaSuccess)
@@ -323,47 +414,10 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
         ++i;
     }
     if (m_.tensor() && !tensor_cells<false>(kv, positions)) return {model::Status::Error, "museglimmer: writing a cache back failed"};
+    cells_valid_ = positions;
     if (reuses_restored_cells()) {
         restored_image_ = reinterpret_cast<uintptr_t>(kv.data());
         restored_tokens_ = positions;
-    }
-    return {};
-}
-
-bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
-    const auto* f = dynamic_cast<const Session*>(&from);
-    return f && f != this && &f->m_ == &m_ && copies_cells() && !f->stale_ && positions >= 0 && positions <= m_.context() &&
-           std::all_of(f->pooled_.begin(), f->pooled_.end(), [&](const core::PooledKv& p) { return positions <= p.backed(); });
-}
-
-// Each card copies its own part: a position's cells of all its global layers lie side by side, so a beginning is one run from
-// the first of them on (a run a layer and half where the cells lie in host memory, each layer's alone there).
-model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
-    keep_before(0);
-    if (!can_copy_cells_from(from, positions)) return {model::Status::Error, "museglimmer: that slot has no such cells"};
-    auto& f = static_cast<Session&>(from);
-    if (model::Result b = kv_back(positions); !b.ok()) return b;
-    for (Session* s : {this, &f})
-        if (cudaStreamSynchronize(s->stream_) != cudaSuccess || !s->split_sync() || !s->tensor_sync())
-            return {model::Status::Error, "museglimmer: a card's stream failed"};
-    draft_reset(positions);
-    for (int card = 0; card < m_.cards() && positions > 0; ++card) {
-        const core::OnDevice on(m_.device_of(card));
-        const bool half = m_.tensor() && card == 1;
-        const std::vector<SegKv>&to = half ? tensor_caches_ : caches_, &at = half ? f.tensor_caches_ : f.caches_;
-        const cudaStream_t st = card == 0 ? stream_ : half ? sh_->tensor->stream1 : sh_->split->cards[(size_t) card].stream;
-        const auto copy = [&](void* dst, const void* src, int64_t cs) {
-            return cudaMemcpyAsync(dst, src, (size_t) (positions * cs), cudaMemcpyDefault, st) == cudaSuccess;
-        };
-        const int l1 = m_.tensor() ? g_.n_layers : m_.cut().end(card);
-        bool ok = true;
-        for (int l = m_.tensor() ? 0 : m_.cut().begin(card); l < l1 && ok; ++l) {
-            if (g_.swa[(size_t) l]) continue;
-            const SegKv &d = to[(size_t) l], &s = at[(size_t) l];
-            ok = d.cs > 0 && d.cs == s.cs && copy(d.k, s.k, d.cs) && (!m_.kv_host_vmm() || copy(d.v, s.v, d.cs));
-            if (!m_.kv_host_vmm()) break;
-        }
-        if (cudaStreamSynchronize(st) != cudaSuccess || !ok) return {model::Status::Error, "museglimmer: copying another slot's cells failed"};
     }
     return {};
 }
@@ -406,6 +460,7 @@ void Session::evict_graphs(uint64_t keep_bucket) {
 void Session::kv_trim(int64_t positions) {
     keep_before(positions);
     mirrored_ = std::clamp<int64_t>(positions, 0, mirrored_);
+    cells_valid_ = std::min(cells_valid_, std::max<int64_t>(positions, 0));
     nocapture_.clear();   // each request may find the memory for a graph that an earlier one did not
     if (positions <= 0) {
         cudaStreamSynchronize(stream_);

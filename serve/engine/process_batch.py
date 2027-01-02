@@ -251,7 +251,6 @@ class EngineBatch:
         place = self.admission.arrive()   # this request's place in the line for KV room
         solo_again = 0
         whole, passed, passing = 0, 0, 0   # tokens this request had to read, of the reads that passed it, of the one passing now
-        self._tl.passed = 0                # the reads that pass it while it waits for the control lines, less what it has read itself
         # _start clears batch while loading. Keep the request's counters through a restart or a
         # close on another thread, without looking them up again on the thread doing the cleanup.
         last0 = self.last
@@ -436,6 +435,7 @@ class EngineBatch:
                                     if holding:
                                         # never wait for a slot holding the control lines: a read that gave way
                                         # waits in its slot for them, and only its end frees that slot
+                                        self._count_back()
                                         self.admitting = max(0, getattr(self, "admitting", 0) - 1)
                                         self.ctl.release()
                                         holding = False
@@ -487,8 +487,7 @@ class EngineBatch:
                             # PP/PL and DONE prompt_ms share a clock, rounded to different precisions.
                             elapsed = max(runs.state.read_ms, pp.get("ms", 0))
                             yielded_read = (runs.first[0] if runs.first else pp.get("cache", 0), reached, elapsed)
-                            read = max(0, whole - to_read())    # it is passed for its whole length, not for what is left
-                            self._tl.passed = passed - read
+                            passed += max(passing, self.PASS_MIN)
                             self._release_control()
                             holding = False
                             with self.slot_cv:
@@ -496,7 +495,6 @@ class EngineBatch:
                             ok = yield from take_control(after_epoch=ctl_epoch)
                             if not ok:
                                 return
-                            passed = max(passed + max(passing, self.PASS_MIN), self._tl.passed + read)
                             holding, born = True, self.gen
                             attach(match=slot_gen != born)
                             if slot_gen != born:                # engine restarted while waiting: re-pick on new gen
@@ -517,7 +515,9 @@ class EngineBatch:
                             # Include it in the first admission without delaying a lone request.
                             incoming = (not out and self.info.get("continuous") and self.batch > 1
                                         and self.prompt_lock.locked() and sum(self.slot_busy) == 1)
-                            more = " more=1" if self.waiting or incoming else ""
+                            # A read that gave way does not count: this request's first token comes before its rest.
+                            coming = self.waiting > sum(1 for e in self.wait_lens if e[1])
+                            more = " more=1" if coming or incoming else ""
                         head = (f"BGENI {slot} {left}{gen_keys()}{more} {embeddings}" if embeddings
                                 else f"BGEN {slot} {left}{gen_keys()}{more}")
                         self._start_read(yielded_read if not out else None)
@@ -531,7 +531,6 @@ class EngineBatch:
                             stamps["admitted"] = time.time()
                         reading = to_read()
                         whole = max(whole, reading)
-                        self._note_passing(reading)
                         self._hold(slot, 0)                     # admission overwrites the slot
                         phase = "admit"
                         self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None

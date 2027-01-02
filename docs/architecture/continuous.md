@@ -75,21 +75,25 @@ newest-first preemption with preempted requests resuming before new ones) with f
   request with at most half as much to read as the read has left. A waiting prompt counts with the tokens it still has to
   read: the server asks the engine what an idle slot or a conversation in RAM or on disk holds of it (`LEFT`), also between
   two chunks of a read, and counts it in full until the answer comes. A read gives way until the reads that passed it, each
-  counted as at least 2048 tokens, add up to its own length, and not in its last two chunks. A prompt that still waits for
-  its read is passed by the same rule: once the reads that passed it add up to its own length it goes next, so requests that
-  keep coming cannot hold it back for good. With several long prompts in line only the oldest one counts, so the short ones
-  between two of them get as much. Longer requests wait for a read that gave way to finish, leaving free slots available to
-  shorter requests.
+  counted as at least 2048 tokens, add up to its own length, and not in its last two chunks. Longer requests wait for a
+  read that gave way to finish, leaving free slots available to shorter requests.
+  Short requests that keep coming do not hold up a longer one for ever: those that came after it pass it until their
+  tokens, at least 2048 each, add up to its own length, or to 2048 when its read gave way; then it is next. Each counts
+  only when it gets a slot, and for only one of those it passes: the oldest of the shortest, up to twice the length of the
+  shortest one, without those that wait for a read that gave way. A read that gave way counts those that came after its
+  request, not after its last chunk, and requests of about one length go in the order they came.
   When the pool cannot hold the shorter request beside it, the read keeps the cells of the part it read and backs the rest
   again when it goes on; with no slot running that part too can leave VRAM, as an idle conversation does.
   When its request ends before the read goes on (the client left), the part read stays in the slot as an idle
   conversation, which the KV pool and `--conversation-idle-seconds` can move out like any other.
-- **Slots that wait for their chat.** A reply of several passes (the server closed its thinking) keeps its slot between them.
+- **Slots that wait for their chat.** A reply of several passes (the server closed its thinking) keeps its slot between
+  them, and its next pass is read before everything that waits.
   After a complete reply the slot is free, but for 1.5 seconds only the next turn of its chat may take it: an agent's tool is
   often done sooner than the conversation could leave the slot and come back, which holds up every slot. The server knows the
   next turn by its prompt, which begins with the text of the last one, else by the engine's match of the slot's latest turn.
   It counts how many chats are back in time, those whose reply called a tool by themselves: while fewer than half are, or as
-  long as no chat came back after a reply without a call, one slot in four waits. A chat that has had its slot for 15 seconds while others wait for one gives it up when its turn ends.
+  long as no chat came back after a reply without a call, one slot in four waits. A chat that has had its slot for 15 seconds
+  while others wait for one gives it up when its turn ends.
   When no slot runs, a free one waits for nobody.
 
 Swap preemption stands in for vLLM's recompute: the tokens are the same and nothing is read again.
@@ -169,10 +173,10 @@ A step holds two classes of rows, and each class keeps one arithmetic whatever t
 - **Decode rows** run the window path (`decode_window`, `decode_batch`): row-invariant products, per-segment attention and
   recurrences.
 
-A kernel never picks its arithmetic by row count when that would change a row's bits: the dense stack's routed experts run
-grouped FP4 products for prompt rows and W4A16 tensor-core products for decode rows at any count. Gemma 4 reads a prompt in
-pieces of the grid in one call or one call a piece: a piece of a decode window's rows (16) runs decode windows, a longer one
-the prompt path.
+A kernel never picks its arithmetic by row count when that would change a row's bits: the dense stack's routed experts
+run grouped FP4 products for prompt rows and W4A16 tensor-core products for decode rows at any count. Gemma 4 reads a
+prompt in pieces of the grid in one call or one call a piece: a piece that ends within its chunk's first 16 rows runs
+decode windows, one that reaches past them the prompt path.
 
 ## Reading beside decode windows
 
@@ -215,6 +219,13 @@ Qwen4-35B-A3B compute a chunk of fewer than 2048 rows on another expert path, wi
 change the read's bits. They only advertise the alone grid on one card when the current residency table and verifier
 hold every expert, and the prompt can keep its buffers in its own memory. A partial-residency or loaned read retains its
 one-part behavior.
+
+On an integrated GPU, a fully resident cold text request starting at position zero can give way after a
+full 4,096, 8,192 or 16,384-token chunk. A shorter tail stays with its neighbor. The engine checks the
+balanced chunks of the final part on both grids. If either could cross the streaming or fused NVFP4
+cutoff, or enter the short-read windows, it keeps the 65,536-token grid and 16,384-token minimum.
+Other chunk widths, restored prefixes and media requests keep that grid as well. A restored prefix
+can shift a cut into an attention tile and change the next token.
 
 A model whose cost a row is not smooth in a window's rows has its rounds shaped by what they measured (`measured_rounds`,
 `batch_plan.hpp`); every other model keeps one group up to its row limit and drafts every round. When the model also reports

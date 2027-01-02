@@ -1,6 +1,7 @@
 """The engine's slots: releasing one when its request is done, the batch's bookkeeping, holds, and picking a slot."""
 from __future__ import annotations
 
+import itertools
 import queue
 import threading
 import time
@@ -287,7 +288,8 @@ class EngineSlots:
     KEEP_S = 2.0         # a slot waits this long for the next pass of a reply that goes on
     NEXT_TURN_S = 1.5    # ... and this long for the next turn of its chat, where that is worth it (_turn_pays),
     TURNS_S = 15.0       # until the chat had the slot for so long while others wait for one
-    PASS_MIN = 2048   # a prompt waits or gives way until the reads that passed it, each at least this long, add up to its own
+    PASS_MIN = 2048   # a prompt read may give way until the reads that passed it, each at least this long, add up to its own
+    WAIT_MIN = 2048   # what a request that passes a waiting one counts at least (_count_passed)
 
     def _ask_left(self, held: dict, size: int, adapter: str | None) -> None:
         """Ask the engine what it holds of a prompt (LEFT). It answers between two chunks of a read; until then the prompt
@@ -326,16 +328,28 @@ class EngineSlots:
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None, asked=None):
         """Wait for the control lines, yielding None heartbeats; False when cancelled. `plen`: the tokens left to read, the
         whole prompt while the engine has not answered (`asked`, its key in held_tokens). `after_epoch`: this read gave way.
-        Requests under half its length pass it until they have read as much as it had to (_note_passing); longer ones wait for a
-        read that gave way, so long reads do not take turns."""
-        entry = [plen, int(after_epoch is not None), asked, plen, getattr(self._tl, "passed", 0), getattr(self._tl, "back", False)]
+        Requests of at most half its length pass it until those that came after it add up to its own length (to PASS_MIN when its
+        read gave way); then it is next. Longer ones wait for it, so long reads do not take turns, and those of about one length
+        go in the order they came. The next pass of a reply under way goes before all of them: its slot waits for it, and half an
+        answer is out."""
+        if after_epoch is None or not hasattr(self._tl, "came"):        # (a read that gave way came when it first asked)
+            self._tl.came = time.monotonic()
+        # after the whole length: the tokens that passed it (_count_passed), whether it is such a pass, when it came
+        entry = [max(1, plen), int(after_epoch is not None), asked, plen, 0, getattr(self._tl, "back", False), self._tl.came]
 
-        def shorter() -> bool:      # a much shorter request waits and may pass (slot_cv held)
-            return self._overdue() is not entry and any(e is not entry and e[0] * 2 <= entry[0] for e in self.wait_lens)
+        def due(e) -> bool:         # enough has passed it, and no read that gave way goes before it (slot_cv held)
+            return e[4] >= self.PASS_MIN if e[1] else e[4] >= e[0] and not self._behind_read(e[0])
 
-        def gave_way() -> bool:     # a request this one may not pass waits (slot_cv held)
-            first = self._overdue()
-            return first is not entry if first is not None else not entry[1] and self._behind_read(entry[0])
+        def shorter() -> bool:      # a much shorter request waits, or one that is next (slot_cv held)
+            return any(e is not entry and (e[0] * 2 <= entry[0] or due(e)) for e in self.wait_lens)
+
+        def gave_way() -> bool:     # a read this request may not pass waits (slot_cv held)
+            return not entry[1] and self._behind_read(entry[0])
+
+        def older() -> bool:        # of those that nobody passes, the one that came first goes first (slot_cv held)
+            least = min(e[0] for e in self.wait_lens)
+            before = itertools.takewhile(lambda e: e is not entry, self.wait_lens)
+            return any(e[0] < least * 2 and (e[1] or not self._behind_read(e[0])) for e in before)
         with self.slot_cv:
             self.waiting += 1
             if asked is not None:
@@ -355,7 +369,8 @@ class EngineSlots:
                 if turn and self.ctl.acquire(timeout=0.5):
                     # a much shorter waiting request goes first: a decoder asking again is not held behind long reads
                     with self.slot_cv:
-                        behind = shorter() or gave_way()
+                        behind = not entry[5] and (any(e[5] for e in self.wait_lens) or
+                                                   not due(entry) and (shorter() or gave_way() or older()))
                     if self.alive() and not getattr(self, "starting", False) and not behind:
                         acquired = True
                         break
@@ -375,30 +390,31 @@ class EngineSlots:
                 at = next((i for i, e in enumerate(self.wait_lens) if e is entry), len(self.wait_lens))
                 del self.wait_lens[at:at + 1]
                 if acquired:
-                    # its read passes the reads that gave way and those that wait longer; one that goes on passes nobody
-                    self._tl.passes = [] if entry[1] else [e for e in self.wait_lens if e[1]] + [e for e in self.wait_lens[:at] if not e[1]]
-                    self._tl.passed = entry[4]
+                    if not entry[1]:                    # (one that goes on was counted when it began)
+                        self._count_passed(entry[0], [e for e in self.wait_lens if e[6] < entry[6]])
                     self.admitting = getattr(self, "admitting", 0) + 1
                     self.ctl_epoch += 1
                     self.slot_cv.notify_all()
         return True
 
-    def _overdue(self):
-        """The waiting request that goes next and that nobody passes, or None (slot_cv held): the next pass of a reply under way,
-        whose slot waits for it; else the oldest one that others have passed for as many tokens as it had to read. While a read
-        that gave way waits, only such a read can be it: long reads do not take turns."""
-        began = [e for e in self.wait_lens if e[1]]
-        return (next((e for e in self.wait_lens if e[5]), None) or
-                next((e for e in began or self.wait_lens if e[4] >= e[0]), None))
+    def _count_passed(self, tokens: int, before: list) -> None:
+        """A request of `tokens` takes the control lines and passes those of `before` that are twice as long (slot_cv held). It
+        counts for the one that would go first of them, so for none that waits for a read that gave way: counted for all, a few
+        short ones would make every long one next."""
+        passed = [e for e in before if tokens * 2 <= e[0] and (e[1] or not self._behind_read(e[0]))]
+        self._tl.counted = None
+        if passed:
+            least = min(e[0] for e in passed)
+            first = next(e for e in passed if e[0] < least * 2)
+            self._tl.counted = first, max(tokens, self.WAIT_MIN)
+            first[4] += self._tl.counted[1]
 
-    def _note_passing(self, size: int) -> None:
-        """This request reads its `size` tokens now, before others that wait longer. It counts for the first of them only: with
-        several long ones in line each goes after as much of others as it has to read, not all of them one after the other."""
-        with self.slot_cv:
-            first = next((e for e in getattr(self._tl, "passes", ()) if any(e is x for x in self.wait_lens)), None)
-            if first is not None:
-                first[4] += max(size, self.PASS_MIN)
-        self._tl.passes, self._tl.passed = [], 0
+    def _count_back(self) -> None:
+        """The request that took the control lines finds no slot and gives them back (slot_cv held): it has passed nobody yet."""
+        if getattr(self._tl, "counted", None) is not None:
+            first, tokens = self._tl.counted
+            first[4] -= tokens
+            self._tl.counted = None
 
     def _release_control(self):
         with self.slot_cv:
@@ -442,7 +458,7 @@ class EngineSlots:
     def _shorter_waiting(self, plen: int, room: int | None = None, free: int = 1) -> int:
         """The shortest waiting read when it is worth giving way to, else 0: under half this length, `free` slots free (the
         one it will run in, and the one the read waits in if it holds none yet), and, once others have passed this read,
-        within the `room` left (PASS_MIN). Not when a read that gave way to this one is due (_overdue): that one would go next.
+        within the `room` left (PASS_MIN). Not when a read that gave way to this one is due (_take_control): that one would go next.
         A slot kept for a reply whose next pass is here is free for that pass, and every read gives way to it: half an answer is
         out."""
         with self.slot_cv:
@@ -454,7 +470,7 @@ class EngineSlots:
                         if (kept[b][1] == float("inf") if b in kept else not busy and b not in awaits))
             if (0 < least * 2 <= plen and slots >= free and
                     (back or (room is None or max(least, self.PASS_MIN) <= room) and
-                     not any(e[1] and e[4] >= e[0] for e in self.wait_lens))):
+                     not any(e[1] and e[4] >= self.PASS_MIN for e in self.wait_lens))):
                 return least
             return 0
 
@@ -563,6 +579,8 @@ class EngineSlots:
         displacing an idle conversation of our own. A parallel agent can reclaim a shorter spare conversation
         from an older, entirely idle session first. With all slots idle and owned, a new session can take an older
         conversation of comparable size instead of replacing a newer one for a short shared start.
+        A sessionless request can reclaim an older, entirely idle session's slot holding under `SHARED_HEAD_MIN` tokens
+        rather than evicting a much larger unowned conversation.
         None when none is free.
         With `pin_session` (per-request `x-session-conversations: 1`), the session stays on its own slot: waits if
         that slot is busy and reuses it on a new conversation rather than taking an unowned slot.
@@ -655,7 +673,17 @@ class EngineSlots:
                     or hinted:
                 return top
         if unowned:
-            return place(unowned, mine)
+            top = place(unowned, mine)
+            if (session is None and self.slot_held[top] >= SHARED_HEAD_MIN
+                    and top != prefer and top not in turns and not is_cancelled(top)):
+                head = meet[top]
+                protected = {self.slot_owner.get(b) for b in self.slot_order
+                             if self.slot_busy[b] or self.slot_used[b] >= self.slot_used[top]}
+                tiny = (b for b in free if b in self.slot_owner and self.slot_owner[b] not in protected
+                        and self.slot_held[b] < SHARED_HEAD_MIN
+                        and (self.slot_held[b] + head) * 8 < self.slot_held[top] - head)
+                return min(tiny, key=lambda b: (self.slot_held[b], self.slot_used[b]), default=top)
+            return top
         if mine:
             # An idle slot holding no tokens has no conversation to protect.
             empty = [b for b in free if self.slot_held[b] == 0]
@@ -834,8 +862,6 @@ class EngineSlots:
         if not goes_on:
             self.__dict__.setdefault("slot_since", {})[slot] = time.monotonic()
         if session is None:
-            # A sessionless request can replace an owned conversation when every
-            # unowned slot is busy. Its work no longer belongs to the old session.
             self.slot_owner.pop(slot, None)
             return
         self.slot_owner[slot] = session

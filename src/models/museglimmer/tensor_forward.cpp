@@ -615,14 +615,16 @@ void Session::tensor_draft_head(const void* packed, int rows, float* logits, cud
 }
 
 // What names the kernels of the batch window in view_: its rows (the products') and the attention's groups of them (attn_rows
-// cuts it every kRows rows).
-uint64_t Session::batch_kernels(int64_t full_keys) const {
+// cuts it every kRows rows). `tree`: the window's rows come with key tables.
+uint64_t Session::batch_kernels(int64_t full_keys, bool tree) const {
     uint64_t k = (uint64_t) view_->w.rows;
     for (int r0 = 0; r0 < view_->w.rows; r0 += kRows) {
         int most = 0;
         for (const model::BatchWindow::Seg& s : view_->w.segs)
             most = std::max(most, std::min(s.row0 + s.rows, r0 + kRows) - std::max(s.row0, r0));
-        k |= (uint64_t) attn_group_rows(most, g_.window) << 16 | (uint64_t) attn_group_rows(most, full_keys) << 32;
+        const bool one = !tree && view_->w.rows - r0 == 1;   // the last call's only row (a window layer's cells are always fp16)
+        k |= (uint64_t) attn_group_rows(most, g_.window, one) << 16 |
+             (uint64_t) attn_group_rows(most, full_keys, one && m_.kv_type() == KvType::F16) << 32;
     }
     return k;
 }
@@ -653,7 +655,7 @@ bool Session::tensor_window(int rows, int head, int64_t full_keys, float* logits
         const bk::PdlScope pdl(true, first);
         f(r);
     };
-    if (view_) shape |= 1ull << 63 | (uint64_t) tree << 62 | batch_kernels(full_keys);
+    if (view_) shape |= 1ull << 63 | (uint64_t) tree << 62 | batch_kernels(full_keys, tree);
     if (ts.loaded.insert(shape).second) {   // kernels no window has run
         if (cudaStreamSynchronize(stream_) != cudaSuccess || !ts.sync()) {
             err = "a card's stream failed before a window of new kernels";

@@ -75,17 +75,17 @@ __global__ void ref_ffn_end(mg::FfnEnd f, int width) {
         if (f.xn) f.xn[(size_t) r * width + i] = v;
     }
 }
-// the merge as thread 0 walking the chunks (kMaxChunks 36, chunk_len as attn_split.cuh)
+// the merge as thread 0 walking the chunks (kMaxChunks 36, chunk_len as attn_split.cuh; `most` the layer's most chunks)
 constexpr int kChunks = 36;
 __global__ void ref_merge(const float* scratch, const int32_t* pos, const float* gate, int64_t ld_gate, int n_head, int window,
-                          uint16_t* act, bool fp16) {
+                          int most, uint16_t* act, bool fp16) {
     __shared__ float wt[kChunks];
     __shared__ float inv_l;
     constexpr int hd = mg::kHeadDim;
     const int r = blockIdx.x / n_head, head = blockIdx.x % n_head;
     const int p = pos[r];
     const int64_t lo = window > 0 && p - window + 1 > 0 ? p - window + 1 : 0, n = p - lo + 1;
-    int64_t len = (n + kChunks - 1) / kChunks;
+    int64_t len = (n + most - 1) / most;
     len = len < 16 ? 16 : (len + 31) / 32 * 32;
     if (window > 0 && len < 128) len = 128;
     const int chunks = (int) ((n + len - 1) / len);
@@ -226,16 +226,17 @@ void merge(int rows, int window, int pos0, mg::KvType kt, std::mt19937& g) {
     a.kv.c[0].k = dk, a.kv.c[0].v = dv, a.kv.c[0].cap = cap;
     if (kt != mg::KvType::F16) a.kv.c[0].cs = a.kv.c[0].vcs = cb;
     a.max_keys = window > 0 ? window : cap;
+    a.max_chunks = mg::attn_max_chunks(sh, 70);   // 35 for a full layer
     a.scratch = scr, a.act = ab;
     char what[64];
     a.act_fp16 = true;
     mg::attn_decode(a, rows, nullptr);
-    ref_merge<<<rows * H, 128>>>(scr, dp, dg, H * hd, H, window, aa, true);
+    ref_merge<<<rows * H, 128>>>(scr, dp, dg, H * hd, H, window, a.max_chunks, aa, true);
     std::snprintf(what, sizeof what, "merge kv %d window %d pos %d (fp16)", (int) kt, window, pos0);
     ok(what, rows, aa, ab, (size_t) rows * H * hd * 2);
     a.act_fp16 = false;
     mg::attn_decode(a, rows, nullptr);
-    ref_merge<<<rows * H, 128>>>(scr, dp, dg, H * hd, H, window, aa, false);
+    ref_merge<<<rows * H, 128>>>(scr, dp, dg, H * hd, H, window, a.max_chunks, aa, false);
     std::snprintf(what, sizeof what, "merge kv %d window %d pos %d", (int) kt, window, pos0);
     ok(what, rows, aa, ab, (size_t) rows * H * hd * 2);
     // each row alone (a block of one row) against the call's (rows sharing a block's tiles)

@@ -16,6 +16,7 @@ a string value written as it is, any other as JSON. The template takes `reasonin
 """
 from __future__ import annotations
 
+import io
 import json
 import re
 from datetime import date, datetime
@@ -312,7 +313,7 @@ class GlimmerParser:
         self.key = ""
         self.schema = None
         self.text_value = False
-        self.raw = ""
+        self.raw = io.StringIO()
         self.block_called = False
         self.after_calls = False
         self.started = False
@@ -364,14 +365,14 @@ class GlimmerParser:
         self._calls_emitted += 1
         self.call = None
         self.sub = "between"
-        self.raw = ""
+        self.raw = io.StringIO()
         self.started = False
 
     def _drop_call(self) -> None:
         """The open call was cut off: its streamed arguments stay open and no "tool_call" follows."""
         if self.started:
             self._calls_emitted += 1
-        self.call, self.sub, self.raw, self.started = None, "between", "", False
+        self.call, self.sub, self.raw, self.started = None, "between", io.StringIO(), False
 
     def _end_message(self, out: list) -> bool:
         i, n = self._end()
@@ -526,20 +527,20 @@ class GlimmerParser:
             end, n, keep = _value_end(self.buf)
             if end < 0:
                 text, self.buf = _unmark(self.buf[:len(self.buf) - keep]), self.buf[len(self.buf) - keep:]
-                self.raw += text
+                self.raw.write(text)
                 if self.text_value:
                     self._args(out, json.dumps(text, ensure_ascii=False)[1:-1])
                 return False
             chunk = _unmark(self.buf[:end])
-            self.raw += chunk
-            self.args[self.key] = frontend._decode_param(self.raw, self.schema)
+            self.raw.write(chunk)
+            self.args[self.key] = frontend._decode_param(self.raw.getvalue(), self.schema)
             if self.text_value:
                 self._args(out, json.dumps(chunk, ensure_ascii=False)[1:-1] + '"')
             else:
                 self._args(out, _json(self.args[self.key]))
             self.buf = self.buf[end + n:]
             self.sub = "invoke"
-            self.raw = ""
+            self.raw = io.StringIO()
             return True
 
         if self.after_calls:
@@ -623,7 +624,7 @@ class GlimmerParser:
             self.schema = frontend._tool_properties(self.tools.get(self.call.name)).get(self.key)
             text, null = frontend._text_kinds(self.schema)
             self.text_value = text and not null
-            self.raw = ""
+            self.raw = io.StringIO()
             self._start(out)
             self._args(out, ("" if self.first else ",") + _json(self.key) + ":")
             self.first = False
