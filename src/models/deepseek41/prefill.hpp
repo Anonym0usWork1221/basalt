@@ -67,6 +67,10 @@ public:
     virtual bool rebind(LayerOps* const ops[2], void* const stream[2], std::string& err) = 0;
     /// Detaches from the current session's LayerOps, streams, and callbacks while keeping device workspaces alive.
     virtual void detach() = 0;
+    /// A prompt starts: the workspaces forget what the last one's chunks routed (PrefillFfn::forget_rows).
+    virtual void forget_rows() {}
+    /// The caches need room: the workspaces give their copy-ahead buffers back (PrefillFfn::drop_ahead). False: none held.
+    virtual bool drop_ahead() { return false; }
 };
 
 /// lab: LAB_NARROW=1: the most rows of a chunk that go through the second card's layers when the rest stops at the layer where it begins (0: all of them, or there is no such card).

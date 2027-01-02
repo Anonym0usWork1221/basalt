@@ -73,8 +73,10 @@ void ExpertPool::warm_expert(const NativeFmt& f, const uint8_t* blob, int list) 
 
 void ExpertPool::warm_start(int list) {
     WarmList& w = warm_[list];
-    if (n_groups_ < 1 || w.skip || w.spans[0].empty()) return;
-    if (n_ == 1 || !batch_gate_.try_acquire()) return;   // the other driver's batch
+    if (n_groups_ < 1 || w.skip) return;
+    bool any = false;
+    for (int g = 0; g < n_groups_ && !any; ++g) any = w.next[g].load(std::memory_order_relaxed) < (int) w.spans[g].size();
+    if (!any || n_ == 1 || !batch_gate_.try_acquire()) return;   // nothing left to read, or the other driver's batch
     idle_start_locked(&ExpertPool::warm_work, &w, 0);
     batch_gate_.release();
 }

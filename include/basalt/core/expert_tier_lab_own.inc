@@ -3,13 +3,12 @@
     std::vector<std::unique_ptr<Later>> later_; std::unique_ptr<core::LabQueueReads> later_reads_;   // after later_: it ends first
     /// lab: LAB_POOL=1: the layers share the RAM places, so that a layer with more need holds more experts; the one that was used longest ago in any layer leaves. A place is then `span_` * the layer whose span holds it + its slot there (0: each layer has its own).
     int32_t span_ = 0; void pool_open();
-    /// lab: LAB_LAND=1: a RAM place has 4 KB more, and an expert lies in it at the same distance from a 4 KB border as in the file: the drive writes it there itself, without the copy out of a buffer that every read needed (an expert is 1687.5 blocks of 4 KB)
-    uint64_t slack_ = 0;
-    uint64_t ram_stride(int layer) const { const uint64_t b = s_.layers[(size_t) layer].blob_bytes; return slack_ > 0 ? (b + slack_ - 1) / slack_ * slack_ + slack_ : b; }
-    uint8_t* place_ptr(int layer, int32_t place, int e) const {
-        if (has_place_off(layer)) return place_ptr(layer, place);
-        const int home = span_ > 0 ? place / span_ : layer;
-        return ram_[(size_t) home] + (size_t) (span_ > 0 ? place % span_ : place) * (size_t) ram_stride(home) + (slack_ > 0 ? (size_t) (blob_off_at(layer, e) % slack_) : 0);
+    /// lab: LAB_LAND=1: a RAM place is whole pages, so that the pages an expert begins and ends in may land around it as well: the drive writes all of it there itself. Without it the first and the last piece of every read are copied out of a buffer (and every piece of a read ahead).
+    bool whole_pages_ = false;
+    /// From one RAM place of a layer without size classes to the next: its largest expert and the slack (core::policy::place_slack).
+    uint64_t ram_stride(int layer) const {
+        const uint64_t b = s_.layers[(size_t) layer].blob_bytes, slack = core::policy::place_slack(homes_);
+        return (whole_pages_ ? (b + slack - 1) / slack * slack : b) + slack;
     }
     /// A RAM place for an expert of `layer`: a vacant one or its victim's, never one of `busy` or the source of a copy on its way; -1: none.
     /// `busy_layer`: the layer `busy` are experts of (-1: `layer`).

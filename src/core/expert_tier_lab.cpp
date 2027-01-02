@@ -223,7 +223,7 @@ bool ExpertTier::early(int layer, int e, const int32_t* busy, int n_busy, int pa
     to->layer = layer, to->expert = e, to->slot = slot;
     to->job.off = blob_off_at(layer, e), to->job.bytes = blob_bytes_at(layer, e);
     to->job.dst = place_ptr(layer, slot, e);
-    to->job.slack = slack_ > 0;
+    to->job.slack = whole_pages_;
     to->job.low = false;
     to->job.patient = patient > 0, to->job.near = patient > 1, to->by_map = patient > 0;
     named_[base + e] = 1;
@@ -455,7 +455,7 @@ void ExpertTier::learn_hot(int layer, const int32_t* wants, int n, const int32_t
         to->layer = w.layer, to->expert = w.expert, to->slot = slot;
         to->job.off = blob_off_at(w.layer, w.expert), to->job.bytes = blob_bytes_at(w.layer, w.expert);
         to->job.dst = place_ptr(w.layer, slot, w.expert);
-        to->job.slack = slack_ > 0;
+        to->job.slack = whole_pages_;
         to->job.low = true, to->job.patient = to->job.near = false;
         later_reads_->push(&to->job);
     }
@@ -474,7 +474,7 @@ void ExpertTier::learn(int layer, const int32_t* wants, int n, const int32_t* id
         if (pinned(layer, e)) {   // left out though RAM holds it: a use toward a card all the same (promote counts the computed ones)
             if (std::find(ids, ids + k, e) != ids + k || std::find(stay.begin() + k, stay.end(), e) != stay.end()) continue;
             stamp_[base + e] = tick_;
-            if (cuda_pinned(layer) && core::policy::count_use(uses_[base + e], uses) && earns_card(layer, e) &&
+            if (cuda_pinned(layer) && !uses_.empty() && core::policy::count_use(uses_[base + e], uses) && earns_card(layer, e) &&
                 claim(layer, e, blob_of(layer, e), copy_stream_, /*homes_too=*/true, /*whole=*/false, /*later=*/true) >= 0)
                 stay.push_back(e);
             continue;
@@ -497,7 +497,7 @@ void ExpertTier::learn(int layer, const int32_t* wants, int n, const int32_t* id
         to->layer = layer, to->expert = e, to->slot = slot;
         to->job.off = blob_off_at(layer, e), to->job.bytes = blob_bytes_at(layer, e);
         to->job.dst = place_ptr(layer, slot, e);
-        to->job.slack = slack_ > 0;
+        to->job.slack = whole_pages_;
         to->job.low = true, to->job.patient = to->job.near = false;
         ++mine;
         later_reads_->push(&to->job);
@@ -676,7 +676,7 @@ bool ExpertTier::spread(std::string& err) {
                 const int32_t e = want[i], v = free_e[i], place = ram_idx_[base + v];
                 ram_idx_[base + v] = -1;
                 ram_idx_[base + e] = place;
-                b.push_back({blob_off_at(l, e), blob_bytes_at(l, e), place_ptr(l, place, e), nullptr, slack_ > 0});
+                b.push_back({blob_off_at(l, e), blob_bytes_at(l, e), place_ptr(l, place, e), nullptr, whole_pages_});
             }
             if (b.empty()) return false;
             reads_.start(b);

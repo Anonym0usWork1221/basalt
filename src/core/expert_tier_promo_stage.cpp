@@ -161,10 +161,14 @@ void ExpertTier::promote(int layer, const Lookup& lk) {
 
 void ExpertTier::promote_pinned(int layer, const Lookup& lk, int i) {
     const bool pin_ok = cuda_pinned(layer);
-    // with the RAM tier caching the file, the experts the CPU keeps computing; else a repeat miss
-    // lab: LAB_USES=N, uses by the processor that earn a slot (12)
-    static const int uses = [] { const char* v = std::getenv("LAB_USES"); return v ? std::atoi(v) : core::policy::kPromoteUses; }();
-    if (reads_.is_open() && s_.admit_uses == 0 ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]], uses) : !lk.again[i]) return;
+    // lab: LAB_USES=N, uses by the processor that earn a slot (12); set, it counts in a layer split as well
+    static const char* const lab_uses = std::getenv("LAB_USES");
+    static const int uses = lab_uses ? std::atoi(lab_uses) : core::policy::kPromoteUses;
+    const bool use_gate = core::policy::spill_uses_promote_gate(
+        reads_.is_open(), s_.admit_uses, s_.victim_half_life, s_.admit_margin, split_stage() && !lab_uses);
+    // Spilling tiers outside use-gated layer splits wait for kPromoteUses CPU uses; use-gated layer splits
+    // (and non-spilling or explicit admit_uses tiers) promote on repeat misses gated by admit_margin below.
+    if (use_gate ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]], uses) : !lk.again[i]) return;
     if (pin_ok && move_to_peer(layer, lk.experts[i], lk.host[i])) return;
     if (published_ && res_[(size_t) layer * n_expert_ + lk.experts[i]] >= 0) return;   // lab: it has landed, only the card did not know yet
     if (!earns_card(layer, lk.experts[i])) return;

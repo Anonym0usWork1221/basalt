@@ -296,7 +296,7 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         read_index_[i] = read;
         read_experts_[read] = e;
         blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e),
-                          place_ptr(layer, slot, e), &read_states_[read], slack_ > 0});
+                          place_ptr(layer, slot, e), &read_states_[read], whole_pages_});
         reading[i] = true;
     }
     if (n_early_ > 0 || !blobs_.empty()) core::LabQueueReads::needed().store(1, std::memory_order_relaxed);
