@@ -8,7 +8,7 @@
 namespace basalt::platform {
 struct LabMirror {   // not there: one drive
     static LabMirror& get() { static LabMirror m; return m; }
-    uint32_t piece() const { return 1u << 20; }
+    uint32_t piece() const { return UINT32_MAX; }   // no smaller pieces than the reader's own
     int scale(int pieces) const { return pieces; }
     std::string line() { return {}; }
 };
